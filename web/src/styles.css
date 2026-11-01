@@ -2999,3 +2999,214 @@ details.expander[open] summary {
 .tl-body {
   min-width: 0;
 }
+
+/* ---------- 模型页：卡片/列表/聚合（补齐 10-29 重构时缺失的样式）---------- */
+
+.model-list-wrap { min-width: 0; }
+.model-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.mc-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--text-mute);
+  cursor: pointer;
+  user-select: none;
+}
+.model-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+.model-card {
+  position: relative;
+  display: flex;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--r-lg);
+  border: 1px solid transparent;
+  background: var(--glass-fill) padding-box, var(--glass-stroke) border-box;
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  box-shadow: var(--glass-shadow), var(--glass-inset);
+  transition: transform 0.18s var(--ease, ease), box-shadow 0.18s ease, border-color 0.18s ease;
+}
+.model-card:hover {
+  transform: translateY(-2px);
+  border-color: rgba(255, 255, 255, 0.2);
+  box-shadow: var(--glass-shadow), var(--glass-inset), 0 10px 30px -12px rgba(0, 0, 0, 0.4);
+}
+:root[data-theme='light'] .model-card:hover {
+  box-shadow: var(--glass-shadow), var(--glass-inset), 0 10px 26px -14px rgba(23, 28, 45, 0.3);
+}
+.mc-check { flex: none; padding-top: 3px; }
+.mc-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mc-top { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.mc-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.mc-name {
+  font-weight: 650;
+  font-size: 14px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.mc-tier {
+  flex: none;
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: var(--text-mute);
+  background: var(--surface-3);
+}
+.mc-think {
+  flex: none;
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: var(--accent-2);
+  background: var(--surface-3);
+}
+.mc-think.is-always { color: var(--accent-text); background: var(--accent-dim); }
+.mc-score {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--warn);
+}
+.mc-status { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.mc-remark { font-size: 12px; color: var(--text-mute); line-height: 1.5; }
+.mc-route { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.up-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 12px;
+  font-family: var(--mono);
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.up-chip:hover { border-color: var(--border-strong); background: var(--surface-3); }
+.up-chip.ok { color: var(--ok); background: var(--ok-dim); border-color: transparent; }
+.up-chip.fail { color: var(--danger); background: var(--danger-dim); border-color: transparent; }
+.up-chip.sm { height: 22px; font-size: 11px; padding: 0 8px; }
+.up-chip.more { color: var(--text-mute); background: transparent; border-style: dashed; }
+.mc-foot {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: auto;
+}
+.mc-notes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  flex: 1;
+  min-width: 0;
+}
+.mc-note { font-size: 11.5px; color: var(--text-mute); overflow: hidden; text-overflow: ellipsis; }
+.mc-note.mc-test { font-weight: 600; }
+.mc-actions { display: flex; gap: 6px; flex: none; }
+
+/* 列表视图 */
+.model-rows { display: flex; flex-direction: column; gap: 8px; }
+.m-row {
+  display: grid;
+  grid-template-columns: auto 34px minmax(0, 1.1fr) minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: var(--r-md);
+  border: 1px solid transparent;
+  background: var(--glass-fill) padding-box, var(--glass-stroke) border-box;
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  transition: border-color 0.15s ease;
+}
+.m-row:hover { border-color: rgba(255, 255, 255, 0.18); }
+:root[data-theme='light'] .m-row:hover { border-color: rgba(15, 23, 42, 0.2); }
+.m-row.is-selected { border-color: var(--accent); background: var(--accent-dim); }
+.m-row.is-off { opacity: 0.55; }
+.mr-check { display: flex; }
+.mr-logo { display: flex; align-items: center; }
+.mr-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.mr-route { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; min-width: 0; }
+.mr-status { display: flex; align-items: center; gap: 6px; }
+.mr-actions { display: flex; gap: 6px; justify-content: flex-end; }
+.model-pager { display: flex; justify-content: center; gap: 6px; margin-top: 16px; }
+
+/* 聚合计划条目 */
+.agg-item {
+  padding: 10px 14px;
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  border: 1px solid var(--hairline);
+  margin-bottom: 8px;
+}
+
+/* 厂商徽标 */
+.vlogo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 30%;
+  flex: none;
+  overflow: hidden;
+}
+.vlogo svg { width: 62%; height: 62%; display: block; }
+.vlogo-mono {
+  font-weight: 700;
+  font-size: 0.52em;
+  letter-spacing: -0.02em;
+  line-height: 1;
+}
+.vlogo-label { font-size: 11px; color: var(--text-mute); }
+.vlogo-xs { width: 18px; height: 18px; }
+.vlogo-sm { width: 26px; height: 26px; }
+.vlogo-md { width: 34px; height: 34px; }
+.vlogo-lg { width: 46px; height: 46px; }
+
+/* 窄屏：卡片单列 */
+@media (max-width: 820px) {
+  .model-list { grid-template-columns: 1fr; }
+  .m-row { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .mr-logo, .mr-status { display: none; }
+}
