@@ -20,6 +20,10 @@
     <title>模型中转站</title>
   </head>
   <body>
+    <!-- 背景层：毛玻璃的「被模糊物」。放在 #app 之外，避免被外壳的背景盖住；
+         层级由 styles.css 的 .bg-photo / .bg-veil 控制。 -->
+    <div class="bg-photo" aria-hidden="true"></div>
+    <div class="bg-veil" aria-hidden="true"></div>
     <div id="app"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>

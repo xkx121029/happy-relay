@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import BatchBar from '../components/BatchBar.vue'
 import { useBatch } from '../batch'
 import Modal from '../components/Modal.vue'
-import { api, type ProbeModel, type ProbeResult, type Provider, type ProviderHealth } from '../api'
+import { api, type ProbeModel, type ProbeResult, type Provider, type ProviderHealth, type RelayProxy, type WBCredImportResult } from '../api'
+import WbCreditsCard from '../components/WbCreditsCard.vue'
 import { confirmDialog, providers, state, toast } from '../store'
-import { capLabel, copyText, kindLabel, strategyLabel } from '../utils'
+import { capLabel, copyText, kindLabel, proxyHost, proxyScheme, strategyLabel } from '../utils'
 
 const loading = ref(true)
 const editing = ref(false)
@@ -13,6 +14,20 @@ const saving = ref(false)
 const testing = ref(false)
 const importing = ref(false)
 const health = ref<Record<number, ProviderHealth>>({})
+
+// 全部前向代理条目（proxies 表），用于「渠道 → 前向代理」下拉绑定。
+const proxies = ref<RelayProxy[]>([])
+// 当前编辑中的渠道绑定的前向代理名称（仅展示用）。
+const boundProxyName = computed(() => {
+  if (!form.forward_proxy_id) return ''
+  return proxies.value.find((x) => x.id === form.forward_proxy_id)?.name || ''
+})
+
+// 列表里回显某渠道绑定的前向代理名称（找不到就退化为「代理#id」）。
+function forwardProxyTag(p: Provider): string {
+  if (!p.forward_proxy_id) return ''
+  return proxies.value.find((x) => x.id === p.forward_proxy_id)?.name || `代理#${p.forward_proxy_id}`
+}
 
 // ---------- 批量操作 ----------
 const bat = useBatch(
@@ -26,6 +41,23 @@ const probeTitle = ref('')
 const probeResults = ref<ProbeResult[]>([])
 const probeProviderId = ref(0)
 const selected = ref<string[]>([])
+
+// 编辑弹窗里回显「当前已配置的代理」（服务端返回的是打码值）。
+// 不能把它填进可编辑框，否则用户保存一次就把真口令写成 **** 了。
+const currentProxyMask = computed(() => {
+  if (!form.id) return ''
+  const p = providers.value.find((x: Provider) => x.id === form.id)
+  return p?.wb_auth?.proxy || ''
+})
+
+// 观察期剩余天数：面板上比一个 RFC3339 时间戳可读得多。
+function trialDaysLeft(p: Provider): number {
+  const until = p.wb_auth?.trial_until
+  if (!until) return 0
+  const ms = new Date(until).getTime() - Date.now()
+  if (!Number.isFinite(ms) || ms <= 0) return 0
+  return Math.ceil(ms / 86400000)
+}
 
 interface HeaderRow {
   k: string
@@ -44,7 +76,13 @@ function blank() {
     timeout_sec: 600,
     enabled: true,
     no_version_path: false,
+    // 绑定的前向代理 id（proxies 表）；0 表示不绑定，渠道走自己的 base_urls。
+    // 绑定后整渠道出口经中继 /p/<slug>，访问密钥由服务端注入，前端不感知。
+    forward_proxy_id: 0,
     remark: '',
+    // 出口代理：留空走本机直连；填 http://host:port 或 socks5://user:pass@host:port
+    // 可让单个账号看起来来自不同网络位置。只对配了它的渠道生效。
+    proxy: '',
   }
 }
 
@@ -53,10 +91,14 @@ const form = reactive(blank())
 const kinds = computed(
   () =>
     state.meta?.kinds || [
+      // 兜底列表要与后端 /api/meta 的 kinds 保持一致。
+      // 少了 workbuddy 的话，首屏 meta 还没到时用户建不了 WorkBuddy 渠道。
       { value: 'openai', label: 'OpenAI 兼容' },
+      { value: 'zhipu', label: '智谱 GLM' },
       { value: 'gemini', label: 'Google Gemini' },
       { value: 'anthropic', label: 'Anthropic Claude' },
       { value: 'template', label: '自定义模板' },
+      { value: 'workbuddy', label: 'WorkBuddy 官方' },
     ],
 )
 
@@ -83,8 +125,13 @@ const allProbeModels = computed<ProbeModel[]>(() => {
 async function load() {
   loading.value = true
   try {
-    const [list, healthList] = await Promise.all([api.listProviders(), api.providerHealth()])
+    const [list, healthList, proxyList] = await Promise.all([
+      api.listProviders(),
+      api.providerHealth(),
+      api.listProxies(),
+    ])
     providers.value = list
+    proxies.value = proxyList
     const map: Record<number, ProviderHealth> = {}
     for (const item of healthList) map[item.provider_id] = item
     health.value = map
@@ -106,7 +153,9 @@ async function resetHealth(p: Provider) {
   }
 }
 
-onMounted(load)
+onMounted(() => {
+  load()
+})
 
 function openCreate() {
   Object.assign(form, blank())
@@ -126,7 +175,11 @@ function openEdit(p: Provider) {
     timeout_sec: p.timeout_sec,
     enabled: p.enabled,
     no_version_path: p.no_version_path,
+    forward_proxy_id: p.forward_proxy_id || 0,
     remark: p.remark,
+    // wb_auth.proxy 是打码值（口令变 ****），不能直接回填到可编辑框，
+    // 否则一保存就把真口令写成星号；这里留空表示「不修改」。
+    proxy: '',
   })
   editing.value = true
 }
@@ -159,7 +212,10 @@ function buildPayload() {
     timeout_sec: Number(form.timeout_sec) || 600,
     enabled: form.enabled,
     no_version_path: form.no_version_path,
+    forward_proxy_id: form.forward_proxy_id || 0,
     remark: form.remark.trim(),
+    // 空串不发：后端用「字段是否存在」区分「不改」与「清空」。
+    ...(form.proxy.trim() ? { proxy: form.proxy.trim() } : {}),
   }
 }
 
@@ -319,6 +375,349 @@ async function copyKey(k: string) {
 function capBadge(capability: string) {
   return { chat: 'brand', image: 'warn', video: 'ok', embedding: '' }[capability] || ''
 }
+
+// ---------- WorkBuddy 官方网页 CLI 授权 ----------
+
+// wbStep: idle 选域 → waiting 等浏览器登录（轮询）→ done 完成。
+const wbOpen = ref(false)
+const wbStep = ref<'idle' | 'waiting' | 'done'>('idle')
+const wbProvider = ref<Provider | null>(null)
+const wbRealm = ref<'cn' | 'global'>('cn')
+const wbAuthUrl = ref('')
+const wbMsg = ref('')
+const wbImported = ref(0)
+const wbStarting = ref(false)
+const wbImportingId = ref(0)
+let wbTimer: number | null = null
+
+function wbStopPoll() {
+  if (wbTimer) {
+    clearInterval(wbTimer)
+    wbTimer = null
+  }
+}
+
+function openWBAuth(p: Provider) {
+  wbProvider.value = p
+  wbRealm.value = (p.wb_auth?.realm as 'cn' | 'global') || 'cn'
+  wbStep.value = 'idle'
+  wbAuthUrl.value = ''
+  wbMsg.value = ''
+  wbImported.value = 0
+  wbOpen.value = true
+}
+
+function closeWB() {
+  wbStopPoll()
+  wbOpen.value = false
+}
+
+async function wbStart() {
+  if (!wbProvider.value) return
+  wbStarting.value = true
+  try {
+    const res = await api.wbAuthStart(wbProvider.value.id, wbRealm.value)
+    wbAuthUrl.value = res.auth_url
+    wbStep.value = 'waiting'
+    wbMsg.value = '等待浏览器登录完成…'
+    wbStopPoll()
+    wbTimer = window.setInterval(wbPollOnce, 2000)
+  } catch (e: any) {
+    toast(e.message || '获取授权链接失败', 'error')
+  } finally {
+    wbStarting.value = false
+  }
+}
+
+async function wbPollOnce() {
+  if (!wbProvider.value) return
+  try {
+    const res = await api.wbAuthPoll(wbProvider.value.id)
+    if (res.status === 'ok') {
+      wbStopPoll()
+      wbStep.value = 'done'
+      const nick = res.account?.nickname || ''
+      wbMsg.value = `授权成功${nick ? `：${nick}` : ''}（${res.account?.realm || ''}）`
+      wbImported.value = res.imported ?? 0
+      if (res.import_error) {
+        toast('授权成功，但模型库导入失败：' + res.import_error, 'error')
+      } else {
+        toast(`授权成功，${res.imported ?? 0} 个官方模型已进模型库（不会自动建对外模型）`, 'success')
+      }
+      await load()
+      wbCard.value?.load(true)
+    }
+  } catch (e: any) {
+    wbStopPoll()
+    wbMsg.value = e.message || '轮询失败，请重新获取授权链接'
+  }
+}
+
+/** 手动重拉官方模型目录（注释与倍率会一并刷新） */
+async function wbImport(p: Provider) {
+  wbImportingId.value = p.id
+  try {
+    const res = await api.wbAuthImport(p.id)
+    toast(`已拉取 ${res.imported} 个模型到模型库（含注释与倍率）`, 'success')
+    await load()
+  } catch (e: any) {
+    toast(e.message || '拉取模型失败', 'error')
+  } finally {
+    wbImportingId.value = 0
+  }
+}
+
+/** 手动触发每日签到（后台每 30 分钟也会自动补签） */
+const wbTrialId = ref(0)
+
+// wbTrialDo 触发观察期动作：立即验证 / 清除受限。
+// 验证结果是三种状态，必须分开提示，否则用户不知道「失败」和「被封」的区别。
+async function wbTrialDo(p: Provider, action: 'verify' | 'clear') {
+  wbTrialId.value = p.id
+  try {
+    const res = await api.wbTrial(p.id, action)
+    if (action === 'clear') {
+      toast(`已清除「${p.name}」的受限标记`)
+    } else if (res.status === 'verified') {
+      toast(`「${p.name}」探测通过（${res.model}），已入池参与路由`)
+    } else if (res.status === 'restricted') {
+      toast(`「${p.name}」被上游判定账号受限：${res.reason || '风控封号'}`, 'error')
+    } else {
+      toast(`「${p.name}」探测未通过：${res.reason || '未知原因'}（仍留在观察期）`, 'error')
+    }
+    await load()
+  } catch (e: any) {
+    toast(e.message || '操作失败', 'error')
+  } finally {
+    wbTrialId.value = 0
+  }
+}
+
+const wbCheckinId = ref(0)
+async function wbCheckin(p: Provider) {
+  wbCheckinId.value = p.id
+  try {
+    const res = await api.wbCheckin(p.id)
+    toast(res.status === 'already' ? `今天（${res.date}）已签过到` : `签到成功（${res.date}）`, 'success')
+    await load()
+    wbCard.value?.load(true)
+  } catch (e: any) {
+    toast(e.message || '签到失败', 'error')
+  } finally {
+    wbCheckinId.value = 0
+  }
+}
+
+// ---------- WorkBuddy 凭据文件导入 ----------
+//
+// 官方 CLI 会把登录态落成 workbuddy-<uid>.json，直接上传这个文件就能加渠道，
+// 省掉「开浏览器点登录」。后端顺序是「先校验令牌、再建渠道」，所以这里
+// 只负责读文件 + 预览 + 提交。
+
+const credOpen = ref(false)
+const credBusy = ref(false)
+const credErr = ref('')
+
+/** 待导入的一条凭据。多选文件时会有一串，逐条独立成败。 */
+interface CredItem {
+  key: number
+  file: string
+  text: string
+  /** 展示用摘要：账号 · uid · 版本 */
+  account: string
+  expiry: string
+  uid: string
+  state: 'ready' | 'busy' | 'ok' | 'fail'
+  error: string
+  result: WBCredImportResult | null
+}
+
+const credItems = ref<CredItem[]>([])
+/** 批量导入返回的汇总；有值即表示「已提交过」，弹窗切到结果视图 */
+const credSummary = ref<{ created: number; updated: number; failed: number } | null>(null)
+let credKey = 0
+
+function openCred() {
+  credOpen.value = true
+  credItems.value = []
+  credErr.value = ''
+  credSummary.value = null
+}
+
+function closeCred() {
+  credOpen.value = false
+}
+
+/** 从文件原文里抠出账号与到期时间做预览，读不出来就返回 null（不影响提交）。 */
+function previewCredential(text: string): { account: string; expiry: string; uid: string } | null {
+  try {
+    const d = JSON.parse(text)
+    const acc = d.account || {}
+    const auth = d.auth || d
+    const uid: string = acc.uid || auth.uid || ''
+    const nick: string = acc.nickname || auth.nickname || ''
+    const domain: string = auth.domain || ''
+    const realm = auth.realm === 'global' || /workbuddy\.ai/.test(domain) ? '国际版' : '国内版'
+    const exp = Number(auth.expiresAt || 0)
+    const expiry = exp > 0 ? new Date(exp * 1000).toLocaleString() : ''
+    const account = [nick, uid ? uid.slice(0, 8) + '…' : '', realm].filter(Boolean).join(' · ')
+    return { account, expiry, uid }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 多选文件：一次读入全部，解析预览后进待导入列表。
+ *
+ * 同一账号（uid 相同）重复选中只保留一条 —— 双击同一文件、或者同时选了
+ * 文件名不同但账号相同的副本时，不该在后端建两条渠道。
+ */
+async function onCredFiles(e: Event) {
+  const input = e.target as HTMLInputElement
+  const files = Array.from(input.files || [])
+  input.value = '' // 清空，允许重复选同一批文件
+  if (!files.length) return
+  credErr.value = ''
+  credSummary.value = null
+
+  const seen = new Set(credItems.value.map((i) => i.uid).filter(Boolean))
+  const skipped: string[] = []
+  for (const file of files) {
+    if (file.size > 1 << 20) {
+      skipped.push(`${file.name}（超过 1MB）`)
+      continue
+    }
+    let text = ''
+    try {
+      text = await file.text()
+    } catch {
+      skipped.push(`${file.name}（读取失败）`)
+      continue
+    }
+    const pv = previewCredential(text)
+    if (pv?.uid && seen.has(pv.uid)) {
+      skipped.push(`${file.name}（账号重复）`)
+      continue
+    }
+    if (pv?.uid) seen.add(pv.uid)
+    credItems.value.push({
+      key: ++credKey,
+      file: file.name,
+      text,
+      account: pv ? pv.account : '未识别（可能不是凭据文件）',
+      expiry: pv?.expiry || '',
+      uid: pv?.uid || '',
+      state: 'ready',
+      error: '',
+      result: null,
+    })
+  }
+  if (skipped.length) {
+    credErr.value = `已跳过：${skipped.join('、')}`
+  }
+}
+
+function removeCred(key: number) {
+  credItems.value = credItems.value.filter((i) => i.key !== key)
+}
+
+/** 待提交的条数（失败过的可以重试） */
+const credTodo = computed(() => credItems.value.filter((i) => i.state === 'ready' || i.state === 'fail'))
+
+/**
+ * 提交批量导入。
+ *
+ * 一次请求提交全部，由后端串行处理并逐条回报 —— 前端不做并发，
+ * 否则 10 个号同时打上游拉模型目录，最容易触发风控。
+ * 后端会按序号给每条排一个错开的改名/活跃时间，这里只负责把结果画出来。
+ */
+async function submitCred() {
+  const todo = credTodo.value
+  if (!todo.length) {
+    toast('先选至少一个凭据文件', 'error')
+    return
+  }
+  credBusy.value = true
+  credErr.value = ''
+  credSummary.value = null
+  for (const it of todo) {
+    it.state = 'busy'
+    it.error = ''
+  }
+  try {
+    const res = await api.wbImportCredentialBatch(todo.map((i) => ({ file: i.file, text: i.text })))
+    // 后端按提交顺序回报，逐条回填
+    todo.forEach((item, idx) => {
+      const r = res.items[idx]
+      if (!r) {
+        item.state = 'fail'
+        item.error = '服务端未返回这一条的结果'
+        return
+      }
+      if (r.ok && r.result) {
+        item.state = 'ok'
+        item.result = r.result
+      } else {
+        item.state = 'fail'
+        item.error = r.error || '导入失败'
+      }
+    })
+    credSummary.value = { created: res.created, updated: res.updated, failed: res.failed }
+    const msg = `导入完成：新建 ${res.created}，更新 ${res.updated}，失败 ${res.failed}`
+    toast(msg, res.failed ? 'error' : 'success')
+    await load()
+    wbCard.value?.load(true)
+  } catch (e: any) {
+    credErr.value = e.message || '批量导入失败'
+    for (const it of todo) {
+      if (it.state === 'busy') it.state = 'ready'
+    }
+  } finally {
+    credBusy.value = false
+  }
+}
+
+/** 结果行的状态标签 */
+function credStateLabel(it: CredItem) {
+  if (it.state === 'busy') return { text: '导入中…', cls: 'warn' }
+  if (it.state === 'ok') return { text: it.result?.created ? '已创建' : '已更新', cls: 'ok' }
+  if (it.state === 'fail') return { text: '失败', cls: 'danger' }
+  return { text: '待导入', cls: '' }
+}
+
+// ---------- WorkBuddy 积分总览 + 签到（统一卡片组件，首页/渠道页共用） ----------
+
+const wbCard = ref<InstanceType<typeof WbCreditsCard> | null>(null)
+
+/** 北京时区今天的日期串（与后端 last_checkin 口径一致） */
+function wbToday() {
+  const d = new Date()
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+
+function wbCheckedToday(p: Provider) {
+  return p.wb_auth?.last_checkin === wbToday()
+}
+
+async function wbLogout(p: Provider) {
+  const ok = await confirmDialog({
+    title: '解除授权',
+    message: `确定解除「${p.name}」的 WorkBuddy 官方授权？该渠道绑定的模型将无法继续调用，可随时重新授权。`,
+    confirmText: '解除',
+  })
+  if (!ok) return
+  try {
+    await api.wbAuthLogout(p.id)
+    toast('已解除授权')
+    await load()
+  } catch (e: any) {
+    toast(e.message || '操作失败', 'error')
+  }
+}
+
+onUnmounted(wbStopPoll)
 </script>
 
 <template>
@@ -332,9 +731,13 @@ function capBadge(capability: string) {
       </div>
       <div class="row">
         <button class="btn btn-sm" :disabled="loading" @click="load">刷新</button>
+        <button class="btn btn-sm" @click="openCred" title="用官方 CLI 的 workbuddy-&lt;uid&gt;.json 直接添加渠道">导入凭据</button>
         <button class="btn btn-primary btn-sm" @click="openCreate">新建渠道</button>
       </div>
     </div>
+
+    <!-- WorkBuddy 积分总览 + 每日签到（统一卡片，与首页共用同一组件） -->
+    <WbCreditsCard ref="wbCard" @changed="load" />
 
     <div v-if="loading" class="table-wrap">
       <table class="table">
@@ -363,17 +766,67 @@ function capBadge(capability: string) {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="p in providers" :key="p.id">
+          <tr v-for="p in providers" :key="p.id" :class="{ 'row-selected': bat.sel.value.has(p.id) }">
             <td><input type="checkbox" class="row-check" :checked="bat.sel.value.has(p.id)" @change="bat.toggleSel(p.id)" /></td>
             <td>
-              <div style="font-weight: 600">{{ p.name }}</div>
+              <div class="row" style="font-weight: 600; gap: 6px">
+                <span>{{ p.name }}</span>
+                <span
+                  v-if="p.kind === 'workbuddy'"
+                  class="badge"
+                  :class="p.wb_auth?.authorized ? 'ok' : 'warn'"
+                  :title="p.wb_auth?.authorized ? `账号 ${p.wb_auth?.nickname || p.wb_auth?.uid || ''} · ${p.wb_auth?.realm === 'global' ? '国际版' : '国内版'}` : '尚未完成官方网页 CLI 授权'"
+                >
+                  <span v-if="p.wb_auth?.authorized" class="dot" />
+                  {{ p.wb_auth?.authorized ? `已授权 · ${p.wb_auth?.nickname || (p.wb_auth?.realm === 'global' ? '国际版' : '国内版')}` : '未授权' }}
+                </span>
+                <!-- 账号生命周期状态：受限 > 观察期。两者都不参与生产路由，必须一眼可见 -->
+                <span
+                  v-if="p.kind === 'workbuddy' && p.wb_auth?.restricted_at"
+                  class="badge danger"
+                  :title="`上游判定账号受限，已自动摘出路由：${p.wb_auth?.restricted_reason || '风控封号'}（${p.wb_auth.restricted_at}）`"
+                >
+                  账号受限
+                </span>
+                <span
+                  v-else-if="p.kind === 'workbuddy' && p.wb_auth?.in_trial"
+                  class="badge warn"
+                  :title="`新账号观察期，暂不参与路由；期间照常自动签到，期满自动探测，通过才入池（截止 ${p.wb_auth?.trial_until}）`"
+                >
+                  观察期 {{ trialDaysLeft(p) }} 天
+                </span>
+                <!-- 出口代理：走代理就显示具体地址，没配就明说「直连」。
+                     账号级风控看的就是出口 IP，这一列必须一眼可见。 -->
+                <span
+                  v-if="p.wb_auth?.proxy"
+                  class="badge"
+                  :class="proxyScheme(p.wb_auth.proxy) === 'socks5' ? 'ok' : ''"
+                  :title="`出口代理：${p.wb_auth.proxy}（口令已打码）`"
+                >
+                  代理 {{ proxyHost(p.wb_auth.proxy) }}
+                </span>
+                <span
+                  v-else-if="p.kind === 'workbuddy' && p.wb_auth?.authorized"
+                  class="badge"
+                  title="未配置出口代理：该账号的请求走服务器本机 IP"
+                >
+                  直连
+                </span>
+                <span
+                  v-if="p.forward_proxy_id"
+                  class="badge info"
+                  :title="`该渠道出口经中继前向代理 /p/ 转发（访问密钥由服务端注入）`"
+                >
+                  前向代理 {{ forwardProxyTag(p) }}
+                </span>
+              </div>
               <div v-if="p.remark" class="muted clamp-1" style="font-size: 11.5px; max-width: 220px">
                 {{ p.remark }}
               </div>
             </td>
             <td><span class="badge">{{ kindLabel(p.kind) }}</span></td>
             <td class="muted nowrap">{{ p.base_urls.length }} 入口 / {{ p.api_keys.length }} 密钥</td>
-            <td class="dim">{{ strategyLabel(p.strategy) }}</td>
+            <td class="dim nowrap">{{ strategyLabel(p.strategy) }}</td>
             <td class="num dim">{{ p.model_count ?? 0 }}</td>
             <td>
               <span v-if="health[p.id]?.open" class="badge danger" :title="health[p.id]?.last_error">
@@ -391,7 +844,53 @@ function capBadge(capability: string) {
             </td>
             <td>
               <div class="row" style="justify-content: flex-end; gap: 4px">
-                <button class="btn btn-sm btn-ghost" @click="testSaved(p)">获取模型</button>
+                <template v-if="p.kind === 'workbuddy'">
+                  <span v-if="p.wb_auth?.authorized && wbCheckedToday(p)" class="badge ok" style="cursor: default" :title="`今日（${wbToday()}）已签到`">
+                    <span class="dot" />已签到
+                  </span>
+                  <button
+                    v-else-if="p.wb_auth?.authorized"
+                    class="btn btn-sm btn-ghost"
+                    :disabled="wbCheckinId === p.id"
+                    :title="p.wb_auth?.last_checkin ? `上次签到：${p.wb_auth.last_checkin}（北京时区）` : '从未签到'"
+                    @click="wbCheckin(p)"
+                  >
+                    {{ wbCheckinId === p.id ? '签到中…' : '签到' }}
+                  </button>
+                  <button
+                    v-if="p.wb_auth?.authorized"
+                    class="btn btn-sm btn-ghost"
+                    :disabled="wbImportingId === p.id"
+                    @click="wbImport(p)"
+                  >
+                    {{ wbImportingId === p.id ? '拉取中…' : '拉取模型' }}
+                  </button>
+                  <button
+                    v-if="p.wb_auth?.restricted_at"
+                    class="btn btn-sm btn-ghost"
+                    :disabled="wbTrialId === p.id"
+                    title="清除受限标记并让它重新参与路由。确认账号已恢复再点。"
+                    @click="wbTrialDo(p, 'clear')"
+                  >
+                    {{ wbTrialId === p.id ? '处理中…' : '清除受限' }}
+                  </button>
+                  <button
+                    v-else-if="p.wb_auth?.authorized && p.wb_auth?.in_trial"
+                    class="btn btn-sm btn-ghost"
+                    :disabled="wbTrialId === p.id"
+                    title="立刻做一次上线探测：通过就提前结束观察期入池，返回「账号受限」则标记摘出"
+                    @click="wbTrialDo(p, 'verify')"
+                  >
+                    {{ wbTrialId === p.id ? '探测中…' : '立即验证' }}
+                  </button>
+                  <button class="btn btn-sm btn-ghost" @click="openWBAuth(p)">
+                    {{ p.wb_auth?.authorized ? '重新授权' : '官方授权' }}
+                  </button>
+                  <button v-if="p.wb_auth?.authorized" class="btn btn-sm btn-ghost" @click="wbLogout(p)">
+                    解除授权
+                  </button>
+                </template>
+                <button v-else class="btn btn-sm btn-ghost" @click="testSaved(p)">获取模型</button>
                 <button v-if="health[p.id]?.open" class="btn btn-sm btn-ghost" @click="resetHealth(p)">
                   恢复
                 </button>
@@ -497,6 +996,55 @@ function capBadge(capability: string) {
         <input v-model="form.remark" class="input" placeholder="可选说明" />
       </div>
 
+      <div class="field">
+        <label>
+          出口代理
+          <span class="dim" style="font-weight: 400; margin-left: 6px">可选</span>
+        </label>
+        <input
+          v-model="form.proxy"
+          class="input code"
+          placeholder="留空 = 本机直连；http://host:port 或 socks5://user:pass@host:port"
+        />
+        <div class="dim" style="font-size: 11.5px; margin-top: 4px; line-height: 1.5">
+          给这个渠道单独指定出口网络。同一台机器上挂多个账号时，
+          每个账号走不同出口能避免「同一 IP 短时间登多个号」这种最明显的批量特征。
+          <template v-if="editing && currentProxyMask">
+            <br />当前已配置：<code>{{ currentProxyMask }}</code>（留空保存不会改动它）
+          </template>
+        </div>
+      </div>
+
+      <div class="field">
+        <label>
+          前向代理（中继自托管）
+          <span class="dim" style="font-weight: 400; margin-left: 6px">可选</span>
+        </label>
+        <select v-model.number="form.forward_proxy_id" class="select">
+          <option :value="0">不绑定（渠道走自己的 base_urls）</option>
+          <option
+            v-for="px in proxies"
+            :key="px.id"
+            :value="px.id"
+            :disabled="!px.enabled"
+          >
+            {{ px.name }}（/p/{{ px.slug }} → {{ px.target_base }}）{{ px.enabled ? '' : '（已禁用）' }}
+          </option>
+        </select>
+        <div class="dim" style="font-size: 11.5px; margin-top: 4px; line-height: 1.5">
+          绑定后整渠道出口自动改写为
+          <code>https://&lt;中继&gt;/p/{{ proxies.find((x) => x.id === form.forward_proxy_id)?.slug || 'slug' }}</code>，
+          访问密钥由服务端注入（前端不感知，也不用在渠道里填 X-Proxy-Key）。
+          上游密钥可收口在代理条目里（代理的 api_key 会覆盖渠道密钥）；留空则继续用本渠道的密钥。
+          <template v-if="form.forward_proxy_id && boundProxyName">
+            <br />当前绑定：<code>{{ boundProxyName }}</code>
+          </template>
+          <template v-if="!proxies.length">
+            <br />还没有前向代理，先到「前向代理」页创建一条。
+          </template>
+        </div>
+      </div>
+
       <label class="switch">
         <input v-model="form.enabled" type="checkbox" />
         <span class="track" />
@@ -567,5 +1115,224 @@ function capBadge(capability: string) {
         </div>
       </template>
     </Modal>
+
+    <!-- WorkBuddy 凭据文件导入（支持一次多选，逐个错峰上线） -->
+    <Modal
+      v-if="credOpen"
+      title="从凭据文件添加 WorkBuddy 渠道"
+      :subtitle="credSummary
+        ? `新建 ${credSummary.created} 个、更新 ${credSummary.updated} 个、失败 ${credSummary.failed} 个`
+        : '可一次选多个 workbuddy-<uid>.json：先校验令牌，再建渠道并导入官方模型目录。'"
+      @close="closeCred"
+    >
+      <!-- 选择视图 -->
+      <template v-if="!credSummary">
+        <div class="field">
+          <label>凭据文件</label>
+          <div class="row" style="gap: 8px; align-items: center; flex-wrap: wrap">
+            <label class="btn btn-sm" style="cursor: pointer">
+              选择文件
+              <input
+                type="file"
+                accept=".json,application/json"
+                multiple
+                style="display: none"
+                @change="onCredFiles"
+              />
+            </label>
+            <span class="muted" style="font-size: 12.5px">
+              {{ credItems.length ? `已选 ${credItems.length} 个` : '支持多选，一次导入一批' }}
+            </span>
+            <button v-if="credItems.length && !credBusy" class="btn btn-sm btn-ghost" @click="credItems = []">
+              清空
+            </button>
+          </div>
+          <div class="hint">
+            文件里应包含 <span class="mono">account.uid</span> 与
+            <span class="mono">auth.accessToken / refreshToken</span>；uid 与到期时间缺失时会从令牌载荷里自动读取。
+            新账号会按顺序错开：<b>各自随机等待几分钟后才改名</b>，更晚才发第一条活跃消息。
+          </div>
+        </div>
+
+        <div v-if="credItems.length" class="cred-list">
+          <div v-for="it in credItems" :key="it.key" class="cred-row">
+            <div style="min-width: 0; flex: 1">
+              <div class="row" style="gap: 6px; flex-wrap: wrap">
+                <b class="clamp-1" style="max-width: 260px; font-size: 12.5px">{{ it.file }}</b>
+                <span class="badge" :class="credStateLabel(it).cls">
+                  <span v-if="credStateLabel(it).cls === 'ok'" class="dot" />
+                  {{ credStateLabel(it).text }}
+                </span>
+              </div>
+              <div class="muted" style="font-size: 11.5px; margin-top: 3px">{{ it.account }}</div>
+              <div v-if="it.expiry" class="dim" style="font-size: 11px; margin-top: 2px">
+                令牌到期：{{ it.expiry }}
+              </div>
+              <div v-if="it.error" style="color: var(--danger); font-size: 11.5px; margin-top: 3px">
+                {{ it.error }}
+              </div>
+            </div>
+            <button
+              v-if="!credBusy"
+              class="btn btn-sm btn-ghost"
+              title="从待导入列表移除（不影响已导入的渠道）"
+              @click="removeCred(it.key)"
+            >
+              移除
+            </button>
+          </div>
+        </div>
+
+        <div v-if="credErr" class="card" style="padding: 10px 12px; color: var(--danger); font-size: 12.5px">
+          {{ credErr }}
+        </div>
+      </template>
+
+      <!-- 结果视图 -->
+      <template v-else>
+        <div class="cred-list">
+          <div v-for="it in credItems" :key="it.key" class="cred-row">
+            <div style="min-width: 0; flex: 1">
+              <div class="row" style="gap: 6px; flex-wrap: wrap">
+                <b class="clamp-1" style="max-width: 230px; font-size: 12.5px">
+                  {{ it.result?.name || it.file }}
+                </b>
+                <span class="badge" :class="credStateLabel(it).cls">
+                  <span v-if="credStateLabel(it).cls === 'ok'" class="dot" />
+                  {{ credStateLabel(it).text }}
+                </span>
+                <span v-if="it.result?.schedule" class="badge">
+                  {{ it.result.schedule.rename_in_min }} 分钟后改名
+                </span>
+              </div>
+              <div v-if="it.result" class="muted" style="font-size: 11.5px; margin-top: 4px">
+                账号 {{ it.result.account.nickname || '—' }}
+                （{{ it.result.account.realm === 'global' ? '国际版' : '国内版' }}）
+                · <b>{{ it.result.imported }}</b> 个模型已进模型库
+                <template v-if="it.result.credits">· 积分 {{ it.result.credits.remain }}</template>
+              </div>
+              <div v-if="it.result?.schedule" class="dim" style="font-size: 11px; margin-top: 3px">
+                错峰计划：{{ it.result.schedule.rename_in_min }} 分钟后自动改名 ·
+                {{ it.result.schedule.active_in_min }} 分钟后首次活跃 ·
+                观察期约 {{ it.result.schedule.trial_in_hour }} 小时
+              </div>
+              <div v-if="it.result?.warning" style="color: var(--warn); font-size: 11.5px; margin-top: 3px">
+                {{ it.result.warning }}
+              </div>
+              <div v-if="it.error" style="color: var(--danger); font-size: 11.5px; margin-top: 3px">
+                {{ it.error }}
+              </div>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <template #footer>
+        <div class="spacer" />
+        <button class="btn" @click="closeCred">{{ credSummary ? '完成' : '取消' }}</button>
+        <button
+          v-if="!credSummary"
+          class="btn btn-primary"
+          :disabled="credBusy || !credItems.length"
+          @click="submitCred"
+        >
+          <span v-if="credBusy" class="spinner" />
+          <span v-else>校验并导入 {{ credItems.length ? `(${credItems.length})` : '' }}</span>
+        </button>
+      </template>
+    </Modal>
+
+    <!-- WorkBuddy 官方网页 CLI 授权 -->
+    <Modal
+      v-if="wbOpen"
+      :title="`WorkBuddy 官方授权 · ${wbProvider?.name || ''}`"
+      subtitle="浏览器完成官方登录后，自动拿到令牌并拉取模型、注释与倍率。"
+      @close="closeWB"
+    >
+      <div v-if="wbProvider?.wb_auth?.authorized && wbStep === 'idle'" class="card" style="padding: 12px; margin-bottom: 14px">
+        <span class="badge ok"><span class="dot" />当前已授权</span>
+        <span class="muted" style="margin-left: 8px; font-size: 12.5px">
+          账号 {{ wbProvider?.wb_auth?.nickname || wbProvider?.wb_auth?.uid || '—' }} ·
+          {{ wbProvider?.wb_auth?.realm === 'global' ? '国际版' : '国内版' }}
+        </span>
+      </div>
+
+      <!-- 第一步：选域并获取授权链接 -->
+      <template v-if="wbStep === 'idle'">
+        <div class="field">
+          <label>账号版本</label>
+          <select v-model="wbRealm" class="select">
+            <option value="cn">国内版（codebuddy.cn）</option>
+            <option value="global">国际版（workbuddy.ai）</option>
+          </select>
+          <div class="hint">选错版本会登录到另一个账号体系；重新授权会覆盖旧令牌。</div>
+        </div>
+        <div class="row" style="justify-content: flex-end; margin-top: 8px">
+          <button class="btn btn-primary" :disabled="wbStarting" @click="wbStart">
+            <span v-if="wbStarting" class="spinner" />
+            <span v-else>获取授权链接</span>
+          </button>
+        </div>
+      </template>
+
+      <!-- 第二步：等待浏览器登录，前端每 2 秒轮询 -->
+      <template v-else-if="wbStep === 'waiting'">
+        <div class="card" style="padding: 14px">
+          <div class="row"><span class="spinner" /> <span>{{ wbMsg || '等待浏览器登录完成…' }}</span></div>
+          <div class="hint" style="margin-top: 10px">
+            1. 点击下方链接在新窗口打开官方登录页；2. 完成登录后本窗口会自动检测到并继续。
+          </div>
+          <div class="row" style="margin-top: 10px; gap: 8px">
+            <a :href="wbAuthUrl" target="_blank" rel="noopener" class="btn btn-primary btn-sm">打开登录页</a>
+            <button
+              class="btn btn-sm btn-ghost"
+              @click="copyText(wbAuthUrl).then((ok) => toast(ok ? '已复制链接' : '复制失败', ok ? 'success' : 'error'))"
+            >
+              复制链接
+            </button>
+          </div>
+          <div class="mono clamp-1 muted" style="font-size: 11px; margin-top: 8px; max-width: 100%">
+            {{ wbAuthUrl }}
+          </div>
+        </div>
+      </template>
+
+      <!-- 第三步：完成 -->
+      <template v-else>
+        <div class="card" style="padding: 14px">
+          <div class="row"><span class="badge ok"><span class="dot" />授权完成</span></div>
+          <div style="margin-top: 8px">{{ wbMsg }}</div>
+          <div class="muted" style="font-size: 12.5px; margin-top: 4px">
+            <b>{{ wbImported }}</b> 个官方模型已进「模型库」（含中文注释与倍率）。<br />
+            需要对外提供时，去「模型」页点「快速建模」一键把同族上游聚合成对外模型；点渠道上的「拉取模型」可随时刷新目录。
+          </div>
+        </div>
+      </template>
+
+      <template #footer>
+        <div class="spacer" />
+        <button class="btn" @click="closeWB">{{ wbStep === 'done' ? '完成' : '关闭' }}</button>
+      </template>
+    </Modal>
   </div>
 </template>
+
+<style scoped>
+/* 凭据批量导入的待导入 / 结果列表 */
+.cred-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 4px;
+  max-height: 46vh;
+  overflow-y: auto;
+}
+.cred-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 11px;
+  border: 1px solid rgba(127, 127, 127, 0.18);
+  border-radius: 9px;
+}
+</style>

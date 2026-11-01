@@ -280,7 +280,7 @@ const sideOpen = ref(false)
 /* 窄屏：左栏收成抽屉 */
 @media (max-width: 860px) {
   .agent-page {
-    height: calc(100dvh - var(--topbar-h) - var(--tabbar-h) - var(--safe-bottom) - 12px);
+    height: calc(100dvh - var(--tabbar-h, 0px) - var(--safe-bottom, 0px) - 36px);
     min-height: 380px;
   }
   .agent-side {

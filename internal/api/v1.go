@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"happy-relay/internal/relay"
@@ -42,20 +44,139 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request, key store.
 		if n := m.EffectiveContextLength(); n > 0 {
 			entry["context_length"] = n
 		}
+		// 附带思考等级能力：客户端据此决定要不要给用户展示「思考强度」选项。
+		if r := reasoningInfo(relay.ReasoningOf(m)); r != nil {
+			entry["reasoning"] = r
+		}
 		data = append(data, entry)
 	}
 	// 自动模型：按任务难度在已启用的文本模型里挑选。
 	if hasChat && keyAllowed(key, relay.AutoModelName) {
-		data = append([]map[string]any{{
+		autoEntry := map[string]any{
 			"id":         relay.AutoModelName,
 			"object":     "model",
 			"created":    created,
 			"owned_by":   "relay",
 			"capability": store.CapChat,
 			"auto":       true,
-		}}, data...)
+		}
+		// auto 每轮实际落到哪个模型不确定，这里给出候选并集，
+		// 让客户端知道「设了档位不会必然失效」。
+		if r := autoReasoningInfo(models); r != nil {
+			autoEntry["reasoning"] = r
+		}
+		data = append([]map[string]any{autoEntry}, data...)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
+}
+
+// reasoningInfo 把模型的思考能力转成对外 JSON；不支持思考时返回 nil（不输出该字段）。
+func reasoningInfo(spec relay.ReasoningSpec) map[string]any {
+	if !spec.Supported || len(spec.Levels) == 0 {
+		return nil
+	}
+	out := map[string]any{
+		"supported":   true,
+		"levels":      spec.Levels,
+		"default":     spec.Default,
+		"granularity": spec.Granularity,
+		"param":       "reasoning_effort",
+		"dialect":     spec.Dialect,
+	}
+	if spec.AlwaysOn {
+		out["always_on"] = true
+	}
+	if spec.Source != "" {
+		out["source"] = spec.Source
+	}
+	return out
+}
+
+// autoReasoningInfo 汇总所有候选对话模型的思考能力，取档位并集。
+func autoReasoningInfo(models []store.Model) map[string]any {
+	seen := map[string]bool{}
+	var levels []string
+	for _, m := range models {
+		if m.Capability != store.CapChat || m.Name == relay.AutoModelName {
+			continue
+		}
+		spec := relay.ReasoningOf(m)
+		if !spec.Supported {
+			continue
+		}
+		for _, l := range spec.Levels {
+			if !seen[l] {
+				seen[l] = true
+				levels = append(levels, l)
+			}
+		}
+	}
+	if len(levels) == 0 {
+		return nil
+	}
+	// 按阶梯排序，保证输出稳定。
+	ordered := make([]string, 0, len(levels))
+	for _, l := range relay.ReasoningLadder {
+		if seen[l] {
+			ordered = append(ordered, l)
+		}
+	}
+	return map[string]any{
+		"supported":   true,
+		"levels":      ordered,
+		"default":     relay.ReasoningMedium,
+		"granularity": relay.GranularityLevels,
+		"param":       "reasoning_effort",
+		"union":       true,
+	}
+}
+
+// handleReasoningCatalog 对外暴露思考等级目录：档位定义 + 每个可调用模型的支持情况。
+// 客户端只要拿到这一张表，就能决定给用户展示哪些思考强度选项。
+func (s *Server) handleReasoningCatalog(w http.ResponseWriter, r *http.Request, key store.APIKey) {
+	levels := make([]map[string]any, 0, len(relay.ReasoningLadder))
+	for i, l := range relay.ReasoningLadder {
+		levels = append(levels, map[string]any{"id": l, "rank": i, "label": reasoningLevelLabel(l)})
+	}
+	models := s.filterUsableModels(mustListModels(s))
+	items := make([]map[string]any, 0, len(models))
+	for _, m := range models {
+		if !m.Enabled || !keyAllowed(key, m.Name) {
+			continue
+		}
+		if m.Capability != store.CapChat {
+			continue
+		}
+		info := reasoningInfo(relay.ReasoningOf(m))
+		items = append(items, map[string]any{
+			"id":        m.Name,
+			"reasoning": info, // nil 序列化为 null，表示不支持思考
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"object": "reasoning.catalog",
+		"levels": levels,
+		// 设置方式：在 /v1/chat/completions 请求体里带 reasoning_effort 即可。
+		"request_field": "reasoning_effort",
+		"models":        items,
+	})
+}
+
+// reasoningLevelLabel 是档位的中文说明，供面板与文档直接使用。
+func reasoningLevelLabel(level string) string {
+	switch level {
+	case relay.ReasoningOff:
+		return "关闭思考"
+	case relay.ReasoningMinimal:
+		return "最低（极短思考）"
+	case relay.ReasoningLow:
+		return "低"
+	case relay.ReasoningMedium:
+		return "中"
+	case relay.ReasoningHigh:
+		return "高（深度思考）"
+	}
+	return level
 }
 
 // ---------- /v1/skills ----------
@@ -90,6 +211,30 @@ func (s *Server) handleSkillCatalog(w http.ResponseWriter, r *http.Request, key 
 
 // ---------- /v1/chat/completions ----------
 
+// forceReasoningLevel 把请求里的思考设置统一改成指定档位。
+//
+// 客户端可能用 reasoning_effort / reasoning / thinking / thinking_budget / enable_thinking
+// 任何一种写法表达同一个意图，而 ParseReasoningRequest 有固定优先级，
+// 所以必须把其它写法清掉、只留一个权威字段，否则降档会被客户端原始字段盖回去。
+// Raw 与 Options 都要清：buildBody 是先铺 Raw 再用 Options 覆盖，
+// 只改一个都会在 body 里留下自相矛盾的字段。
+func forceReasoningLevel(in *relay.ChatInput, level string) {
+	keys := []string{"reasoning", "thinking", "thinking_budget", "enable_thinking"}
+	for _, m := range []map[string]any{in.Raw, in.Options} {
+		if m == nil {
+			continue
+		}
+		for _, k := range keys {
+			delete(m, k)
+		}
+		if level == relay.ReasoningOff {
+			delete(m, "reasoning_effort")
+			continue
+		}
+		m["reasoning_effort"] = level
+	}
+}
+
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, key store.APIKey) {
 	raw, err := decodeMap(r)
 	if err != nil {
@@ -105,6 +250,8 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, key store.AP
 		writeErr(w, http.StatusBadRequest, "invalid_request_error", "缺少必填字段 model")
 		return
 	}
+	// 会话亲和：让同一段长对话的连续请求尽量落到同一个上游，命中上游的 prompt cache。
+	in.AffinityKey = relay.AffinityKeyFromRequest(raw, r.Header)
 	if !keyAllowed(key, in.Model) {
 		writeErr(w, http.StatusForbidden, "invalid_request_error", "该 API 秘钥无权调用模型 "+in.Model)
 		return
@@ -231,29 +378,57 @@ func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKe
 		sse := newSSEWriter(w)
 		created := time.Now().Unix()
 		id := "chatcmpl-" + shortID()
-		first := true
 		var contentBuf, reasoningBuf strings.Builder
+		finishSent := false
 		stopHeartbeat := s.startHeartbeat(sse)
+
+		// 首发 role 帧：上游 1.2s 内没吐字就由定时器抢发，让客户端立刻拿到一个
+		// 数据帧；上游先出字则由下面的增量协程发。两者都走 fire()，不会重发。
+		prelude := &streamPrelude{send: func() {
+			_ = sse.send(map[string]any{
+				"id": id, "object": "chat.completion.chunk", "created": created, "model": activeModel.Name,
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"role": "assistant"}, "finish_reason": nil}},
+			})
+			// 补写注释填充：把「不理会 X-Accel-Buffering 的缓冲型反代」的缓冲区撑满，
+			// 逼它把响应头和刚才那个 role 帧刷给客户端。只在抢发时做——
+			// 上游本来就吐字顺畅时不需要，省流量。见 sseWriter.pad 的注释。
+			sse.pad(s.options().StreamPadKB)
+		}}
+		stopPrelude := prelude.arm(streamPreludeDelay)
+
+		// 静默期补写填充：首刷把边缘缓冲区清空之后，若上游又一次长时间不出字，
+		// 心跳那 14 字节永远攒不够阈值，客户端会重新收不到东西。这里按 100s
+		// 的节奏在「真的没人说话」时补一刀。见 startQuietPad 的注释。
+		var lastContent atomic.Int64
+		stopQuietPad := s.startQuietPad(sse, s.options().StreamPadKB, streamPadInterval, &lastContent)
+
 		out, usedProvider, usedModel, err := callChat(s.smoothEmit(func(d relay.StreamDelta) error {
 			chunk := map[string]any{
 				"id": id, "object": "chat.completion.chunk", "created": created, "model": activeModel.Name,
 			}
 			delta := map[string]any{}
-			if first {
+			// role 只出现在首发帧：已被抢发过就不要再带，免得严格客户端叠加出 assistantassistant。
+			// 这里同时把首发权据为己有，定时器随后再触发也只会空转。
+			prelude.mu.Lock()
+			needRole := !prelude.sent
+			prelude.sent = true
+			prelude.mu.Unlock()
+			if needRole {
 				role := d.Role
 				if role == "" {
 					role = "assistant"
 				}
 				delta["role"] = role
-				first = false
 			}
 			if d.Content != "" {
 				delta["content"] = d.Content
 				contentBuf.WriteString(d.Content)
+				lastContent.Store(time.Now().UnixNano())
 			}
 			if d.Reasoning != "" {
 				delta["reasoning_content"] = d.Reasoning
 				reasoningBuf.WriteString(d.Reasoning)
+				lastContent.Store(time.Now().UnixNano())
 			}
 			if len(d.ToolCalls) > 0 {
 				delta["tool_calls"] = toolCallChunks(d.ToolCalls)
@@ -261,18 +436,30 @@ func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKe
 			choice := map[string]any{"index": 0, "delta": delta, "finish_reason": nil}
 			if d.FinishReason != "" {
 				choice["finish_reason"] = d.FinishReason
+				finishSent = true
 			}
 			chunk["choices"] = []any{choice}
 			if d.Usage != nil {
 				chunk["usage"] = usageMap(*d.Usage)
 			}
-			if len(delta) == 0 {
+			// 结束块（delta 为空但带 finish_reason）必须发出去：客户端靠它判定流正常收尾。
+			// 只丢弃「无内容也无结束标记」的纯空块。
+			if len(delta) == 0 && d.FinishReason == "" {
 				return nil
 			}
 			return sse.send(chunk)
 		}))
+		stopPrelude()
 		stopHeartbeat()
+		stopQuietPad()
 		latency := time.Since(start).Milliseconds()
+		// 思考吃满 max_tokens 时正文为空、finish_reason=length。响应内容不动（那是上游
+		// 的语义），但必须留一条可 grep 的告警：否则用户只看到「模型返回空」，
+		// 而这在大 max_tokens + 高思考档位的组合下很容易发生。
+		if out != nil && out.FinishReason == "length" && contentBuf.Len() == 0 && reasoningBuf.Len() > 0 {
+			log.Printf("[relay] 模型 %s（渠道 %s）的思考过程吃满了 max_tokens，正文为空（思考 %d 字）。客户端应调大 max_tokens 或降低思考档位。",
+				usedModel, safeName(usedProvider, firstProvider(ps)), reasoningBuf.Len())
+		}
 		if err != nil {
 			sse.send(map[string]any{"error": map[string]any{"message": err.Error(), "type": "upstream_error"}})
 			if withMeta {
@@ -287,6 +474,18 @@ func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKe
 				Error: err.Error(), RequestBody: requestBody,
 			})
 			return
+		}
+		// 兜底：上游全程没发 finish_reason（如 WorkBuddy 官方流）时补一个收尾块，
+		// 避免严格客户端报「Stream ended without finish_reason」。
+		if !finishSent {
+			fr := "stop"
+			if out != nil && out.FinishReason != "" {
+				fr = out.FinishReason
+			}
+			_ = sse.send(map[string]any{
+				"id": id, "object": "chat.completion.chunk", "created": created, "model": activeModel.Name,
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": fr}},
+			})
 		}
 		if out != nil && out.Usage.TotalTokens > 0 {
 			sse.send(map[string]any{
@@ -336,6 +535,38 @@ func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKe
 		writeErr(w, http.StatusBadGateway, "upstream_error", err.Error())
 		return
 	}
+	// 长输出保障：思考过程把 max_tokens 吃光、正文空手而归时，降一档思考重试一次。
+	//
+	// 只在非流式、非 auto 模式下做：流式等发现问题时思考内容已经推给客户端了，
+	// 重试只会让客户端收到两份自相矛盾的数据；auto 模式下调哪个模型的档说不清。
+	// 触发条件是「正文空 + 有思考 + finish=length」——这种原响应等于没用，
+	// 重试一次没有更坏的结果，所以默认开启（reasoning_fallback）。
+	reasoningFallbackUsed := false
+	if opts.ReasoningFallback && len(autoCandidates) == 0 && err == nil && out != nil &&
+		out.Content == "" && out.Reasoning != "" && len(out.ToolCalls) == 0 && out.FinishReason == "length" {
+		spec := relay.ReasoningOf(m)
+		level, _ := relay.EffectiveReasoning(spec, relay.ParseReasoningRequest(in.Options), m.Config)
+		if lower := relay.LowerReasoningLevel(spec, level); lower != "" {
+			log.Printf("[relay] 模型 %s 的思考吃满 max_tokens、正文为空（思考 %d 字），降档 %s→%s 重试一次",
+				usedModel, len(out.Reasoning), level, lower)
+			forceReasoningLevel(in, lower)
+			retryOut, retryProvider, retryModel, retryErr := callChat(nil)
+			switch {
+			case retryErr != nil:
+				log.Printf("[relay] 降档重试也失败了：%v（沿用原响应）", retryErr)
+			case retryOut != nil && retryOut.Content != "":
+				out, usedProvider, usedModel, err = retryOut, retryProvider, retryModel, nil
+				reasoningFallbackUsed = true
+				latency = time.Since(start).Milliseconds()
+			default:
+				fr := "stop"
+				if retryOut != nil && retryOut.FinishReason != "" {
+					fr = retryOut.FinishReason
+				}
+				log.Printf("[relay] 降档重试后正文仍为空（finish=%s），沿用原响应", fr)
+			}
+		}
+	}
 	message := map[string]any{"role": "assistant", "content": out.Content}
 	if out.Reasoning != "" {
 		message["reasoning_content"] = out.Reasoning
@@ -357,6 +588,10 @@ func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKe
 	}
 	if withMeta {
 		resp["provider"] = usedProvider.Name
+		if reasoningFallbackUsed {
+			// 标记这次响应是降档重试得来的，便于审计「为什么和上次不一样」。
+			resp["reasoning_fallback"] = true
+		}
 		if out.UpstreamName != "" && out.UpstreamName != usedModel {
 			resp["upstream"] = out.UpstreamName
 		}
@@ -1212,8 +1447,30 @@ func toolCallsJSON(calls []relay.ToolCall) []map[string]any {
 	return out
 }
 
+// toolCallChunks 把「增量帧」里的工具调用转成 OpenAI 的 SSE delta 形状。
+//
+// 只带 index 和本帧新增的 arguments；id / type / function.name 只在首次出现该
+// 调用的那一帧带上。标准客户端合并 delta 的规则是「同名 string 字段直接拼接」，
+// 重复发 name 会拼成 get_weatherget_weather、重复发 type 会拼成 functionfunction，
+// 所以这里绝不能在后续帧重复它们。index 用上游给的真实序号，保证并行调用各拼各的。
 func toolCallChunks(calls []relay.ToolCall) []map[string]any {
-	return toolCallsJSON(calls)
+	out := make([]map[string]any, 0, len(calls))
+	for _, c := range calls {
+		fn := map[string]any{"arguments": c.Arguments}
+		item := map[string]any{"index": c.Index, "function": fn}
+		// 首帧（带 id 或 name 的那一帧）才需要 id / type；之后不再重复。
+		if c.ID != "" || c.Name != "" {
+			item["type"] = "function"
+			if c.ID != "" {
+				item["id"] = c.ID
+			}
+		}
+		if c.Name != "" {
+			fn["name"] = c.Name
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 func toStringList(v any) []string {

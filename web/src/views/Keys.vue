@@ -176,7 +176,7 @@ function expired(k: APIKey) {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="k in list" :key="k.id">
+          <tr v-for="k in list" :key="k.id" :class="{ 'row-selected': bat.sel.value.has(k.id) }">
             <td><input type="checkbox" class="row-check" :checked="bat.sel.value.has(k.id)" @change="bat.toggleSel(k.id)" /></td>
             <td>
               <div style="font-weight: 600">{{ k.name }}</div>

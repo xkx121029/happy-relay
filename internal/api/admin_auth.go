@@ -69,6 +69,12 @@ func adminPublicPath(method, path string) bool {
 		return true
 	case strings.HasPrefix(path, "/api/user/"):
 		return true
+	case strings.HasPrefix(path, "/api/trae/proxy"):
+		// TRAE 官网反向代理：iframe 带不了管理员密码头，且上游主机已写死
+		// （仅 www.trae.cn / lf-cdn.trae.com.cn），无法被当成通用 SSRF 通道。
+		return true
+	case strings.HasPrefix(path, "/api/trae/cdn"):
+		return true
 	case path == "/api/portal/links" && method == http.MethodGet:
 		return true
 	}

@@ -4,6 +4,8 @@ import { useRouter } from 'vue-router'
 import { api, type Overview, type StatsReport } from '../api'
 import { capLabel, fmtNumber, fmtTime, relative } from '../utils'
 import { prefs, toast } from '../store'
+import WbCreditsCard from '../components/WbCreditsCard.vue'
+import WbLifecycleCard from '../components/WbLifecycleCard.vue'
 
 const router = useRouter()
 const data = ref<Overview | null>(null)
@@ -186,18 +188,20 @@ function taskLabel(status: string) {
     </div>
 
     <template v-else>
+      <!-- 工作台信息版式：主卡（累计调用大读数 + 环比胶囊）+ 侧卡（耗时/资源） -->
       <div class="grid cols-4" style="margin-bottom: 16px">
-        <div class="stat stat-brand">
-          <div class="label">累计调用</div>
-          <div class="value">{{ fmtNumber(stats.total_calls) }}</div>
-          <div class="foot">今日 {{ fmtNumber(stats.today_calls) }} 次</div>
-        </div>
-        <div class="stat" :class="stats.success_rate >= 95 ? 'stat-ok' : 'stat-warn'">
-          <div class="label">成功率</div>
-          <div class="value" :style="{ color: stats.success_rate >= 95 ? 'var(--ok)' : 'var(--warn)' }">
-            {{ stats.success_rate.toFixed(1) }}%
+        <div class="stat stat-brand stat-hero" style="grid-column: span 2">
+          <div class="row" style="justify-content: space-between; align-items: flex-start">
+            <div class="label">累计调用</div>
+            <span
+              class="delta-pill"
+              :class="stats.success_rate >= 95 ? 'ok' : stats.success_rate >= 70 ? 'warn' : 'danger'"
+            >
+              成功率 {{ stats.success_rate.toFixed(1) }}%
+            </span>
           </div>
-          <div class="foot">失败 {{ fmtNumber(stats.failed_calls) }} 次</div>
+          <div class="value">{{ fmtNumber(stats.total_calls) }}</div>
+          <div class="foot">今日 {{ fmtNumber(stats.today_calls) }} 次 · 失败 {{ fmtNumber(stats.failed_calls) }} 次</div>
         </div>
         <div class="stat">
           <div class="label">平均耗时</div>
@@ -210,6 +214,10 @@ function taskLabel(status: string) {
           <div class="foot">{{ stats.models }} 模型 · {{ stats.keys }} 秘钥</div>
         </div>
       </div>
+
+      <!-- WorkBuddy 积分总览 + 每日签到（与渠道页共用同一张卡片，无账号时自动隐藏） -->
+      <WbCreditsCard @changed="load(true)" />
+      <WbLifecycleCard @changed="load(true)" />
 
       <div class="grid cols-2" style="margin-bottom: 16px">
         <div class="card">

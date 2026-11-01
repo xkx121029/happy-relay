@@ -86,9 +86,14 @@ function toggleStep(mi: number, si: number) {
 
 const STORAGE_KEY = 'agent.chat.v1'
 
+// 本地留存的对话条数上限。
+// 原来只留 40 条：长对话超过 40 条后，刷新页面或重开 Agent 就会凭空少一大截上下文，
+// 表现为「agent 忘了 / 答不全」。localStorage 单条约 5MB，200 条足够放下。
+const MAX_SAVED_MESSAGES = 200
+
 function saveChat() {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(msgs.value.slice(-40)))
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(msgs.value.slice(-MAX_SAVED_MESSAGES)))
   } catch {}
 }
 function restoreChat() {

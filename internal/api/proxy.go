@@ -40,7 +40,7 @@ func (s *Server) resolveUpstream(model string) (relay.Upstream, store.Model, err
 
 // proxySupported 仅对 OpenAI 兼容 / 智谱上游开放透传接口。
 func proxySupported(kind string) bool {
-	return kind == store.KindOpenAI || kind == store.KindZhipu
+	return kind == store.KindOpenAI || kind == store.KindZhipu || kind == store.KindWorkBuddy
 }
 
 func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request, key store.APIKey) {

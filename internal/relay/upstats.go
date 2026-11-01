@@ -21,6 +21,10 @@ const (
 	// statDeprioritizeFails 连续失败达到该次数的上游，在尝试队列里排到尾部
 	//（不剔除——熔断负责硬切断，画像只做软降权，避免误杀偶发失败的上游）。
 	statDeprioritizeFails = 3
+	// statDeprioritizeFor 是降权的冷却观察窗：只有「最近这么久内还在失败」才降权。
+	// 没有这个窗口，连续失败数就只能靠「成功」清零，而被降权的上游永远排在队尾、
+	// 永远拿不到成功机会——上游侧问题修好之后它仍然上不了场（死锁）。
+	statDeprioritizeFor = 10 * time.Minute
 	// statFlushDelay 脏数据防抖落盘间隔。
 	statFlushDelay = 5 * time.Second
 )
@@ -152,7 +156,7 @@ func (g *statGuard) scheduleFlushLocked() {
 	})
 }
 
-// deprioritize 把连续失败达到阈值的目标稳定地移到队尾：
+// deprioritize 把连续失败达到阈值且「仍在失败期」的目标稳定地移到队尾：
 // 原顺序里靠前的仍然尽量先试，只是「最近老挂的」让路。全部失败时顺序不变，不会死局。
 func (g *statGuard) deprioritize(ts []Target) []Target {
 	if g == nil || len(ts) <= 1 {
@@ -164,7 +168,7 @@ func (g *statGuard) deprioritize(ts []Target) []Target {
 	tail := make([]Target, 0, len(ts))
 	for _, t := range ts {
 		s := g.items[statKey{t.Provider.ID, t.UpstreamName}]
-		if s != nil && s.ConsecFails >= statDeprioritizeFails {
+		if s != nil && s.ConsecFails >= statDeprioritizeFails && s.failingRecently(statDeprioritizeFor) {
 			tail = append(tail, t)
 		} else {
 			head = append(head, t)
@@ -174,6 +178,19 @@ func (g *statGuard) deprioritize(ts []Target) []Target {
 		return ts
 	}
 	return append(head, tail...)
+}
+
+// failingRecently 判断该上游最近是否还在失败（在冷却窗内）。
+// 时间戳缺失或解析不了时按「不在失败期」处理：宁可多试一次，也不要把它永久压在队尾。
+func (s *upstreamStat) failingRecently(within time.Duration) bool {
+	if s == nil || strings.TrimSpace(s.LastFailAt) == "" {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339, s.LastFailAt)
+	if err != nil {
+		return false
+	}
+	return time.Since(t) < within
 }
 
 // Snapshot 返回某个目标的画像（面板展示用）。

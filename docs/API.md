@@ -1,13 +1,19 @@
 # 接口文档
 
-中转站有两套接口，彼此完全隔离：
+中转站有三套接口，彼此完全隔离：
 
 | 前缀 | 用途 | 鉴权 |
 | --- | --- | --- |
 | `/v1/*` | 对外统一接口，给第三方客户端（ChatBox、NextChat、Cherry Studio、自写脚本等）调用 | 必须携带 `Authorization: Bearer sk-xxx` |
-| `/api/*` | 面板管理接口，仅供自带的网页控制台使用 | 无（自用场景，服务不应直接暴露到公网） |
+| `/api/*` | 面板管理接口，仅供自带的网页控制台使用 | 管理员密码（`X-Admin-Password` 头） |
+| `/open/v1/*` | **开放管理 API**，把全部管理能力开放给脚本与 CI | 独立 API Token（`Authorization: Bearer`），默认脱敏 |
 
 所有请求与响应均为 JSON（UTF-8）。流式对话使用 SSE。
+
+> **需要用 API 建模、建模型库、批量操作吗？** 看 [OPEN_API.md](OPEN_API.md)——
+> `/open/v1/*` 提供了渠道/模型/模型库/密钥/日志/设置的全套管理接口，
+> 以及「探测入库 → 批量聚合 → 一键接入」三类组合式编排接口。
+> 未配置 `RELAY_ADMIN_API_TOKENS` 时该族接口一律 401（fail-closed）。
 
 ---
 
@@ -128,6 +134,16 @@ data: [DONE]
 无论上游是 OpenAI、Gemini 还是 Anthropic，出去的格式都统一成这样，客户端只需实现一套解析。
 
 工具调用（function calling）同样按 OpenAI 格式透传与回传；流式下 `tool_calls` 的 `arguments` 已做分片拼接。
+
+思考等级（可选）：请求体里带 `reasoning_effort` 即可，转运层会按渠道类型翻译成上游真正认识的参数。
+
+```json
+{ "model": "deepseek-v4.1-flash", "reasoning_effort": "high", "messages": [{ "role": "user", "content": "hi" }] }
+```
+
+支持的写法：`reasoning_effort`、`reasoning: {"effort": "high"}`、`reasoning: "high"`、
+`thinking: {"type":"enabled","budget_tokens":N}`、`thinking_budget: N`、`enable_thinking: false`。
+模型支持的档位用 `GET /v1/reasoning` 查；传入不支持的档位会被收敛到最近的一档，不会报错。
 
 ---
 
@@ -379,6 +395,56 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 | --- | --- | --- |
 | GET | `/healthz` | 返回 `{"status":"ok"}`，不需要鉴权，供部署探活 |
 
+### 9.1 思考等级 `GET /v1/reasoning`
+
+列出全部对外模型的思考能力，客户端据此决定是否显示档位选择器。
+
+```bash
+curl http://127.0.0.1:8787/v1/reasoning -H "Authorization: Bearer sk-xxxxxxxx"
+```
+
+```jsonc
+{
+  "levels": [
+    { "id": "off", "label": "关闭思考", "rank": 0 },
+    { "id": "minimal", "label": "最低（极短思考）", "rank": 1 },
+    { "id": "low", "label": "低", "rank": 2 },
+    { "id": "medium", "label": "中", "rank": 3 },
+    { "id": "high", "label": "高（深度思考）", "rank": 4 }
+  ],
+  "models": [
+    {
+      "id": "deepseek-v4.1-flash",
+      "reasoning": {
+        "supported": true,
+        "dialect": "reasoning_effort",
+        "levels": ["off", "low", "medium", "high"],
+        "default": "off",
+        "granularity": "levels",
+        "param": "reasoning_effort",
+        "source": "DeepSeek V3/V4 认 reasoning_effort"
+      }
+    },
+    { "id": "hy3", "reasoning": { "supported": true, "levels": ["high"], "default": "high", "always_on": true } },
+    { "id": "kling-video-v3", "reasoning": null }
+  ]
+}
+```
+
+字段含义：
+
+| 字段 | 说明 |
+| --- | --- |
+| `supported` | 该模型是否支持思考 |
+| `levels` | 支持的档位，按强弱排序；`always_on` 时不会包含 `off` |
+| `default` | 客户端没指定时实际使用的档位 |
+| `granularity` | `levels` 真分档；`toggle` 只有开关，中间档会被当作「开」 |
+| `always_on` | 思考恒开、关不掉，客户端应把选择器置灰 |
+| `dialect` | 上游方言：`reasoning_effort` / `thinking_toggle` / `anthropic_thinking` / `gemini_thinking` |
+| `source` | 识别依据（自动规则或「面板手动配置」），便于排查 |
+
+设置方式见 [文本对话](#2-文本对话) 的「思考等级」一节；识别原理与覆盖方式见 README。
+
 ### 10. 自动模型 `auto`
 
 把 `model` 填成 `auto`，服务端会先评估任务难度，再挑选档位匹配的文本模型。
@@ -452,6 +518,50 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 - `/v1/chat/completions` 的 `stream=true` 与 `/v1/videos/{id}/stream` 都是 SSE。
 - 服务端默认把上游的长文本**拆成小段匀速下发**，避免整段突然跳出；速率由 `RELAY_STREAM_RATE`（字符/秒，默认 120）控制，`RELAY_STREAM_SMOOTH=0` 可关闭。
 - 长时间无输出时会定期发送 `: keep-alive` 注释行，间隔由 `RELAY_SSE_HEARTBEAT`（秒，默认 15）控制。
+- **首发帧不等上游**：上游超过 1.2 秒没吐字（排队、深度思考）时，中转站先补一个只含 `role` 的数据帧，再继续等上游。
+  这样做是因为 `: keep-alive` 是 SSE 注释行，绝大多数客户端库只统计 `data:` 行——几十秒收不到数据帧就会被判定挂起，
+  然后在客户端自身的超时（常见 55~60 秒）后断开，服务端只能记下一句 `context canceled`。
+  有了这个首发帧，`TTFB` 从「上游想多久就多久」变成固定 1.2 秒以内，中间代理也不会再因为空闲断开连接。
+- 上游若在首发帧之后才失败，错误以流内 `data: {"error":{...}}` 的形式下发（HTTP 状态已是 200，无法再改）。
+
+#### 大 max_tokens + 长输出的两个坑
+
+1. **思考会吃掉 max_tokens**。OpenAI 兼容上游的 `reasoning_content` 与正文共用同一个 `max_tokens` 预算：
+   实测 `gpt-oss-20b`（NVIDIA NIM）在 `reasoning_effort=high` 下把 8000 额度全用在思考上，
+   最终 `finish_reason=length` 而正文为空。要长正文就调大 `max_tokens`，或把思考档位降下来。
+2. **上游首字节延迟极不稳定**。同一模型同一参数，实测从 1.5 秒到 212 秒都出现过（排队 / 思考深度）。
+   客户端请把超时放到 5 分钟以上，并优先用流式（首发帧 1.2 秒内必达，期间有心跳续命）。
+
+#### 长输出保障：思考降档重试
+
+针对上面第 1 条坑，非流式请求有一个自动兜底（`reasoning_fallback`，默认开启，
+面板「运行参数 → 长输出保障」可关）：当响应同时满足
+
+- 正文为空、没有工具调用
+- 有思考内容
+- `finish_reason=length`
+
+时，中转站会**按档位阶梯往下退一档**（high→medium→low→minimal→off，只在该模型支持的档位里找），
+然后重试一次。重试拿到正文就用重试结果；重试失败或仍为空，则**沿用原响应**，
+不会因为重试失败就把一个本该成功的请求变成 502。
+
+触发与跳过条件：
+
+| 场景 | 行为 |
+|---|---|
+| 非流式 + 满足上述三条 | 降一档重试一次 |
+| 开关关闭 | 不重试，原样返回 |
+| 流式 | **不重试**——思考内容早已推给客户端，重试只会收到两份矛盾的数据 |
+| `auto` 模式 | 不重试——说不清该降哪个模型的档 |
+| 恒开思考的模型（r1 / qwq / kimi-k2-thinking 等） | 不重试——档位表只有一档，没有下降空间 |
+| 有正文 / 没思考 / `finish_reason` 不是 `length` | 不重试 |
+
+调试元信息里会带 `reasoning_fallback: true` 标记这次响应来自降档重试，
+日志里则是 `降档 high→medium 重试一次`，方便审计「为什么和上次结果不一样」。
+
+代价：触发时会多一次上游调用。但触发条件本身就是「原响应等于没用」，
+所以没有更坏的结果。
+
 
 ---
 

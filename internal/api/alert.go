@@ -55,10 +55,10 @@ func (s *Server) alertWebhook() string {
 	return strings.TrimSpace(s.cfg.AlertWebhook)
 }
 
-// notifier 按当前设置组装一个通知器（Webhook + 邮件）。
-// 每次调用都重新读取设置，这样面板改动立即生效，无需重启；
-// 组装本身开销极小（就是几个结构体），不值得为它加缓存。
-func (s *Server) notifier() *notify.Notifier {
+// buildNotifier 按指定飞书会话组装通知器（Webhook + 飞书应用卡片 + 邮件）。
+// 每次调用都重新读取设置，面板改动立即生效，无需重启。
+// feishuLabel 用于同应用多会话时区分通道名（日志展示），留空用默认。
+func (s *Server) buildNotifier(feishuChatID, feishuLabel string) *notify.Notifier {
 	o := s.options()
 	n := notify.New(func(channel string, err error) {
 		log.Printf("[notify] %s 通道推送失败: %v", channel, err)
@@ -71,8 +71,11 @@ func (s *Server) notifier() *notify.Notifier {
 	if fs := notify.NewFeishuApp(
 		s.st.GetSetting(SettingBridgeAppID, ""),
 		s.st.GetSetting(SettingBridgeAppSecret, ""),
-		s.st.GetSetting(SettingNotifyFeishuChatID, ""),
+		feishuChatID,
 	); fs != nil {
+		fs.Label = feishuLabel
+		fs.FootNote = s.panelFootnote()
+		fs.UseV2 = settingBool(s.st, SettingNotifyCardV2, true)
 		n.Add(fs)
 	}
 	if o.EmailEnabled {
@@ -89,12 +92,63 @@ func (s *Server) notifier() *notify.Notifier {
 	return n
 }
 
+// notifier 按当前设置组装一个通知器（Webhook + 邮件）。
+// 日报与信息类推送走这里（默认会话）。
+func (s *Server) notifier() *notify.Notifier {
+	return s.buildNotifier(s.st.GetSetting(SettingNotifyFeishuChatID, ""), "")
+}
+
+// alertNotifier 告警专用通知器：配置了独立告警会话（notify_feishu_alert_chat_id）时，
+// 飞书卡片推到告警会话；Webhook 与邮件始终照常（它们没有「第二个会话」的概念）。
+// 未配置或与默认会话相同时，退化为与 notifier() 一致。
+func (s *Server) alertNotifier() *notify.Notifier {
+	def := s.st.GetSetting(SettingNotifyFeishuChatID, "")
+	alert := strings.TrimSpace(s.st.GetSetting(SettingNotifyFeishuAlertChatID, ""))
+	if alert == "" || alert == def {
+		return s.notifier()
+	}
+	return s.buildNotifier(alert, "feishu-alert")
+}
+
+// alertActions 是告警卡片的按钮组：面板、渠道页、日志页三个直达入口。
+func (s *Server) alertActions() []notify.Action {
+	base := s.panelURL()
+	if base == "" {
+		return nil
+	}
+	acts := []notify.Action{{Text: "打开面板", URL: base}}
+	if !strings.HasSuffix(base, "/") {
+		base += "/"
+	}
+	acts = append(acts,
+		notify.Action{Text: "查看渠道", URL: base + "providers"},
+		notify.Action{Text: "查看日志", URL: base + "logs"},
+	)
+	return acts
+}
+
 // notifyAlert 向所有已配置通道推送一条告警。
 // scope 用于去抖：仅在近 5 分钟内该 scope 失败次数达到 alert_min_fails 时才推送，
 // 避免单次抖动刷屏。未配置或关闭时静默返回；推送失败仅记日志，绝不阻塞主流程。
+//
+// 新错误类型识别先于去抖：某个错误签名第一次出现时，无论去抖阈值多少都立刻推一条
+// 「新错误类型」——新病要马上知道，反复发作的才走阈值。
 func (s *Server) notifyAlert(scope, title, detail string) {
 	if !s.alertEnabled() {
 		return
+	}
+	// 新错误签名：与去抖闸门独立，第一次见到就推（noteNewError 内部去重）。
+	if s.noteNewError(scope, detail) {
+		n := s.alertNotifier()
+		if !n.Empty() {
+			n.Send(notify.Message{
+				Title:   "【Happy Relay】🆕 新错误类型",
+				Lines:   append([]string{"范围：" + scope}, splitLines(detail)...),
+				URL:     s.panelURL(),
+				Actions: s.alertActions(),
+				Level:   "warn",
+			})
+		}
 	}
 	minFails := s.options().AlertMinFails
 	if minFails < 1 {
@@ -103,31 +157,33 @@ func (s *Server) notifyAlert(scope, title, detail string) {
 	if minFails > 1 && s.ag.hit(scope, 5*time.Minute) < minFails {
 		return
 	}
-	n := s.notifier()
+	n := s.alertNotifier()
 	if n.Empty() {
 		return
 	}
 	n.Send(notify.Message{
-		Title: title,
-		Lines: splitLines(detail),
-		URL:   s.panelURL(),
+		Title:   title,
+		Lines:   splitLines(detail),
+		URL:     s.panelURL(),
+		Actions: s.alertActions(),
 	})
 }
 
 // sendDirectAlert 绕过去抖闸门直接推送一条通知，用于低频但需要立刻知道的事件
-// （如自动备份失败）。未配置通道或总开关关闭时静默返回。
+// （如自动备份失败、积分预警）。未配置通道或总开关关闭时静默返回。
 func (s *Server) sendDirectAlert(title, detail string) {
 	if !s.alertEnabled() {
 		return
 	}
-	n := s.notifier()
+	n := s.alertNotifier()
 	if n.Empty() {
 		return
 	}
 	n.Send(notify.Message{
-		Title: title,
-		Lines: splitLines(detail),
-		URL:   s.panelURL(),
+		Title:   title,
+		Lines:   splitLines(detail),
+		URL:     s.panelURL(),
+		Actions: s.alertActions(),
 	})
 }
 
@@ -168,6 +224,15 @@ func (s *Server) panelURL() string {
 		return u
 	}
 	return ""
+}
+
+// panelFootnote 返回卡片脚注署名：面板标题（默认「开心中转站」）。
+func (s *Server) panelFootnote() string {
+	t := strings.TrimSpace(s.st.GetSetting(SettingPanelTitle, ""))
+	if t == "" {
+		t = "开心中转站"
+	}
+	return t
 }
 
 // splitLines 把多行文本拆成条目；同时兼容已经用 \n 拼好的 detail。

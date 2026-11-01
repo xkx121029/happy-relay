@@ -19,14 +19,14 @@
 - 渠道内三种调度策略：`round_robin` 轮询、`random` 随机、`failover` 主备
 - 跨渠道调度同样支持 `failover`（默认，按绑定顺序）、`round_robin`、`random`
 - 组合失败自动切换下一个，流式响应已下发后不再重试，避免客户端收到半截内容
-- 添加渠道时可自动拉取上游模型列表，并按元数据与命名特征推断每个模型的能力，支持勾选一键导入为对外模型
+- 添加渠道时可自动拉取上游模型列表，并按元数据与命名特征推断每个模型的能力，勾选后导入**模型库**（模型库只是配置候选，不对外开放；要对外提供去模型页用「快速建模」一键聚合）
 - 内置连通性探测，逐个入口地址返回状态码、耗时与探测到的模型列表
 - **同渠道多上游**：一个对外模型可以在同一个渠道下挂多个上游模型，按输入模态自动择一（带图请求自动走视觉模型），某个上游报错时自动切到下一个
 - **auto 逐模型故障转移**：`auto` 会把候选模型按档位与容量排序后依次尝试，前一个的所有上游都失败就换下一个，全部试完才报错；客户端只会感觉响应慢了一点
 - **自动模态识别**：探测上游模型列表时按名称推断输入 / 输出模态（读图、读视频、读文档、出图、出视频），无需手工配置
 - **开箱即用的免费模型**：首次启动自动创建「智谱 GLM」渠道并写入 6 个免费模型（GLM-4.7-Flash、GLM-4.6V-Flash、GLM-4V-Flash、GLM-4.1V-Thinking-Flash、CogView-3-Flash、CogVideoX-Flash）；首次打开面板会引导填入该平台的 API Key，并可顺手生成一个访问秘钥
 
-**五类上游协议**
+**六类上游协议**
 
 | 类型 | 说明 |
 | --- | --- |
@@ -34,6 +34,7 @@
 | `zhipu` | 智谱开放平台 GLM，端点 `https://open.bigmodel.cn/api/paas/v4`，协议与 OpenAI 一致 |
 | `gemini` | Google Gemini 原生 `generateContent` |
 | `anthropic` | Anthropic 原生 Messages |
+| `workbuddy` | WorkBuddy / CodeBuddy 账号授权（OAuth 设备码），令牌自动续期；授权后只把官方模型目录导入**模型库**，不自动创建对外模型 |
 | `template` | 自定义模板：手填请求体与响应字段路径，可接任意 HTTP 上游 |
 
 **统一对外接口**
@@ -44,7 +45,9 @@
 - `/v1/audio/speech` 语音合成（直接返回音频流）、`/v1/audio/transcriptions` 语音识别（multipart 上传音频文件）
 - `GET /v1/models` 在已知时附带 `context_length`；内置 `auto` 自动路由会结合任务难度与上下文容量挑选模型
 - **流式输出平滑**：上游一次吐出的长文本会拆成小段匀速下发，客户端观感均匀；空闲时自动发心跳保活
+- **首发帧不等上游**：上游排队/深度思考超过 1.2 秒不吐字时，先补一个只含 `role` 的数据帧——`keep-alive` 注释行对多数客户端库不可见，没有这个帧，客户端会在自身超时（常见 55~60 秒）后判定挂起并断开
 - **技能可对外调用**：`GET /v1/skills` 拿到技能清单与说明，调用时带 `skill` + `skill_params` 即可套用提示词模板
+- **思考等级可查可设**：`GET /v1/reasoning` 列出每个模型支持哪些思考档位，请求里带 `reasoning_effort` 即可设置；中转站负责翻译成各上游真正认识的参数（详见[思考等级](#思考等级思考强度)）
 - 对外模型名与上游模型名解耦，同一个上游模型可以暴露成多个不同默认参数的对外模型
 - 跨协议状态归一化：上游五花八门的 `processing` / `done` / `finished` 统一成 `queued` / `running` / `succeeded` / `failed`
 - `/healthz` 免鉴权探活
@@ -52,6 +55,8 @@
 **网页面板**
 
 - **内置模型**：智谱 GLM 的 6 个免费模型一键添加（文本 / 视觉 / 图片 / 视频），填好渠道 API Key 即用
+- **快速建模**：扫模型库，把同一个模型在不同渠道的不同写法归一成一组，一组生成一个对外模型、组内每条记录自动成为一条上游；按厂商徽标筛选，勾选即生成，**纯本地计算不消耗 token**
+- **厂商徽标预置**：OpenAI / Anthropic / Google / DeepSeek / Qwen / 智谱 / 豆包 / 混元 / 文心 / Moonshot / Meta / Mistral / xAI / MiniMax / 讯飞 / 商汤 …… 共 21 家，模型列表、调试台输出、调用日志统一显示，认不出时回退首字母
 - 渠道、模型、秘钥、技能、日志、设置，全程可视化配置
 - **调试台**：不建秘钥就能直接在网页里跟模型对话（流式逐字输出）、出图、出视频；还可以**指定上游**——钉住某个渠道或某条上游模型单独验证，失败不再切换，拿到的就是它真实的报错
 - **站内技能**：带参数的提示词模板，一键套用，预置 10 个常用动作
@@ -145,6 +150,15 @@ docker run -d --name happy-relay -p 8787:8787 -v /volume1/docker/happy-relay:/da
 
 `默认参数` 会合并进上游请求体，客户端显式传入的同名参数优先。所以你可以用同一个上游模型，配出 `fast`（低温度、短输出）和 `creative`（高温度）两个对外模型。
 
+> **不想一个个手填？用「快速建模」。**
+>
+> 渠道里导入的模型会自动进「模型库」。点模型页的「快速建模」，它直接扫模型库：
+> 把同一个模型在不同渠道下的写法（`deepseek-ai/DeepSeek-V3`、`deepseek-v3-0324`、
+> `DeepSeek-V3-Instruct`）归一成同一组，**一组就是一个对外模型，组内每条记录就是一条已匹配的上游**。
+> 顶部按厂商徽标筛选（OpenAI / Anthropic / Gemini / DeepSeek / Qwen / 智谱 …… 共 21 家预设），
+> 勾选后一键生成：多上游的自动配成主备切换，已存在的只补齐缺的上游。
+> 整个过程是本地字符串归一化，**不消耗任何 token**。
+
 **3. 建秘钥** —— 给不同客户端各发一把。
 
 秘钥可以限定只能调用哪些模型。比如给手机上的 ChatBox 发一把只管 `gpt-4o-mini` 的，给脚本发一把全放开的。
@@ -197,6 +211,75 @@ curl http://127.0.0.1:8787/v1/videos/task_xxxxxxxx \
 ```
 
 完整接口说明见 [docs/API.md](docs/API.md)。
+
+### 思考等级（思考强度）
+
+不同厂商对「思考多深」的叫法完全不同：OpenAI 认 `reasoning_effort`，Claude 认
+`thinking.budget_tokens`，Gemini 认 `thinkingConfig.thinkingBudget`，GLM / 混元只有
+一个思考开关。中转站把这件事收敛成一套统一的规范档位：
+
+| 档位 | 含义 |
+| --- | --- |
+| `off` | 关闭思考 |
+| `minimal` | 最低（极短思考） |
+| `low` / `medium` / `high` | 低 / 中 / 高 |
+
+**查**：`GET /v1/reasoning` 返回全部对外模型的思考能力，客户端据此决定要不要显示档位选择器。
+
+```bash
+curl http://127.0.0.1:8787/v1/reasoning -H "Authorization: Bearer sk-xxxxxxxx"
+```
+
+```jsonc
+{
+  "levels": [{ "id": "off", "label": "关闭思考", "rank": 0 }, /* … */],
+  "models": [
+    {
+      "id": "deepseek-v4.1-flash",
+      "reasoning": {
+        "supported": true,
+        "dialect": "reasoning_effort",      // 上游方言
+        "levels": ["off", "low", "medium", "high"],
+        "default": "off",
+        "granularity": "levels",            // levels=真分档 / toggle=只有开关
+        "source": "DeepSeek V3/V4 认 reasoning_effort"
+      }
+    },
+    { "id": "hy3", "reasoning": { "supported": true, "levels": ["high"], "always_on": true /* … */ } },
+    { "id": "kling-video-v3", "reasoning": null }   // 不支持思考
+  ]
+}
+```
+
+`always_on: true` 表示该模型思考恒开、关不掉，客户端应当把档位选择器置灰。
+
+**设**：请求体里带 `reasoning_effort` 即可，六种常见写法都认（`reasoning_effort`、
+`reasoning.effort`、`reasoning: "high"`、`thinking.type`+`budget_tokens`、
+`thinking_budget`、`enable_thinking`）。中转站按渠道类型决定方言并翻译：
+
+```bash
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer sk-xxxxxxxx" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "deepseek-v4.1-flash", "reasoning_effort": "high",
+       "messages": [{"role": "user", "content": "解释一下快速排序"}]}'
+```
+
+- OpenAI 兼容渠道 → `reasoning_effort`；`off` 用「删掉这个参数」表达（OpenAI 没有关闭取值）
+- Claude → `thinking: {type: "enabled", budget_tokens: N}`，预算严格小于 `max_tokens`
+- Gemini → `generationConfig.thinkingConfig.thinkingBudget`
+- GLM / 混元 → `thinking: {type: "enabled" | "disabled"}`
+- `always_on` 的模型不注入任何参数，避免送进去一个上游会拒绝的值
+- 客户端给了该模型不支持的档位时**收敛到最近的一档**而不是报错（同一把秘钥可能在调多个模型，硬失败会让客户端整体不可用）
+
+**识别与覆盖**：默认按「渠道类型 + 上游模型名」自动识别，认不出的模型不会臆造能力。
+有两种情况自动识别会失准，需要在面板「模型 → 编辑 → 思考等级」手动覆盖：
+
+1. **同一上游模型名挂在不同账号上**，一个能关、一个强制思考；
+2. **聚合模型**（一个对外模型配了多个上游做故障转移），其中一条上游恒开——按名字只能看到主上游。
+
+覆盖有三种模式：*自动识别* / *不支持思考* / *手动指定*（勾档位、选默认档、声明「思考恒开」）。
+勾上「思考恒开」后 `off` 会从支持集里移除，对外不再承诺一个做不到的档位。
 
 ---
 

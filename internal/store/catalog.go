@@ -32,6 +32,9 @@ type CatalogModel struct {
 	OutputModalities []string `json:"output_modalities,omitempty"`
 	// UsedBy 表示有多少个对外模型引用了它。
 	UsedBy int `json:"used_by,omitempty"`
+	// Reasoning 是思考等级识别结果的只读快照（relay.ReasoningSpec），
+	// 由 api 层填，不落库。
+	Reasoning any `json:"reasoning,omitempty"`
 }
 
 const catalogSelect = `SELECT c.id,c.provider_id,COALESCE(p.name,''),COALESCE(p.kind,''),c.model_id,

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 )
@@ -19,6 +20,15 @@ const (
 	KindGemini    = "gemini"    // Google Gemini 原生 generateContent
 	KindAnthropic = "anthropic" // Anthropic Claude 原生 Messages
 	KindTemplate  = "template"  // 模板驱动，可接任意 HTTP 上游
+	// KindWorkBuddy 是 WorkBuddy / CodeBuddy 多账号反代渠道：协议与 OpenAI 兼容
+	// （上游通常由 workbuddy2api 之类的网关把多个账号聚合成单一 /v1 接口），
+	// 因此直接复用 OpenAIAdapter；「多账号」由上游网关聚合，或在本项目里把多个
+	// workbuddy2api 入口作为同一渠道的多个 BaseURL（配合策略做负载均衡/故障转移）。
+	KindWorkBuddy = "workbuddy"
+	// KindTrae 是 TRAE / TraeWork 的纯签到账号：不进路由、不反代调用，
+	// 只负责每日自动签到领积分（token/device_id 由用户手动粘贴，
+	// 中转站跑在 NAS 上读不到桌面 app 的本地登录态）。
+	KindTrae = "trae"
 )
 
 // Provider 是一个上游服务商，可挂多个入口地址与多个密钥。
@@ -35,17 +45,52 @@ type Provider struct {
 	Enabled       bool              `json:"enabled"`
 	Remark        string            `json:"remark"`
 	NoVersionPath bool              `json:"no_version_path"`
+	// ForwardProxyID 把本渠道绑定到一条「中继自托管前向代理」（proxies 表）。
+	// 绑定后引擎自动把出口改写成 https://<中继>/p/<slug> 并注入 X-Proxy-Key，
+	// 密钥留服务端、不暴露给前端。0 表示不绑定。
+	ForwardProxyID int64            `json:"forward_proxy_id,omitempty"`
 	CreatedAt     string            `json:"created_at"`
 	UpdatedAt     string            `json:"updated_at"`
 
 	ModelCount int `json:"model_count,omitempty"`
+
+	// Meta 是渠道的私有元数据（如 workbuddy 的 OAuth 令牌），含敏感信息，
+	// 绝不序列化到前端 JSON（json:"-"），只在服务端读写。
+	Meta map[string]string `json:"-"`
+
+	// WBAuth 是派生给前端的 workbuddy 授权状态（不含令牌），由 scanProvider 填充。
+	WBAuth *WBAccountInfo `json:"wb_auth,omitempty"`
+}
+
+// WBAccountInfo 是 workbuddy 渠道派生给面板展示的授权摘要（不含任何令牌）。
+type WBAccountInfo struct {
+	Authorized bool   `json:"authorized"`           // 是否已拿到 access_token
+	LoggingIn  bool   `json:"logging_in,omitempty"` // 是否有等待轮询的登录 state
+	Realm      string `json:"realm,omitempty"`       // cn | global
+	Nickname   string `json:"nickname,omitempty"`
+	UID        string `json:"uid,omitempty"`
+	Domain     string `json:"domain,omitempty"`
+	// LastCheckin 是最近一次每日签到成功的日期（YYYY-MM-DD，北京时区），空 = 从未签到。
+	LastCheckin string `json:"last_checkin,omitempty"`
+
+	// TrialUntil 是观察期截止时间（RFC3339）；InTrial 为 true 时该渠道不参与生产路由。
+	TrialUntil string `json:"trial_until,omitempty"`
+	InTrial    bool   `json:"in_trial,omitempty"`
+	// RestrictedAt / RestrictedReason 表示上游已判定该账号受限（403 code=11140），
+	// 渠道启用但会被路由摘出，等人工换号或清除标记。
+	RestrictedAt     string `json:"restricted_at,omitempty"`
+	RestrictedReason string `json:"restricted_reason,omitempty"`
+	// VerifiedAt 是最近一次上线探测通过的时间。
+	VerifiedAt string `json:"verified_at,omitempty"`
+	// Proxy 是该渠道的出口代理（脱敏展示，只回显主机与端口之外的部分不暴露口令）。
+	Proxy string `json:"proxy,omitempty"`
 }
 
 func (s *Store) ListProviders() ([]Provider, error) {
 	// 渠道表整体读一次，顺手把快照喂给 GetProvider 的缓存：
 	// 面板刷新一次后，后续 /v1 调用都能命中内存。
 	rows, err := s.db.Query(`SELECT id,name,kind,base_urls,api_keys,headers,strategy,
-		timeout_sec,enabled,remark,weight,no_version_path,created_at,updated_at,0 FROM providers ORDER BY id DESC`)
+		timeout_sec,enabled,remark,weight,no_version_path,forward_proxy_id,meta,created_at,updated_at,0 FROM providers ORDER BY id DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -111,7 +156,7 @@ func (s *Store) GetProvider(id int64) (Provider, error) {
 		return p, nil
 	}
 	row := s.db.QueryRow(`SELECT id,name,kind,base_urls,api_keys,headers,strategy,timeout_sec,
-		enabled,remark,weight,no_version_path,created_at,updated_at,0 FROM providers WHERE id=?`, id)
+		enabled,remark,weight,no_version_path,forward_proxy_id,meta,created_at,updated_at,0 FROM providers WHERE id=?`, id)
 	p, err := scanProvider(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Provider{}, ErrNotFound
@@ -170,10 +215,10 @@ type scanner interface {
 
 func scanProvider(sc scanner) (Provider, error) {
 	var p Provider
-	var baseURLs, apiKeys, headers string
+	var baseURLs, apiKeys, headers, meta string
 	var enabled, noVersionPath int
 	if err := sc.Scan(&p.ID, &p.Name, &p.Kind, &baseURLs, &apiKeys, &headers, &p.Strategy,
-		&p.TimeoutSec, &enabled, &p.Remark, &p.Weight, &noVersionPath, &p.CreatedAt, &p.UpdatedAt, &p.ModelCount); err != nil {
+		&p.TimeoutSec, &enabled, &p.Remark, &p.Weight, &noVersionPath, &p.ForwardProxyID, &meta, &p.CreatedAt, &p.UpdatedAt, &p.ModelCount); err != nil {
 		return Provider{}, err
 	}
 	p.BaseURLs = unmarshal(baseURLs, []string{})
@@ -181,7 +226,67 @@ func scanProvider(sc scanner) (Provider, error) {
 	p.Headers = unmarshal(headers, map[string]string{})
 	p.Enabled = enabled == 1
 	p.NoVersionPath = noVersionPath == 1
+	if meta != "" {
+		p.Meta = unmarshal(meta, map[string]string{})
+	}
+	p.WBAuth = deriveWBAuth(p.Meta)
 	return p, nil
+}
+
+// deriveWBAuth 从渠道 Meta 派生给前端的授权摘要（不含任何令牌）。
+// Meta 为空（如普通渠道）时返回 nil，前端不会渲染授权卡片。
+func deriveWBAuth(meta map[string]string) *WBAccountInfo {
+	if len(meta) == 0 {
+		return nil
+	}
+	info := &WBAccountInfo{
+		Realm:    meta["realm"],
+		Nickname: meta["nickname"],
+		UID:      meta["uid"],
+		Domain:   meta["domain"],
+	}
+	info.Authorized = meta["access_token"] != ""
+	info.LoggingIn = meta["login_state"] != ""
+	info.LastCheckin = meta["last_checkin"]
+	// 观察期 / 受限 / 出口代理：新导入的账号先隔离观察再入池，
+	// 被上游封禁的账号摘出路由，两者都要能一眼在面板看到。
+	info.TrialUntil = meta["trial_until"]
+	info.RestrictedAt = meta["restricted_at"]
+	info.RestrictedReason = meta["restricted_reason"]
+	info.VerifiedAt = meta["verified_at"]
+	info.Proxy = maskProxy(meta["proxy"])
+	if until := strings.TrimSpace(meta["trial_until"]); until != "" {
+		if t, err := time.Parse(time.RFC3339, until); err == nil {
+			info.InTrial = time.Now().Before(t)
+		}
+	}
+	return info
+}
+
+// maskProxy 把代理地址里的口令打码，前端展示不回显明文。
+// "http://u:p@host:port" → "http://u:****@host:port"。
+func maskProxy(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	rest := s
+	scheme := ""
+	if i := strings.Index(s, "://"); i >= 0 {
+		scheme = s[:i+3]
+		rest = s[i+3:]
+	}
+	at := strings.LastIndex(rest, "@")
+	if at < 0 {
+		return s
+	}
+	cred := rest[:at]
+	if c := strings.Index(cred, ":"); c >= 0 {
+		cred = cred[:c] + ":****"
+	} else {
+		cred += ":****"
+	}
+	return scheme + cred + rest[at:]
 }
 
 func (s *Store) SaveProvider(p Provider) (Provider, error) {
@@ -206,13 +311,20 @@ func (s *Store) SaveProvider(p Provider) (Provider, error) {
 	if p.Headers == nil {
 		p.Headers = map[string]string{}
 	}
+	// 注意：这里**不能**把 nil 的 Meta 顺手填成空 map。
+	// 下面的更新分支靠「Meta 是否为 nil」判断该不该继承库里已有的私有元数据
+	// （workbuddy 的 access_token 等）；提前填空会让那段守卫变成死代码，
+	// 结果是面板随便保存一次渠道就把授权抹掉。新建分支里单独补空 map。
 	ts := now()
 	if p.ID == 0 {
+		if p.Meta == nil {
+			p.Meta = map[string]string{}
+		}
 		res, err := s.db.Exec(`INSERT INTO providers
-			(name,kind,base_urls,api_keys,headers,strategy,timeout_sec,weight,enabled,remark,no_version_path,created_at,updated_at)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			(name,kind,base_urls,api_keys,headers,strategy,timeout_sec,weight,enabled,remark,no_version_path,forward_proxy_id,meta,created_at,updated_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			p.Name, p.Kind, marshal(p.BaseURLs), marshal(p.APIKeys), marshal(p.Headers),
-			p.Strategy, p.TimeoutSec, p.Weight, boolInt(p.Enabled), p.Remark, boolInt(p.NoVersionPath), ts, ts)
+			p.Strategy, p.TimeoutSec, p.Weight, boolInt(p.Enabled), p.Remark, boolInt(p.NoVersionPath), p.ForwardProxyID, marshal(p.Meta), ts, ts)
 		if err != nil {
 			return p, err
 		}
@@ -221,10 +333,22 @@ func (s *Store) SaveProvider(p Provider) (Provider, error) {
 		s.bumpGen() // 写操作后让模型/目录读缓存失效
 		return p, nil
 	}
+	// Meta 的保存契约：前端回写的渠道对象不含 Meta（json:"-"，反序列化后恒为 nil），
+	// 此时保留库里已有的私有元数据（workbuddy OAuth 令牌等）——否则面板随便保存
+	// 一次就会把授权清掉。显式传非 nil 的 Meta（含空 map）视为「整体替换」，
+	// wb-auth-logout 借此清空授权。
+	if p.Meta == nil {
+		if existing, err := s.GetProvider(p.ID); err == nil && existing.Meta != nil {
+			p.Meta = existing.Meta
+		}
+	}
+	if p.Meta == nil {
+		p.Meta = map[string]string{}
+	}
 	_, err := s.db.Exec(`UPDATE providers SET name=?,kind=?,base_urls=?,api_keys=?,headers=?,
-		strategy=?,timeout_sec=?,weight=?,enabled=?,remark=?,no_version_path=?,updated_at=? WHERE id=?`,
+		strategy=?,timeout_sec=?,weight=?,enabled=?,remark=?,no_version_path=?,forward_proxy_id=?,meta=?,updated_at=? WHERE id=?`,
 		p.Name, p.Kind, marshal(p.BaseURLs), marshal(p.APIKeys), marshal(p.Headers),
-		p.Strategy, p.TimeoutSec, p.Weight, boolInt(p.Enabled), p.Remark, boolInt(p.NoVersionPath), ts, p.ID)
+		p.Strategy, p.TimeoutSec, p.Weight, boolInt(p.Enabled), p.Remark, boolInt(p.NoVersionPath), p.ForwardProxyID, marshal(p.Meta), ts, p.ID)
 	if err != nil {
 		return p, err
 	}
@@ -239,6 +363,8 @@ func (s *Store) DeleteProvider(id int64) error {
 	if err := s.detachProviderFromModels(id); err != nil {
 		return err
 	}
+	// 代理池占用必须在删行之前读：删完就查不到这个渠道指向哪条代理了。
+	poolProxyID, _ := s.proxyPoolIDOf(id)
 	res, err := s.db.Exec(`DELETE FROM providers WHERE id=?`, id)
 	if err != nil {
 		return err
@@ -246,27 +372,41 @@ func (s *Store) DeleteProvider(id int64) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
+	// 活动流水是裸表（没有外键级联），手动清掉，避免删号后留下孤儿行。
+	_ = s.DeleteWBActivity(id)
+	// 释放它在代理池里的占用：不释放的话，池子里这条代理的「已分配」计数会一直虚高，
+	// 自动分配时会被当成热门代理而排到最后，白白浪费好线路。
+	if poolProxyID > 0 {
+		_ = s.BumpProxyAssigned(poolProxyID, -1)
+	}
 	s.bumpGen() // 写操作后让模型/目录读缓存失效
 	return nil
 }
 
-// detachProviderFromModels 把指定渠道从所有模型的绑定列表中移除。
-// 若模型还绑定了其它渠道，则保留该模型并改写主渠道；否则保持原样交给外键级联删除。
+// detachProviderFromModels 把指定渠道从所有模型的绑定列表中移除：
+//   - inputs（权威字段，渠道+上游名细粒度）：删掉该渠道的每个输入项；
+//   - provider_ids / provider_id（冗余字段）：同步摘除；
+//   - 若模型仅绑定该渠道 → 保持原样，交给 provider_id 外键级联删除（整行消失）。
+//
+// 历史教训：inputs 之前不清理，删渠道后路由仍会往死上游打（对外表现就是
+// 「模型在但上游是幽灵」，每次调用撞墙一次才故障转移）。
 func (s *Store) detachProviderFromModels(id int64) error {
-	rows, err := s.db.Query(`SELECT id,provider_id,provider_ids FROM models`)
+	rows, err := s.db.Query(`SELECT id,provider_id,provider_ids,inputs,upstream_name FROM models`)
 	if err != nil {
 		return err
 	}
 	type bound struct {
-		id      int64
-		primary int64
-		ids     []int64
+		id           int64
+		primary      int64
+		ids          []int64
+		inputs       []ModelInput
+		upstreamName string
 	}
 	var items []bound
 	for rows.Next() {
 		var modelID, primary int64
-		var raw string
-		if err := rows.Scan(&modelID, &primary, &raw); err != nil {
+		var raw, rawInputs, upstreamName string
+		if err := rows.Scan(&modelID, &primary, &raw, &rawInputs, &upstreamName); err != nil {
 			rows.Close()
 			return err
 		}
@@ -274,7 +414,8 @@ func (s *Store) detachProviderFromModels(id int64) error {
 		if len(ids) == 0 && primary > 0 {
 			ids = []int64{primary}
 		}
-		items = append(items, bound{id: modelID, primary: primary, ids: ids})
+		items = append(items, bound{id: modelID, primary: primary, ids: ids,
+			inputs: unmarshal(rawInputs, []ModelInput{}), upstreamName: upstreamName})
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -288,10 +429,22 @@ func (s *Store) detachProviderFromModels(id int64) error {
 			}
 		}
 		if len(remain) == len(it.ids) || len(remain) == 0 {
-			continue
+			continue // 没绑该渠道 / 仅绑该渠道（级联删除）
 		}
-		if _, err := s.db.Exec(`UPDATE models SET provider_id=?,provider_ids=? WHERE id=?`,
-			remain[0], marshal(remain), it.id); err != nil {
+		remainInputs := make([]ModelInput, 0, len(it.inputs))
+		for _, in := range it.inputs {
+			if in.ProviderID != id {
+				remainInputs = append(remainInputs, in)
+			}
+		}
+		// inputs 意外清空时按剩余渠道推导（与 AllInputs 的推导规则一致）。
+		if len(remainInputs) == 0 {
+			for _, v := range remain {
+				remainInputs = append(remainInputs, ModelInput{ProviderID: v, UpstreamName: it.upstreamName})
+			}
+		}
+		if _, err := s.db.Exec(`UPDATE models SET provider_id=?,provider_ids=?,inputs=? WHERE id=?`,
+			remain[0], marshal(remain), marshal(remainInputs), it.id); err != nil {
 			return err
 		}
 	}
@@ -367,6 +520,27 @@ type ModelConfig struct {
 	// ContextLength 是模型的上下文窗口（token）。留空（0）时回退到模型库探测值，
 	// 仍取不到则按上游模型名启发式推断；用于调用前的容量校验与 auto 路由。
 	ContextLength int `json:"context_length,omitempty"`
+
+	// ---------- 思考等级 ----------
+	// 默认全部留空，表示按渠道类型与上游模型名自动识别（见 relay/reasoning.go）。
+	// ReasoningDisabled 为真时显式声明该模型不支持思考，识别结果被强制覆盖。
+	ReasoningDisabled bool `json:"reasoning_disabled,omitempty"`
+	// ReasoningLevels 手动指定支持的规范档位（off/minimal/low/medium/high），
+	// 用于自动识别不准、或自建上游的档位与公开模型不一致的情况。
+	ReasoningLevels []string `json:"reasoning_levels,omitempty"`
+	// ReasoningDialect 手动指定上游方言：
+	// reasoning_effort | thinking_toggle | anthropic_thinking | gemini_thinking。
+	ReasoningDialect string `json:"reasoning_dialect,omitempty"`
+	// ReasoningDefault 是该模型的默认思考档位：客户端没指定时用它。
+	ReasoningDefault string `json:"reasoning_default,omitempty"`
+	// ReasoningAlwaysOn 声明该模型的思考关不掉：上游不认任何关闭参数，只能如实上报。
+	//
+	// 为什么需要它：思考能力实际上取决于「上游账号」而不是模型名——同一个
+	// deepseek-v4.1-flash 走两个 WorkBuddy 渠道，一个传 off 就真不思考，另一个
+	// 不传参数也照样思考。识别只能看名字+协议，分不开这两种账号，只能靠这里手工纠正。
+	// 置真时不会向上游注入任何思考参数（避免送进去一个被拒的值）。
+	ReasoningAlwaysOn bool `json:"reasoning_always_on,omitempty"`
+
 	// 以下仅在渠道类型为 template，或能力为 video 时生效
 	Chat       *TemplateSpec `json:"chat,omitempty"`
 	Image      *TemplateSpec `json:"image,omitempty"`
@@ -514,6 +688,11 @@ type Model struct {
 	Remark               string `json:"remark"`
 	CreatedAt            string `json:"created_at"`
 	UpdatedAt            string `json:"updated_at"`
+
+	// Reasoning 是「思考等级」识别结果的只读快照（relay.ReasoningSpec），
+	// 由 api 层在返回列表时填入，不落库。识别规则需要用到渠道类型，
+	// 而 store 不能反向依赖 relay，所以只能在这里留一个不透明槽位。
+	Reasoning any `json:"reasoning,omitempty"`
 }
 
 // AllInputs 返回模型配置的全部上游输入（有序去重）。
@@ -1139,4 +1318,94 @@ func cleanIDs(in []int64) []int64 {
 		}
 	}
 	return out
+}
+
+// repairOrphanModelInputs 清理 inputs 里指向已删除渠道的残留项（自愈修复）。
+// detachProviderFromModels 修复前删除的渠道会在 inputs 里留下「幽灵上游」，
+// 路由每次都先撞一次墙才故障转移。开库时跑一遍，模型量级小，幂等无害。
+func (s *Store) repairOrphanModelInputs() {
+	rows, err := s.db.Query(`SELECT m.id, m.provider_id, m.provider_ids, m.inputs, m.upstream_name
+		FROM models m
+		LEFT JOIN providers p ON p.id = m.provider_id
+		WHERE p.id IS NULL OR m.inputs LIKE '%"provider_id"%'
+		LIMIT 4096`)
+	if err != nil {
+		log.Printf("WARN: [store] 孤儿模型输入自愈查询失败：%v", err)
+		return
+	}
+	type item struct {
+		id           int64
+		primary      int64
+		ids          []int64
+		inputs       []ModelInput
+		upstreamName string
+	}
+	var items []item
+	for rows.Next() {
+		var modelID, primary int64
+		var raw, rawInputs, upstreamName string
+		if err := rows.Scan(&modelID, &primary, &raw, &rawInputs, &upstreamName); err != nil {
+			break
+		}
+		items = append(items, item{id: modelID, primary: primary,
+			ids: cleanIDs(unmarshal(raw, []int64{})),
+			inputs: unmarshal(rawInputs, []ModelInput{}), upstreamName: upstreamName})
+	}
+	rows.Close()
+
+	exists := func(id int64) bool {
+		var one int
+		_ = s.db.QueryRow(`SELECT 1 FROM providers WHERE id=?`, id).Scan(&one)
+		return one == 1
+	}
+	changed := 0
+	for _, it := range items {
+		alive := make([]ModelInput, 0, len(it.inputs))
+		dirty := false
+		for _, in := range it.inputs {
+			if exists(in.ProviderID) {
+				alive = append(alive, in)
+			} else {
+				dirty = true
+			}
+		}
+		// 主渠道也要是活的：主渠道没了但还有其它活上游 → 改写主渠道；否则整行删掉（模型已不可用）。
+		if !exists(it.primary) {
+			dirty = true
+			if len(alive) > 0 {
+				if _, err := s.db.Exec(`UPDATE models SET provider_id=?,provider_ids=?,inputs=? WHERE id=?`,
+					alive[0].ProviderID, marshal([]int64{alive[0].ProviderID}), marshal(alive), it.id); err != nil {
+					log.Printf("WARN: [store] 模型 %d 主渠道修复失败：%v", it.id, err)
+					continue
+				}
+				log.Printf("[store] 模型 %d（%s）主渠道已删除，改写为 %d", it.id, it.upstreamName, alive[0].ProviderID)
+				changed++
+			} else {
+				if _, err := s.db.Exec(`DELETE FROM models WHERE id=?`, it.id); err != nil {
+					log.Printf("WARN: [store] 模型 %d 删除失败：%v", it.id, err)
+					continue
+				}
+				log.Printf("[store] 模型 %d（%s）所有上游均已删除，已移除", it.id, it.upstreamName)
+				changed++
+			}
+			continue
+		}
+		if !dirty {
+			continue
+		}
+		ids := make([]int64, 0, len(alive))
+		for _, in := range alive {
+			ids = append(ids, in.ProviderID)
+		}
+		if _, err := s.db.Exec(`UPDATE models SET inputs=? WHERE id=?`, marshal(alive), it.id); err != nil {
+			log.Printf("WARN: [store] 模型 %d 孤儿输入清理失败：%v", it.id, err)
+			continue
+		}
+		log.Printf("[store] 模型 %d（%s）清理了 %d 个幽灵上游", it.id, it.upstreamName, len(it.inputs)-len(alive))
+		changed++
+	}
+	if changed > 0 {
+		s.bumpGen()
+		log.Printf("[store] 孤儿模型输入自愈完成，修复 %d 个模型", changed)
+	}
 }

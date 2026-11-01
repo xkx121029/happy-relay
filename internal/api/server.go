@@ -4,14 +4,17 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -36,6 +39,36 @@ type Server struct {
 	opts atomic.Pointer[Options]
 	// us 缓存渠道可用性集合（带 TTL），供模型列表过滤与引擎选路共用。
 	us usableCache
+	// wbCred 缓存 workbuddy 渠道积分快照（TTL 5 分钟），
+	// 面板展示与引擎的余额感知选路共用，避免面板刷新打上游。
+	wbCred wbCreditsCache
+	// wbProbe 是账号上线探测的实现，nil 时走真实上游（wbProbeProvider）。
+	// 抽成字段只为了单测能把「探测结果」注入进去，验证观察期状态机。
+	wbProbe func(ctx context.Context, p store.Provider, model string) error
+	// wbHeartbeat 同理：单测注入假心跳，避免真打上游。
+	wbHeartbeat func(ctx context.Context, p store.Provider) (relay.WBHeartbeatResult, error)
+	// wbCheckin 同理：单测注入假签到，验证错峰与跳过逻辑，避免真打上游。
+	wbCheckin func(p store.Provider) (string, error)
+	// traeCheckin 同理：TRAE 签到的可注入实现，nil 时走真实上游。
+	traeCheckin func(p store.Provider) (string, error)
+	// wbRename 同理：单测注入假改名，验证排期与失败重试逻辑。
+	wbRename func(ctx context.Context, p store.Provider, name string) error
+
+	// wbProxyMaxAccounts 是「单代理最多挂几个账号」上限（0 = 不限，兼容旧行为）。
+	// 由环境变量 RELAY_WB_PROXY_MAX_ACCOUNTS 在启动时载入，避免一个出口被系统
+	// 分配太多号、重新形成小同源群体。只约束池子自动分配的账号，手工填的代理不算。
+	wbProxyMaxAccounts int
+
+	// pushMu 保护下面三个推送增强状态（push.go）。
+	pushMu sync.Mutex
+	// creditTier 记录每个 workbuddy 渠道最近一次积分预警档位（0=未预警，1/2/3=20%/10%/5%），
+	// 积分回升后归零，避免同一档位反复推送。
+	creditTier map[int64]int
+	// errSeen 是已见过的错误签名集合（新错误类型播报用），带插入顺序用于容量淘汰。
+	errSeen     map[string]struct{}
+	errSeenKeys []string
+	// mbKnown 是模型级熔断播报的上一帧快照（渠道ID\x00上游 → 视图），用于差分出新增/恢复。
+	mbKnown map[string]relay.ModelBlockView
 }
 
 func New(cfg *config.Config, st *store.Store, eng *relay.Engine, static fs.FS) *Server {
@@ -59,6 +92,22 @@ func New(cfg *config.Config, st *store.Store, eng *relay.Engine, static fs.FS) *
 		return set[p.ID]
 	}
 	s.reloadOptions()
+	// 代理池单代理账号上限：RELAY_WB_PROXY_MAX_ACCOUNTS，0 或不设 = 不限（兼容旧行为）。
+	if v := strings.TrimSpace(os.Getenv("RELAY_WB_PROXY_MAX_ACCOUNTS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			s.wbProxyMaxAccounts = n
+		}
+	}
+	if s.wbProxyMaxAccounts > 0 {
+		log.Printf("INFO: [proxy-pool] 单代理最多挂 %d 个账号（RELAY_WB_PROXY_MAX_ACCOUNTS）", s.wbProxyMaxAccounts)
+	}
+	// 前向代理绑定需要中继对外地址：优先环境变量 RELAY_PUBLIC_URL，否则用设置页的
+	// public_url（与 proxies 页面同源，保证展示与实际改写一致）。缺失时绑定等效失效。
+	pub := s.cfg.PublicURL
+	if pub == "" {
+		pub = s.options().PublicURL
+	}
+	eng.SetPublicURL(pub)
 	return s
 }
 
@@ -71,6 +120,7 @@ func (s *Server) Handler() http.Handler {
 
 	// ---------- 对外 v1 ----------
 	mux.HandleFunc("GET /v1/models", s.withKey(s.handleModels))
+	mux.HandleFunc("GET /v1/reasoning", s.withKey(s.handleReasoningCatalog))
 	mux.HandleFunc("GET /v1/skills", s.withKey(s.handleSkillCatalog))
 	mux.HandleFunc("POST /v1/chat/completions", s.withKey(s.handleChat))
 	mux.HandleFunc("POST /v1/completions", s.withKey(s.handleLegacyCompletion))
@@ -118,17 +168,75 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/providers", s.handleProviderSave)
 	mux.HandleFunc("PUT /api/providers/{id}", s.handleProviderSave)
 	mux.HandleFunc("DELETE /api/providers/{id}", s.handleProviderDelete)
+
+	// ---------- 前向代理（中继自托管）：/p/ 路由的条目管理 ----------
+	mux.HandleFunc("GET /api/proxies", s.handleProxyList)
+	mux.HandleFunc("POST /api/proxies", s.handleProxySave)
+	mux.HandleFunc("PUT /api/proxies/{id}", s.handleProxySave)
+	mux.HandleFunc("DELETE /api/proxies/{id}", s.handleProxyDelete)
+	mux.HandleFunc("POST /api/proxies/{id}/reset-key", s.handleProxyResetKey)
 	mux.HandleFunc("POST /api/providers/batch", func(w http.ResponseWriter, r *http.Request) { handleProvidersBatch(s, w, r) })
 	mux.HandleFunc("POST /api/providers/test", s.handleProviderTest)
 	mux.HandleFunc("GET /api/providers/health", s.handleProviderHealth)
+	mux.HandleFunc("GET /api/models/blocked", s.handleModelsBlocked)
 	mux.HandleFunc("POST /api/providers/reset", s.handleProviderResetAll)
 	mux.HandleFunc("POST /api/providers/{id}/reset", s.handleProviderReset)
+	// WorkBuddy 官方网页 CLI 授权与模型导入。
+	mux.HandleFunc("GET /api/workbuddy/accounts", s.handleWBAccounts)
+	mux.HandleFunc("POST /api/workbuddy/accounts/{id}/travel", s.handleWBTravel)
+	mux.HandleFunc("POST /api/workbuddy/accounts/{id}/growth", s.handleWBGrowth)
+	mux.HandleFunc("POST /api/providers/wb-credential", s.handleWBCredentialImport)
+	mux.HandleFunc("POST /api/providers/wb-credential/batch", s.handleWBCredentialImportBatch)
+	mux.HandleFunc("POST /api/providers/{id}/wb-auth-start", s.handleWBAuthStart)
+	mux.HandleFunc("POST /api/providers/{id}/wb-auth-poll", s.handleWBAuthPoll)
+	mux.HandleFunc("POST /api/providers/{id}/wb-auth-import", s.handleWBAuthImport)
+	mux.HandleFunc("POST /api/providers/{id}/wb-auth-logout", s.handleWBAuthLogout)
+	mux.HandleFunc("POST /api/providers/{id}/wb-checkin", s.handleWBCheckin)
+	mux.HandleFunc("POST /api/providers/{id}/wb-trial", s.handleWBTrial)
+	mux.HandleFunc("POST /api/providers/{id}/wb-heartbeat", s.handleWBHeartbeat)
+	mux.HandleFunc("POST /api/providers/{id}/wb-rename", s.handleWBRename)
+	// 账号详情页：一个接口拿全档案（上游/代理/保活/改名/模型/流水）
+	mux.HandleFunc("GET /api/workbuddy/accounts/{id}", s.handleWBAccountDetail)
+	mux.HandleFunc("GET /api/workbuddy/accounts/{id}/activity", s.handleWBActivity)
+	mux.HandleFunc("POST /api/providers/{id}/wb-proxy", s.handleWBProxy)
+	mux.HandleFunc("POST /api/providers/{id}/wb-proxy-probe", s.handleWBProxyProbe)
+	// 出口代理池：集中维护代理，账号由系统自动分配、坏了自动换。
+	mux.HandleFunc("/api/workbuddy/proxies", s.handleWBProxyPool)
+	mux.HandleFunc("/api/workbuddy/proxies/probe", s.handleWBProxyPoolProbe)
+	mux.HandleFunc("/api/workbuddy/proxies/toggle", s.handleWBProxyPoolToggle)
+	mux.HandleFunc("POST /api/providers/{id}/wb-proxy-assign", s.handleWBAssignProxy)
+	// WorkBuddy 积分汇总（国内版 / 国际版两个总统计 + 各账号明细）。
+	mux.HandleFunc("GET /api/workbuddy/credits", s.handleWBCredits)
+	// TRAE 每日积分签到：账号只签到不进路由（token 手动粘贴）。
+	mux.HandleFunc("GET /api/trae/accounts", s.handleTraeAccounts)
+	mux.HandleFunc("POST /api/trae/accounts", s.handleTraeAccountAdd)
+	mux.HandleFunc("DELETE /api/trae/accounts/{id}", s.handleTraeAccountDelete)
+	mux.HandleFunc("GET /api/trae/accounts/{id}/activity", s.handleWBActivity)
+	mux.HandleFunc("POST /api/providers/{id}/trae-checkin", s.handleTraeCheckin)
+	// TRAE 官方授权登录：授权页链接 → 粘回回调 → 建号；授权账号可手动续期。
+	mux.HandleFunc("POST /api/trae/authorize/start", s.handleTraeAuthorizeStart)
+	mux.HandleFunc("POST /api/trae/authorize/finish", s.handleTraeAuthorizeFinish)
+	mux.HandleFunc("POST /api/providers/{id}/trae-renew", s.handleTraeRenew)
+
+	// TRAE 官方实时充值：套餐列表 / 下单 / 支付状态（令牌服务端持有，不下发）。
+	mux.HandleFunc("GET /api/trae/recharge/products", s.handleTraeRechargeProducts)
+	mux.HandleFunc("POST /api/trae/recharge/order", s.handleTraeRechargeOrder)
+	mux.HandleFunc("GET /api/trae/recharge/status", s.handleTraeRechargeStatus)
+	mux.HandleFunc("POST /api/trae/recharge/probe", s.handleTraeRechargeProbe)
+	// TRAE 官网反向代理（内嵌充值用）：放行 admin 锁，上游主机写死防 SSRF。
+	mux.HandleFunc("GET /api/trae/proxy", s.handleTraeProxy)
+	mux.HandleFunc("GET /api/trae/proxy/{p...}", s.handleTraeProxy)
+	mux.HandleFunc("POST /api/trae/proxy/{p...}", s.handleTraeProxy)
+	mux.HandleFunc("GET /api/trae/cdn/{p...}", s.handleTraeProxyCDN)
 
 	mux.HandleFunc("GET /api/catalog", s.handleCatalogList)
 	mux.HandleFunc("POST /api/catalog", s.handleCatalogSave)
 	mux.HandleFunc("PUT /api/catalog/{id}", s.handleCatalogSave)
 	mux.HandleFunc("DELETE /api/catalog/{id}", s.handleCatalogDelete)
 	mux.HandleFunc("POST /api/catalog/import", s.handleCatalogImport)
+
+	// 免费模型自动识别：实时探测上游 /v1/models，挑出每日限量免费模型。
+	mux.HandleFunc("GET /api/free", s.handleFreeModels)
 
 	mux.HandleFunc("GET /api/models", s.handleModelList)
 	mux.HandleFunc("POST /api/models", s.handleModelSave)
@@ -138,6 +246,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/agent/chat", s.handleAgentChat)
 	mux.HandleFunc("GET /api/stats/upstreams", s.handleUpstreamStats)
 	mux.HandleFunc("POST /api/models/benchmark", s.handleModelBenchmark)
+	mux.HandleFunc("POST /api/models/test-upstream", s.handleModelTestUpstream)
 	mux.HandleFunc("PUT /api/models/{id}", s.handleModelSave)
 	mux.HandleFunc("DELETE /api/models/{id}", s.handleModelDelete)
 	mux.HandleFunc("POST /api/models/batch", func(w http.ResponseWriter, r *http.Request) { handleModelsBatch(s, w, r) })
@@ -206,10 +315,51 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/admin/status", s.handleAdminStatus)
 	mux.HandleFunc("POST /api/admin/unlock", s.handleAdminUnlock)
 
+	// ---------- 开放 API 令牌管理（用管理员密码进，自带生成/吊销闭环） ----------
+	// 不设令牌就没法调 /open/v1/*，而令牌本身只能靠 env 或这里产生。
+	// 挂在 /api/* 下即自动受 withAdminGate 保护。
+	mux.HandleFunc("GET /api/openapi/tokens", s.handlePanelOpenTokens)
+	mux.HandleFunc("POST /api/openapi/tokens", s.handlePanelOpenTokenCreate)
+	mux.HandleFunc("DELETE /api/openapi/tokens/{hash}", s.handlePanelOpenTokenRevoke)
+
 	// ---------- 前端静态资源 ----------
 	mux.Handle("/", s.staticHandler())
+
+	// ---------- 开放管理 API（/open/v1/*） ----------
+	// 面向程序调用的管理面：与面板共用同一套 handler，但走独立 Token 鉴权，
+	// 且默认脱敏。用独立 mux 挂载，整族由 withOpenToken 一次性守卫，
+	// 以后新增接口只需在 openRoutes 里加一行，不会漏加鉴权。
+	openMux := http.NewServeMux()
+	s.registerOpenRoutes(openMux)
+	mux.Handle("/open/", s.withOpenToken(openMux))
+
 	// withAdminGate 包在最外层：裸路由与 /v1/* 不受影响，只锁管理类 /api/*。
-	return s.withAdminGate(gzipMiddleware(logRequests(mux)))
+	//
+	// 顺序说明（挂 Cloudflare Tunnel 时每个字节都要走隧道，顺序很关键）：
+	//   withAdminGate → gzip → apiETag → logRequests → mux
+	// ETag 放在 gzip 内层，这样它算哈希时拿到的是**解压后的**完整 JSON，
+	// 与客户端 If-None-Match 里的值一致；若放在 gzip 外面，
+	// 同一份资源会被算出两个不同哈希（压缩字节不同），304 永远不命中。
+
+	// /p/ 前向代理必须挂在管理面板的 gzip/etag 包裹之外：它是流式转发，
+	// 那两层中间件会缓冲响应、破坏 SSE，还会对大响应算 ETag 白白耗 CPU；
+	// 同时它也不该被 withAdminGate 拦截（只锁 /api/*），否则中继自己调自己会被挡。
+	panel := s.withAdminGate(gzipMiddleware(s.apiETagMiddleware(logRequests(mux))))
+
+	// /p/ 前向代理必须挂在管理面板的 gzip/etag/admin-gate 包裹之外（见上）。
+	//
+	// 不能用 ServeMux 挂载：Go 的 ServeMux 会对含 `//` 的路径做 cleanPath 重定向，
+	// 把 /p/https://host/path 307 成 /p/https:/host/path，直接毁掉 raw-URL 形态
+	// （这是用户的核心诉求之一）。因此这里用自定义 Handler 直接按前缀分流，
+	// 不经过 mux 的路径清理，r.URL.Path 里的 `//` 原样保留给 handleForwardProxy。
+	root := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/p/") {
+			s.handleForwardProxy(w, r)
+			return
+		}
+		panel.ServeHTTP(w, r)
+	})
+	return root
 }
 
 // ---------- 中间件 ----------
@@ -218,7 +368,8 @@ func logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		next.ServeHTTP(w, r)
-		if strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/api/") {
+		if strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/api/") ||
+			strings.HasPrefix(r.URL.Path, "/open/") {
 			log.Printf("%s %s %s", r.Method, r.URL.Path, time.Since(start).Round(time.Millisecond))
 		}
 	})

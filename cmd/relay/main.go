@@ -8,6 +8,8 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -41,10 +43,18 @@ func main() {
 	}
 	defer st.Close()
 
+	// 运维子命令：从官方 CLI 的凭据文件直接添加 WorkBuddy 渠道。
+	// 不启服务、不经过管理密码——面板上锁时也能加账号（对齐 RELAY_ADMIN_PASSWORD 的救场思路）。
+	if len(os.Args) > 1 && os.Args[1] == "wb-import" {
+		os.Exit(runWBImport(cfg, st, os.Args[2:]))
+	}
+
 	eng := relay.NewEngine(st, cfg.BreakerFails, cfg.BreakerCoolSec, cfg.TimeoutSec)
 	// 登记自己的监听地址：渠道若被配成指向本服务，引擎会直接跳过，
 	// 避免「调用自己 → 又路由回自己」的递归挂死。
 	relay.SetSelfAddrs(cfg.Addr)
+	// 注入对外地址，供「绑定前向代理」的渠道改写出口（https://<publicURL>/p/<slug>）。
+	eng.SetPublicURL(cfg.PublicURL)
 	srv := api.New(cfg, st, eng, api.StaticFS())
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -94,6 +104,29 @@ func main() {
 		}
 	}()
 
+	// TRAE 官网同源身份代理：在专用端口上以与 trae 完全一致的路径整站反代官网，
+	// 供面板 iframe 内嵌。独立监听（而非挂在面板路径下）的原因：trae 前端大量用
+	// location.origin 拼绝对 URL，只有「页面源 == 代理源」才不会逃逸回面板。
+	if cfg.TraeProxyAddr != "" {
+		go func() {
+			traeSrv := &http.Server{
+				Addr:              cfg.TraeProxyAddr,
+				Handler:           srv.TraeIdentityHandler(),
+				ReadHeaderTimeout: 20 * time.Second,
+				IdleTimeout:       120 * time.Second,
+			}
+			traeLn, err := listenTCP(cfg.TraeProxyAddr)
+			if err != nil {
+				log.Printf("TRAE 代理监听 %s 失败：%v", cfg.TraeProxyAddr, err)
+				return
+			}
+			log.Printf("TRAE 内嵌同源代理已启动：http://%s", displayAddr(cfg.TraeProxyAddr))
+			if serveErr := traeSrv.Serve(traeLn); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+				log.Printf("TRAE 代理服务退出：%v", serveErr)
+			}
+		}()
+	}
+
 	<-ctx.Done()
 	log.Println("收到退出信号，正在关闭服务……")
 
@@ -103,6 +136,45 @@ func main() {
 		log.Printf("关闭服务超时：%v", err)
 	}
 	log.Println("已退出")
+}
+
+// runWBImport 执行 `relay wb-import <凭据文件> [-name 渠道名]`。
+// 与面板上传走同一段导入逻辑：先校验令牌，再建渠道，最后拉官方模型目录。
+func runWBImport(cfg *config.Config, st *store.Store, args []string) int {
+	fs := flag.NewFlagSet("wb-import", flag.ContinueOnError)
+	name := fs.String("name", "", "渠道名称（默认取 wb-<uid 前 8 位>）")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() < 1 {
+		fmt.Fprintln(os.Stderr, "用法：relay wb-import <凭据文件.json> [-name 渠道名]")
+		return 2
+	}
+	eng := relay.NewEngine(st, cfg.BreakerFails, cfg.BreakerCoolSec, cfg.TimeoutSec)
+	srv := api.New(cfg, st, eng, api.StaticFS())
+	res, err := srv.ImportWBCredentialFile(fs.Arg(0), *name)
+	if err != nil {
+		log.Printf("导入失败：%v", err)
+		return 1
+	}
+	action := "更新"
+	if res.Created {
+		action = "新建"
+	}
+	fmt.Printf("%s渠道成功：%s（id=%d）\n", action, res.Name, res.ProviderID)
+	fmt.Printf("  账号：%s / %s（%s）\n", res.Account.Nickname, res.Account.UID, res.Account.Realm)
+	if res.Account.ExpiresAt > 0 {
+		fmt.Printf("  令牌到期：%s\n", time.Unix(res.Account.ExpiresAt, 0).Format("2006-01-02 15:04"))
+	}
+	fmt.Printf("  导入模型：%d 个\n", res.Imported)
+	if res.Credits != nil {
+		fmt.Printf("  积分：剩余 %d / 共 %d（已用 %d，套餐 %d）\n",
+			res.Credits.Remain, res.Credits.Size, res.Credits.Used, res.Credits.Packs)
+	}
+	if res.Warning != "" {
+		fmt.Printf("  警告：%s\n", res.Warning)
+	}
+	return 0
 }
 
 // displayAddr 把 ":8787" 这类监听地址转成便于点击的展示形式。

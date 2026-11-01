@@ -108,6 +108,7 @@ func Open(path string) (*Store, error) {
 	if err := s.migrate(); err != nil {
 		return nil, err
 	}
+	s.repairOrphanModelInputs()
 	go s.usageLogWorker()
 	return s, nil
 }
@@ -285,6 +286,66 @@ CREATE TABLE IF NOT EXISTS upstream_stats (
   updated_at    TEXT    NOT NULL DEFAULT '',
   PRIMARY KEY (provider_id, upstream_name)
 );
+
+-- wb_activity 是 workbuddy 账号的「活动流水」：每次心跳、签到、改名、探测都留一条。
+-- 目的有两个：面板要能看到「保活消息发了什么、上游回了什么」的历史（Meta 里
+-- 只存得下最近一条），以及出问题时能回溯「这个号到底做过什么」。
+-- 只保留近期数据，由 logTrimLoop 按账号裁剪，不做长期归档。
+CREATE TABLE IF NOT EXISTS wb_activity (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  provider_id INTEGER NOT NULL,
+  kind        TEXT    NOT NULL DEFAULT '',  -- heartbeat | checkin | rename | trial | proxy
+  ok          INTEGER NOT NULL DEFAULT 0,
+  model       TEXT    NOT NULL DEFAULT '',
+  prompt      TEXT    NOT NULL DEFAULT '',
+  reply       TEXT    NOT NULL DEFAULT '',
+  latency_ms  INTEGER NOT NULL DEFAULT 0,
+  error       TEXT    NOT NULL DEFAULT '',
+  at          TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_wb_activity_provider ON wb_activity(provider_id, at DESC);
+CREATE INDEX IF NOT EXISTS idx_wb_activity_time ON wb_activity(at DESC);
+
+-- wb_proxy_pool 是出口代理池：多个账号共享一批代理，由系统自动分配，不必逐个手填。
+--
+-- 为什么需要池子：手工给每个账号填代理，容易漏填、填错、重复（多个号挤同一个出口
+-- 反而更显眼），代理挂了也不会自动绕开。池子把「有哪些可用出口」和「谁用哪个出口」
+-- 分开：账号只挂一个指针，换出口只改指针，代理本身集中维护。
+-- 字段里的探测状态由后台巡检循环维护，不是手填。
+CREATE TABLE IF NOT EXISTS wb_proxy_pool (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  spec          TEXT    NOT NULL,              -- 归一化后的代理地址（http/https/socks5）
+  label         TEXT    NOT NULL DEFAULT '',   -- 备注名，面板上区分不同线路
+  enabled       INTEGER NOT NULL DEFAULT 1,
+  ok            INTEGER NOT NULL DEFAULT 1,    -- 最近一次探测是否通
+  fail_streak   INTEGER NOT NULL DEFAULT 0,    -- 连续失败次数（成功清零）
+  last_check_at TEXT    NOT NULL DEFAULT '',   -- 最近一次探测时间
+  last_ok_at    TEXT    NOT NULL DEFAULT '',   -- 最近一次成功时间
+  quarantine_to TEXT    NOT NULL DEFAULT '',   -- 隔离截止（RFC3339），到期才再探测
+  assigned      INTEGER NOT NULL DEFAULT 0,    -- 当前被多少个账号占用（分配/释放时维护）
+  created_at    TEXT    NOT NULL,
+  UNIQUE(spec)
+);
+
+-- proxies 是「中继自托管前向代理」的条目：把上游地址内嵌在 /p/ 路由后，
+-- 渠道的 base_url 填成 https://<relay>/p/<slug>（配合 X-Proxy-Key 头鉴权）即可让
+-- 中继替它去打目标，适合中继所在网络比客户端更通的场景。每条代理有独立 access_key
+-- （防滥用）与可选 api_key（转发时注入为 Bearer，等价于把上游密钥收口在代理条目里）。
+CREATE TABLE IF NOT EXISTS proxies (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  name        TEXT    NOT NULL,
+  slug        TEXT    NOT NULL UNIQUE,         -- /p/<slug> 里的短链标识
+  target_base TEXT    NOT NULL,                -- 上游基址，如 https://api.openai.com（不含版本段，引擎会补 /v1）
+  api_key     TEXT    NOT NULL DEFAULT '',     -- 转发时注入的 Bearer 密钥（可选）
+  access_key  TEXT    NOT NULL DEFAULT '',     -- 访问 /p/ 端点所需的独立密钥
+  enabled     INTEGER NOT NULL DEFAULT 1,
+  remark      TEXT    NOT NULL DEFAULT '',
+  created_at  TEXT    NOT NULL,
+  updated_at  TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_proxies_slug ON proxies(slug);
+CREATE INDEX IF NOT EXISTS idx_proxies_enabled ON proxies(enabled);
 `
 
 func (s *Store) migrate() error {
@@ -322,6 +383,16 @@ func (s *Store) migrate() error {
 	// 渠道表补充「无版本前缀」标记：部分 OpenAI 兼容端点（如 GitHub Models）
 	// 接口直接挂在根路径，不需要自动补 /v1，否则会被拼成 404。
 	if err := s.addColumnIfMissing("providers", "no_version_path", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	// 渠道表补充前向代理绑定列：把整渠道出口交给某条中继自托管前向代理（proxies 表），
+	// 引擎自动改写出口 URL 并注入 X-Proxy-Key，密钥留服务端、不暴露给前端。
+	if err := s.addColumnIfMissing("providers", "forward_proxy_id", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	// 渠道表补充 Meta 私有元数据列（如 workbuddy 的 OAuth 令牌），JSON 字符串；
+	// 含敏感信息，绝不暴露给前端，只在服务端读写。
+	if err := s.addColumnIfMissing("providers", "meta", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
 		return err
 	}
 	// 调用日志补充成本列，供按模型计费统计。

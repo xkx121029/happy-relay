@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import Modal from '../components/Modal.vue'
+import VendorLogo from '../components/VendorLogo.vue'
 import { api, type UsageLog } from '../api'
 import { confirmDialog, state, toast } from '../store'
 import { capLabel, fmtTime, fmtNumber, prettyJSON, renderMarkdown } from '../utils'
@@ -277,7 +278,12 @@ async function openDetail(l: UsageLog) {
           <tr v-for="l in list" :key="l.id">
             <td class="nowrap muted">{{ fmtTime(l.created_at) }}</td>
             <td><span class="badge brand">{{ capLabel(l.capability) }}</span></td>
-            <td class="mono clamp-1">{{ l.model }}</td>
+            <td>
+              <div class="row" style="gap: 7px; align-items: center; flex-wrap: nowrap">
+                <VendorLogo :name="l.model" :provider="l.provider_name" size="xs" />
+                <span class="mono clamp-1">{{ l.model }}</span>
+              </div>
+            </td>
             <td class="dim clamp-1">{{ l.provider_name || '—' }}</td>
             <td class="dim clamp-1">{{ l.api_key_name || '—' }}</td>
             <td>
@@ -334,7 +340,10 @@ async function openDetail(l: UsageLog) {
     <Modal v-if="detail" wide title="调用详情" :subtitle="fmtTime(detail.created_at)" @close="detail = null">
       <div class="meta-list" style="margin-bottom: 16px">
         <dt>能力 / 模型</dt>
-        <dd>{{ capLabel(detail.capability) }} · <span class="mono">{{ detail.model }}</span></dd>
+        <dd class="row" style="gap: 6px; align-items: center">
+          <VendorLogo :name="detail.model" :provider="detail.provider_name" size="sm" />
+          <span>{{ capLabel(detail.capability) }} · <span class="mono">{{ detail.model }}</span></span>
+        </dd>
         <dt>渠道 / 秘钥</dt>
         <dd>{{ detail.provider_name || '—' }} · {{ detail.api_key_name || '—' }}</dd>
         <dt>状态 / 耗时</dt>

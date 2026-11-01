@@ -229,7 +229,7 @@ func geminiToolDecls(in *ChatInput) []any {
 	return decls
 }
 
-func geminiChatBody(in *ChatInput) map[string]any {
+func geminiChatBody(m store.Model, in *ChatInput) map[string]any {
 	body := map[string]any{"contents": geminiContents(in)}
 	if sys := in.SystemPrompt(); sys != "" {
 		body["systemInstruction"] = map[string]any{"parts": []any{map[string]any{"text": sys}}}
@@ -240,13 +240,15 @@ func geminiChatBody(in *ChatInput) map[string]any {
 	if decls := geminiToolDecls(in); len(decls) > 0 {
 		body["tools"] = []any{map[string]any{"functionDeclarations": decls}}
 	}
+	// 思考档位翻译成 generationConfig.thinkingConfig。
+	ApplyReasoningGemini(body, m, in)
 	return body
 }
 
 // ---------- 对话 ----------
 
 func (a *GeminiAdapter) Chat(ctx context.Context, up Upstream, m store.Model, in *ChatInput, emit StreamFunc) (*ChatOutput, error) {
-	body := geminiChatBody(in)
+	body := geminiChatBody(m, in)
 	if in.Stream && emit != nil {
 		resp, err := doJSON(ctx, up, "POST",
 			geminiURL(up, m.UpstreamName, "streamGenerateContent")+"?alt=sse", geminiHeaders(up), body)
@@ -273,6 +275,12 @@ func (a *GeminiAdapter) consumeStream(resp *http.Response, m store.Model, emit S
 	out := &ChatOutput{ID: "gemini-relay", Model: m.Name}
 	var content strings.Builder
 	sentRole := false
+	// Gemini 不流式下发函数参数：一个 functionCall 出现时参数就已经是完整 JSON。
+	// 出口侧要求「增量」，所以这里给每个新调用分配独立序号、整段发一次即可
+	// （单帧携带完整 arguments 是合法形态）；同时记下已发过的调用，
+	// 避免上游在末帧重发同一 functionCall 时把它拼两遍。
+	gemIndex := 0
+	gemPrev := map[string]int{}
 	for {
 		ev, ok, err := reader.Next()
 		if err != nil {
@@ -312,9 +320,30 @@ func (a *GeminiAdapter) consumeStream(resp *http.Response, m store.Model, emit S
 				has = true
 			}
 			if calls := geminiFunctionCalls(c["content"]); len(calls) > 0 {
-				delta.ToolCalls = calls
-				out.ToolCalls = append(out.ToolCalls, calls...)
-				has = true
+				fresh := make([]ToolCall, 0, len(calls))
+				seenThisChunk := map[string]int{}
+				for _, call := range calls {
+					key := call.Name + "\x00" + call.Arguments
+					seenThisChunk[key]++
+					// 上一帧已经发过的同一调用（同一次响应的重发）跳过；
+					// 同一帧内出现的两次相同调用是真正的并行调用，都要发。
+					if seenThisChunk[key] <= gemPrev[key] {
+						continue
+					}
+					call.Index = gemIndex
+					gemIndex++
+					fresh = append(fresh, call)
+				}
+				for key, n := range seenThisChunk {
+					if n > gemPrev[key] {
+						gemPrev[key] = n
+					}
+				}
+				if len(fresh) > 0 {
+					delta.ToolCalls = fresh
+					out.ToolCalls = append(out.ToolCalls, fresh...)
+					has = true
+				}
 			}
 			if fr := geminiFinishReason(asString(c["finishReason"])); fr != "" {
 				delta.FinishReason = fr

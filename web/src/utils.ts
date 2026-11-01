@@ -260,6 +260,9 @@ const KIND_LABELS: Record<string, string> = {
   gemini: 'Google Gemini',
   anthropic: 'Anthropic Claude',
   template: '自定义模板',
+  // 漏掉 workbuddy 会让渠道列表的徽章显示原始字符串 "workbuddy"，
+  // 看起来像「系统不认识这个渠道类型」。
+  workbuddy: 'WorkBuddy 官方',
 }
 
 export function kindLabel(kind: string): string {
@@ -282,4 +285,31 @@ export function prettyJSON(v: any): string {
   } catch {
     return String(v)
   }
+}
+
+/**
+ * 从代理串里取出「主机:端口」，用于列表页的紧凑展示。
+ *
+ * 服务端下发的 proxy 是打码值（口令变 ****），但 scheme / 用户名 / host:port
+ * 都是明文 —— 用户要看的正是「走哪个出口」，所以这里保留 host:port，
+ * 把 scheme 与账号段去掉，避免一行里塞太多字。
+ *
+ *   socks5://user:****@1.2.3.4:1080  →  1.2.3.4:1080
+ *   http://10.0.0.2:8080             →  10.0.0.2:8080
+ */
+export function proxyHost(raw?: string): string {
+  if (!raw) return ''
+  let s = raw.trim()
+  const i = s.indexOf('://')
+  if (i >= 0) s = s.slice(i + 3)
+  const at = s.lastIndexOf('@')
+  if (at >= 0) s = s.slice(at + 1)
+  return s.replace(/\/+$/, '')
+}
+
+/** 代理的协议名（socks5 / http / https），用于展示与图标区分。 */
+export function proxyScheme(raw?: string): string {
+  if (!raw) return ''
+  const i = raw.indexOf('://')
+  return i > 0 ? raw.slice(0, i).toLowerCase() : 'http'
 }

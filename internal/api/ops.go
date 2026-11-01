@@ -75,6 +75,29 @@ func (s *Server) handleProviderResetAll(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// handleModelsBlocked 返回当前被「模型级熔断」屏蔽的 (渠道, 上游模型) 列表，
+// 附带渠道名，供面板/排查台展示哪些坏上游正在被临时跳过、还剩多少秒冷却。
+func (s *Server) handleModelsBlocked(w http.ResponseWriter, r *http.Request) {
+	blocked := s.eng.ModelHealth()
+	names := map[int64]string{}
+	if ps, err := s.st.ListProviders(); err == nil {
+		for _, p := range ps {
+			names[p.ID] = p.Name
+		}
+	}
+	out := make([]map[string]any, 0, len(blocked))
+	for _, b := range blocked {
+		out = append(out, map[string]any{
+			"provider_id": b.ProviderID,
+			"provider":    names[b.ProviderID],
+			"upstream":    b.Upstream,
+			"remain_sec":  b.RemainSec,
+			"last_error":  b.LastError,
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 // ---------- 用量报表 ----------
 
 // handleStats 按模型 / 渠道 / 日期返回用量聚合，供面板做报表。

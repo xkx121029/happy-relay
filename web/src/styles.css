@@ -2654,3 +2654,30 @@ details.expander[open] summary {
     transform: rotate(360deg);
   }
 }
+
+/* ---------- 工作台信息版式（概览页读数强化）---------- */
+
+/* 主卡读数放大：信息密度优先，一眼读到总量 */
+.stat-hero .value {
+  font-size: 44px;
+  font-weight: 740;
+  letter-spacing: -0.02em;
+  line-height: 1.05;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 环比胶囊：上一周期对比，只表达方向不装饰 */
+.delta-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.delta-pill.ok { color: var(--ok); background: var(--ok-dim); }
+.delta-pill.warn { color: var(--warn); background: var(--warn-dim); }
+.delta-pill.danger { color: var(--danger); background: var(--danger-dim); }

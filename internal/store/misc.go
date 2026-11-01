@@ -470,6 +470,21 @@ func (s *Store) GetUsageLog(id int64) (UsageLog, error) {
 	return l, nil
 }
 
+// ClearUsageLogsBefore 只清理指定时间之前的日志（格式 "2006-01-02 15:04:05"）。
+// 给按天保留策略与开放 API 的「只清 N 天前」用：既瘦身又不误删近期排查线索。
+func (s *Store) ClearUsageLogsBefore(ts string) error {
+	res, err := s.db.Exec(`DELETE FROM usage_logs WHERE created_at<?`, strings.TrimSpace(ts))
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	// 走了 DELETE 就可能命中索引计数之外的路径，保守打一次版本号让读缓存重算。
+	if n > 0 {
+		s.bumpGen()
+	}
+	return nil
+}
+
 func (s *Store) ClearUsageLogs() error {
 	// 先等异步队列落库，否则清空后残留的日志又会冒出来。
 	s.FlushUsageLogs()

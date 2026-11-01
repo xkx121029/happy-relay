@@ -24,6 +24,11 @@ type Upstream struct {
 	Provider store.Provider
 	// Client 由引擎注入的共享连接池客户端（全部候选复用同一个实例）。
 	Client *http.Client
+	// Proxy 是该渠道的出口代理（渠道 Meta["proxy"]），空表示走全局直连池。
+	// Client 为空时由 client() 据此构造独立出口的连接池；
+	// 那些「不带渠道上下文」的调用（刷新令牌 / 查目录 / 探活）也必须带上它，
+	// 否则同一个账号会一半请求走代理、一半走本机 IP，比完全不走代理更可疑。
+	Proxy string
 	// Timeout 是单次调用的总超时（含流式读取），由引擎按渠道超时配置注入；
 	// 调用方用它给请求 context 叠加 deadline（共享客户端不能挂 Client.Timeout）。
 	Timeout time.Duration
@@ -49,7 +54,18 @@ type ContentPart struct {
 }
 
 // ToolCall 表示模型请求调用的工具。
+//
+// 这个结构有两种用法，字段语义不同，改代码时务必分清：
+//   - 完整结果（非流式回包、StreamDelta 聚合后的 ChatOutput.ToolCalls）：
+//     Arguments 是参数的完整 JSON 字面量，ID / Name 都有值。
+//   - 流式增量帧（StreamDelta.ToolCalls）：Arguments 只是「自上一帧以来新增的那一段」，
+//     客户端按 arguments += 每帧.arguments 拼起来才等于完整 JSON；ID / Name 只在
+//     首次出现该调用时带一次（重复发会被客户端的字符串拼接规则叠加成
+//     get_weatherget_weather）。
 type ToolCall struct {
+	// Index 是流式增量帧里的调用序号，并行调用靠它区分各自独立拼接。
+	// 完整结果按 slice 顺序输出，不使用本字段。
+	Index     int
 	ID        string
 	Name      string
 	Arguments string
@@ -74,6 +90,10 @@ type ChatInput struct {
 	// Options 保存 temperature / top_p / max_tokens / tools 等可选参数，原样透传。
 	Options map[string]any
 	Raw     map[string]any
+	// AffinityKey 是会话亲和键：用于让同一段长对话的连续请求落到同一个上游，
+	// 以命中上游的 prompt cache。由 api 层从请求头/请求体提取后填入，
+	// 留空表示不做亲和（走原调度策略）。见 affinity.go。
+	AffinityKey string
 }
 
 // ChatOutput 是统一的对话结果。

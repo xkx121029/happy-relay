@@ -10,8 +10,7 @@
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-left: env(safe-area-inset-left, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
-  --tabbar-h: 56px;
-  --topbar-h: 52px;
+  --tabbar-h: 0px;
 }
 
 /* ---------- 全局触摸体验（所有设备） ---------- */
@@ -65,8 +64,10 @@ tr {
   width: 100%;
   max-height: 86dvh;
   overflow-y: auto;
-  background: var(--bg-elev);
-  border-radius: 20px 20px 0 0;
+  background: color-mix(in srgb, var(--bg) 86%, transparent);
+  backdrop-filter: blur(30px) saturate(170%);
+  -webkit-backdrop-filter: blur(30px) saturate(170%);
+  border-radius: 22px 22px 0 0;
   padding: 10px 16px calc(16px + var(--safe-bottom));
   border-top: 1px solid var(--border-strong);
   box-shadow: var(--shadow);
@@ -147,6 +148,10 @@ tr {
    ========================================================================== */
 
 @media (max-width: 768px) {
+  :root {
+    --tabbar-h: 56px;
+  }
+
   /* 兜底：任何意外的超宽元素都不要把整页撑出横向滚动 */
   body {
     overflow-x: hidden;
@@ -169,7 +174,11 @@ tr {
     padding-bottom: var(--safe-bottom);
     padding-left: var(--safe-left);
     padding-right: var(--safe-right);
-    background: var(--bg-elev);
+    /* 半透明底必须配模糊，否则页面内容会从标签栏下面「透」出来（像个诡异的圆斑） */
+    background: color-mix(in srgb, var(--bg) 78%, transparent);
+    backdrop-filter: blur(26px) saturate(170%);
+    -webkit-backdrop-filter: blur(26px) saturate(170%);
+    box-shadow: 0 -1px 0 rgba(255, 255, 255, 0.06), 0 -18px 40px -28px rgba(0, 0, 0, 0.9);
     border-top: 1px solid var(--border);
   }
 
@@ -205,31 +214,25 @@ tr {
     transform: scale(0.92);
   }
 
-  /* ---------- 顶栏与内容区 ---------- */
+  /* ---------- 内容区 ---------- */
 
-  .topbar {
-    height: auto;
-    min-height: var(--topbar-h);
-    padding: calc(8px + var(--safe-top)) 14px 8px;
-    gap: 8px;
-  }
-
-  .topbar h1 {
-    font-size: 16px;
-  }
-
-  /* 描述文案在窄屏收益很低，隐藏后把空间留给标题与操作 */
-  .topbar .sub {
-    display: none;
-  }
-
+  /* 顶栏已移除，刘海安全区由内容区自己让出来 */
   .content {
-    padding: 14px 14px calc(var(--tabbar-h) + var(--safe-bottom) + 18px);
+    padding: calc(16px + var(--safe-top)) 14px calc(var(--tabbar-h) + var(--safe-bottom) + 18px);
   }
 
   .page-head {
     margin-bottom: 14px;
     gap: 10px;
+  }
+
+  /* 窄屏卡片本身就小，角落光团按比例收一档，否则四张卡各顶一团糊光 */
+  .stat::after {
+    width: 116px;
+    height: 116px;
+    right: -26px;
+    top: -44px;
+    opacity: 0.72;
   }
 
   .page-head h2 {
@@ -376,7 +379,7 @@ tr {
   /* 让聊天区撑满「屏幕高度 - 顶栏 - 标签栏 - 页面留白」 */
   .chat-wrap {
     height: calc(
-      100dvh - var(--safe-top) - var(--topbar-h) - var(--tabbar-h) - var(--safe-bottom) - 116px
+      100dvh - var(--safe-top) - var(--tabbar-h) - var(--safe-bottom) - 72px
     );
     min-height: 280px;
   }

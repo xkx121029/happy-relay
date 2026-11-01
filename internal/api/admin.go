@@ -37,6 +37,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 			{"value": store.KindGemini, "label": "Google Gemini", "hint": "官方 generateContent 协议，密钥走 x-goog-api-key"},
 			{"value": store.KindAnthropic, "label": "Anthropic Claude", "hint": "官方 Messages 协议，密钥走 x-api-key"},
 			{"value": store.KindTemplate, "label": "自定义模板", "hint": "手填请求体模板与响应字段路径，可接任意 HTTP 上游"},
+			{"value": store.KindWorkBuddy, "label": "WorkBuddy 官方", "hint": "网页 CLI 授权直连官方（copilot.tencent.com / workbuddy.ai）：创建后点「官方授权」登录，自动拿令牌、拉模型、注释与倍率"},
 		},
 		"capabilities": []map[string]any{
 			{"value": store.CapChat, "label": "文本对话", "endpoint": "POST /v1/chat/completions"},
@@ -90,13 +91,37 @@ func (s *Server) handleProviderList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleProviderSave(w http.ResponseWriter, r *http.Request) {
-	var p store.Provider
-	if err := decodeBody(r, &p); err != nil {
+	// proxy 走单独字段：Provider.Meta 是 json:"-"，前端回写渠道对象时带不上来。
+	// 用指针区分「没传」（保持原值）和「传空串」（清掉代理）。
+	var body struct {
+		store.Provider
+		Proxy *string `json:"proxy"`
+	}
+	if err := decodeBody(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request_error", "参数解析失败："+err.Error())
 		return
 	}
+	p := body.Provider
 	if id := pathID(r); id > 0 {
 		p.ID = id
+	}
+	if body.Proxy != nil {
+		// 以库里现有 Meta 为底再改 proxy：Meta 非 nil 在 SaveProvider 语义里是
+		// 「整体替换」，直接新建空 map 会把 workbuddy 的令牌一起抹掉。
+		meta := map[string]string{}
+		if p.ID > 0 {
+			if cur, err := s.st.GetProvider(p.ID); err == nil {
+				for k, v := range cur.Meta {
+					meta[k] = v
+				}
+			}
+		}
+		if v := strings.TrimSpace(*body.Proxy); v != "" {
+			meta["proxy"] = v
+		} else {
+			delete(meta, "proxy")
+		}
+		p.Meta = meta
 	}
 	saved, err := s.st.SaveProvider(p)
 	if err != nil {
@@ -116,17 +141,40 @@ func (s *Server) handleProviderDelete(w http.ResponseWriter, r *http.Request) {
 
 // handleProviderTest 探测渠道连通性：逐个入口地址 + 首个密钥试一次轻量请求。
 func (s *Server) handleProviderTest(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		ID            int64  `json:"id"`
-		Kind          string `json:"kind"`
-		BaseURL       string `json:"base_url"`
-		APIKey        string `json:"api_key"`
-		NoVersionPath bool   `json:"no_version_path"`
-	}
+	var req probeRequest
 	if err := decodeBody(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request_error", "参数解析失败："+err.Error())
 		return
 	}
+	targets, err := s.probeTargets(req)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": s.runProbes(r, targets)})
+}
+
+// probeRequest 是渠道探测的入参：给 id 就用库里那份配置，
+// 否则用请求体里的 kind / base_url / api_key 试临时地址（还没入库也能先试连通）。
+type probeRequest struct {
+	ID            int64  `json:"id"`
+	Kind          string `json:"kind"`
+	BaseURL       string `json:"base_url"`
+	APIKey        string `json:"api_key"`
+	NoVersionPath bool   `json:"no_version_path"`
+}
+
+// probeTarget 是一个待探测的「协议 + 入口 + 密钥」三元组。
+type probeTarget struct {
+	Kind          string
+	URL           string
+	Key           string
+	NoVersionPath bool
+}
+
+// probeTargets 把探测请求解析成一组待探测目标。
+// 入口地址的优先级：已存渠道的地址 > 请求体 base_url > 该协议的默认地址。
+func (s *Server) probeTargets(req probeRequest) ([]probeTarget, error) {
 	kind := req.Kind
 	noVersionPath := req.NoVersionPath
 	var urls []string
@@ -134,8 +182,7 @@ func (s *Server) handleProviderTest(w http.ResponseWriter, r *http.Request) {
 	if req.ID > 0 {
 		p, err := s.st.GetProvider(req.ID)
 		if err != nil {
-			writeStoreErr(w, err)
-			return
+			return nil, err
 		}
 		if kind == "" {
 			kind = p.Kind
@@ -155,18 +202,24 @@ func (s *Server) handleProviderTest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(urls) == 0 {
-		writeErr(w, http.StatusBadRequest, "invalid_request_error", "请至少填写一个入口地址")
-		return
+		return nil, errors.New("请至少填写一个入口地址")
 	}
+	out := make([]probeTarget, 0, len(urls))
+	for _, u := range urls {
+		out = append(out, probeTarget{Kind: kind, URL: u, Key: key, NoVersionPath: noVersionPath})
+	}
+	return out, nil
+}
 
-	type result = probeResult
-	results := make([]result, 0, len(urls))
-	pctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+// runProbes 逐个探测目标，带整体超时。
+func (s *Server) runProbes(r *http.Request, targets []probeTarget) []probeResult {
+	results := make([]probeResult, 0, len(targets))
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	for _, raw := range urls {
-		results = append(results, probeUpstream(pctx, probeClient, kind, raw, key, noVersionPath))
+	for _, t := range targets {
+		results = append(results, probeUpstream(ctx, probeClient, t.Kind, t.URL, t.Key, t.NoVersionPath))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+	return results
 }
 
 // probeModel 是探测到的某个上游模型及其推断出的能力。
@@ -179,6 +232,12 @@ type probeModel struct {
 	// InputModalities / OutputModalities 是推断出的输入与输出模态。
 	InputModalities  []string `json:"input_modalities,omitempty"`
 	OutputModalities []string `json:"output_modalities,omitempty"`
+	// Free 表示该上游模型是否免费（每日限量或永久免费）。
+	Free bool `json:"free,omitempty"`
+	// DailyLimit 是每日免费请求上限；0 表示不限或上游未披露。
+	DailyLimit int `json:"daily_limit,omitempty"`
+	// FreeReason 说明为什么判定为免费（":free 后缀" / "pricing=0"）。
+	FreeReason string `json:"free_reason,omitempty"`
 }
 
 // contextLengthKeys 是上游模型列表里可能出现的上下文长度字段。
@@ -265,6 +324,12 @@ func probeUpstream(ctx context.Context, client *http.Client, kind, baseURL, key 
 			headers["x-api-key"] = key
 		}
 		headers["anthropic-version"] = "2023-06-01"
+	case store.KindWorkBuddy:
+		// WorkBuddy 官方：模型目录不在 <base>/v1/models，而在企业端点；
+		// 令牌也不在 APIKeys 里（存在渠道 Meta），所以这条分支拿不到令牌就放弃。
+		// 探测 WorkBuddy 渠道请走 probeProviderUpstream——它能从 Meta 取到令牌与 realm。
+		out.Detail = "WorkBuddy 渠道请用渠道级探测（令牌在渠道元数据里）"
+		return out
 	default:
 		// 已带版本段的端点（如智谱的 /api/paas/v4）不再补 /v1；
 		// 标记 no_version_path 的端点（如 GitHub Models）接口挂在根路径，也不补。
@@ -337,11 +402,15 @@ func extractModels(raw map[string]any, kind string) []probeModel {
 		seen[id] = true
 		capability, hint := inferCapability(id, obj, kind)
 		inputs, outputs := store.GuessModalities(id, capability)
+		free, daily, reason := detectFreeModel(id, obj)
 		out = append(out, probeModel{
 			ID: id, Capability: capability, Hint: hint,
 			ContextLength:    pickContextLength(obj),
 			InputModalities:  inputs,
 			OutputModalities: outputs,
+			Free:             free,
+			DailyLimit:       daily,
+			FreeReason:       reason,
 		})
 	}
 	switch data := raw["data"].(type) {
@@ -363,6 +432,47 @@ func extractModels(raw map[string]any, kind string) []probeModel {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
+}
+
+// detectFreeModel 判断上游模型是否免费，并返回每日限制与判定依据。
+// 规则（命中任一条即判免费）：
+//  1. 模型名以 ":free" 结尾（OpenRouter 约定，每日 200 次免费）；
+//  2. 上游模型条目带 pricing，且 prompt 与 completion 价格均为 0。
+//
+// 注意：判定基于「上游模型列表里公开的元信息」，是信息性的——
+// 中继本身并不强制上游的每日上限，调用方若要建立免费对外模型，
+// 应自行在对外密钥上配 DailyQuota。
+func detectFreeModel(id string, obj map[string]any) (free bool, daily int, reason string) {
+	if strings.HasSuffix(strings.ToLower(id), ":free") {
+		return true, 200, "模型名以 :free 结尾（OpenRouter 约定，每日 200 次免费）"
+	}
+	if p, ok := obj["pricing"].(map[string]any); ok {
+		if isZeroPrice(p["prompt"]) && isZeroPrice(p["completion"]) {
+			return true, 0, "上游 pricing.prompt/completion 均为 0（免费）"
+		}
+	}
+	return false, 0, ""
+}
+
+// isZeroPrice 判断上游给出的价格是否为 0（兼容字符串 "0" / "0.0" / "0.0000" 与数字 0）。
+func isZeroPrice(v any) bool {
+	switch t := v.(type) {
+	case string:
+		f := strings.TrimSpace(t)
+		if f == "" {
+			return false
+		}
+		// 去掉尾随的 0（"0.0000" -> "0."），便于统一判定为 0。
+		for strings.HasSuffix(f, "0") && len(f) > 1 {
+			f = f[:len(f)-1]
+		}
+		return f == "0" || f == "0."
+	case float64:
+		return t == 0
+	case int:
+		return t == 0
+	}
+	return false
 }
 
 // capabilityRules 按名称特征推断模型能力，顺序即优先级。
@@ -473,6 +583,12 @@ func (s *Server) handleModelList(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
+	// 思考能力是运行时按「渠道类型 + 上游模型名 + 面板覆盖」算出来的，不落库。
+	for i := range list {
+		if spec := relay.ReasoningOf(list[i]); spec.Supported {
+			list[i].Reasoning = spec
+		}
+	}
 	if r.URL.Query().Get("all") == "1" {
 		flags := s.modelUsableFlags(list)
 		out := make([]modelView, len(list))
@@ -483,6 +599,49 @@ func (s *Server) handleModelList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.filterUsableModels(list))
+}
+
+// handleModelTestUpstream 指定上游测试：对模型绑定的某个渠道发起一次最小
+// chat 调用（ping + max_tokens=8），跳过调度/熔断/画像，用于逐上游排查连通性。
+func (s *Server) handleModelTestUpstream(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID         int64 `json:"id"`
+		ProviderID int64 `json:"provider_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request_error", "请求体不是合法 JSON："+err.Error())
+		return
+	}
+	if body.ID <= 0 || body.ProviderID <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid_request_error", "缺少模型 ID 或上游渠道 ID")
+		return
+	}
+	m, err := s.st.GetModel(body.ID)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	ps, err := s.st.ListProviders()
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	start := time.Now()
+	out, p, err := s.eng.ChatTarget(r.Context(), m, ps, body.ProviderID, &relay.ChatInput{
+		Model:    m.Name,
+		Messages: []relay.ChatMessage{{Role: "user", Content: "ping"}},
+		Options:  map[string]any{"max_tokens": 8},
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "upstream_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"provider": p.Name,
+		"upstream": out.UpstreamName,
+		"ms":       time.Since(start).Milliseconds(),
+	})
 }
 
 func (s *Server) handleModelSave(w http.ResponseWriter, r *http.Request) {
@@ -514,12 +673,46 @@ func (s *Server) handleModelDelete(w http.ResponseWriter, r *http.Request) {
 
 // handleUpstreamStats 返回上游健康画像：以引擎内存实时值为主（含启动时载入的
 // 历史基线 + 本次进程的增量），库里多余的条目兜底，重启不丢、面板看实时。
+//
+// 渠道名与渠道类型统一在这里补齐：内存里刚产生的条目还没有落盘，
+// 库里那条 JOIN 出来的名字也不一定是最新的（渠道可能改过名）。
+// WorkBuddy 渠道没有 API 密钥，只有元数据里的令牌——补上 kind 之后
+// 面板才认得出「这条上游属于 WorkBuddy 官方渠道」而不是显示成一串 #id。
 func (s *Server) handleUpstreamStats(w http.ResponseWriter, r *http.Request) {
-	list, err := s.st.ListUpstreamStats()
+	rows, err := s.upstreamStatRows()
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	writeJSON(w, http.StatusOK, rows)
+}
+
+// upstreamStatRows 组装上游画像（面板与 agent 共用同一份口径）：
+// 引擎内存实时值优先，库里尚未落盘的条目补齐，渠道名/类型统一由渠道表回填。
+func (s *Server) upstreamStatRows() ([]map[string]any, error) {
+	list, err := s.st.ListUpstreamStats()
+	if err != nil {
+		return nil, err
+	}
+	// 渠道索引：id → 名称 / 类型。
+	providers, _ := s.st.ListProviders()
+	byID := make(map[int64]store.Provider, len(providers))
+	for _, p := range providers {
+		byID[p.ID] = p
+	}
+	fill := func(pid int64, name, kind string) (string, string) {
+		if p, ok := byID[pid]; ok {
+			if p.Name != "" {
+				name = p.Name
+			}
+			kind = p.Kind
+		}
+		if kind == "" {
+			kind = store.KindOpenAI
+		}
+		return name, kind
+	}
+
 	mem := s.eng.StatsSnapshot()
 	out := make([]map[string]any, 0, len(list))
 	seen := map[string]bool{}
@@ -531,7 +724,11 @@ func (s *Server) handleUpstreamStats(w http.ResponseWriter, r *http.Request) {
 			st.LastOKAt, st.LastFailAt, st.LastError = v.LastOKAt, v.LastFailAt, v.LastError
 		}
 		seen[key] = true
-		out = append(out, statToMap(st))
+		pname, kind := fill(st.ProviderID, st.ProviderName, "")
+		st.ProviderName = pname
+		row := statToMap(st)
+		row["provider_kind"] = kind
+		out = append(out, row)
 	}
 	// 内存里有、库里还没有（尚未落盘）的条目也补上。
 	for key, v := range mem {
@@ -544,14 +741,16 @@ func (s *Server) handleUpstreamStats(w http.ResponseWriter, r *http.Request) {
 		if pid <= 0 || name == "" {
 			continue
 		}
+		pname, pkind := fill(pid, "", "")
 		out = append(out, map[string]any{
-			"provider_id": pid, "upstream_name": name,
-			"ok_count": v.OKCount, "fail_count": v.FailCount, "consec_fails": v.ConsecFails,
+			"provider_id": pid, "provider_name": pname, "provider_kind": pkind,
+			"upstream_name": name,
+			"ok_count":      v.OKCount, "fail_count": v.FailCount, "consec_fails": v.ConsecFails,
 			"avg_latency_ms": v.AvgLatencyMS, "last_ok_at": v.LastOKAt,
 			"last_fail_at": v.LastFailAt, "last_error": v.LastError,
 		})
 	}
-	writeJSON(w, http.StatusOK, out)
+	return out, nil
 }
 
 func statToMap(st store.UpstreamStat) map[string]any {
@@ -835,8 +1034,22 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 func (s *Server) staticHandler() http.Handler {
 	fileServer := http.FileServer(http.FS(s.static))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/api/") {
-			writeErr(w, http.StatusNotFound, "invalid_request_error", "接口不存在："+r.URL.Path)
+		// /v1/ 是客户端接口、/api/ 是面板接口、/open/ 是开放 API：
+		// 这三族没命中路由就是拼错了，直接 404。
+		// 尤其不能落到下面的 SPA 回落——那会返回一个 index.html，
+		// 让调用方以为「接口通了但返回了 HTML」。
+		for _, prefix := range []string{"/v1/", "/api/", "/open/"} {
+			if strings.HasPrefix(r.URL.Path, prefix) {
+				writeErr(w, http.StatusNotFound, "invalid_request_error", "接口不存在："+r.URL.Path)
+				return
+			}
+		}
+		// 版本段拼错/多拼的地址（如 /openai/v1/chat/completions、/v1/chat/completions/v1、
+		// 漏了前导斜杠的 v1/chat/completions）同样按接口未命中处理：
+		// 落到 SPA 回落会返回一个 HTML 200，调用方会以为「接口通了但返回了 HTML」，更难排查。
+		if strings.Contains(r.URL.Path, "/v1/") || strings.HasSuffix(r.URL.Path, "/v1") {
+			writeErr(w, http.StatusNotFound, "invalid_request_error",
+				"接口不存在："+r.URL.Path+"（中转站的完整接口形如 /v1/chat/completions）")
 			return
 		}
 		path := strings.TrimPrefix(r.URL.Path, "/")

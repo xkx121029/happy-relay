@@ -324,3 +324,63 @@ func (s *Store) ImportAll(b *Backup) (*ImportSummary, error) {
 
 	return summary, nil
 }
+
+// ProviderCallsSince 统计每个渠道自 since（RFC3339）起的调用次数。
+// 概览页用它回答「这个号今天到底有没有真的在干活」——
+// 光看「启用」状态不够，一个绑了 11 个渠道的模型可能轮不到它。
+func (s *Store) ProviderCallsSince(since string) (map[string]int, error) {
+	rows, err := s.db.Query(`SELECT provider_name,COUNT(*) FROM usage_logs
+		WHERE created_at>=? AND provider_name<>'' GROUP BY provider_name`, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var name string
+		var n int
+		if err := rows.Scan(&name, &n); err != nil {
+			return nil, err
+		}
+		out[name] = n
+	}
+	return out, rows.Err()
+}
+
+// DayUsage 是单天的调用量聚合（按 created_at 的日期部分分组）。
+type DayUsage struct {
+	Day    string `json:"day"` // "10-31" 形式的月-日
+	Calls  int64  `json:"calls"`
+	Failed int64  `json:"failed"`
+}
+
+// DailyUsage 返回最近 days 天（含今天）逐日的调用量与失败量，按天升序。
+// 供日报做趋势条与环比。
+func (s *Store) DailyUsage(days int) ([]DayUsage, error) {
+	if days <= 0 {
+		days = 7
+	}
+	rows, err := s.db.Query(`SELECT SUBSTR(created_at,1,10) AS d,COUNT(*),
+		COALESCE(SUM(CASE WHEN status>=400 OR error<>'' THEN 1 ELSE 0 END),0)
+		FROM usage_logs WHERE created_at>=? GROUP BY d ORDER BY d`, daysAgoStart(days))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []DayUsage{}
+	for rows.Next() {
+		var it DayUsage
+		var day string
+		if err := rows.Scan(&day, &it.Calls, &it.Failed); err != nil {
+			return nil, err
+		}
+		// created_at 是 "2006-01-02T15:04:05" 形态，取后 5 位即 "10-31"。
+		if len(day) >= 10 {
+			it.Day = day[5:10]
+		} else {
+			it.Day = day
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}

@@ -28,8 +28,14 @@ func authHeader(up Upstream) map[string]string {
 
 // buildBody 以原始请求体为基底，套用模型默认参数并替换上游模型名。
 // 这样未知字段也能原样透传给上游，兼容各家扩展参数。
+//
+// messages 以 in.Raw 为准：客户端原始消息里可能带 reasoning_content 等
+// 本项目不建模的字段，整体重建会丢掉它们。
+// 模型配置的前置提示词由 injectSystemPrompt 同步回写进 in.Raw["messages"]，
+// 所以这里不需要额外处理（见 prompt.go 的说明）。
 // 若调用方只填了结构化的 in.Messages（程序化调用，Raw 为空），
 // 这里兜底把消息序列化成 OpenAI wire 格式，避免上游收到空 messages。
+// 包级函数：WorkBuddyAdapter 等协议近似OpenAI 的适配器也复用它。
 func buildBody(m store.Model, in *ChatInput) map[string]any {
 	body := make(map[string]any, len(in.Raw)+len(in.Options)+2)
 	for k, v := range in.Raw {
@@ -42,6 +48,8 @@ func buildBody(m store.Model, in *ChatInput) map[string]any {
 		body["messages"] = openAIMessages(in.Messages)
 	}
 	body["model"] = m.UpstreamName
+	// 思考档位翻译：OpenAI 系写 reasoning_effort，智谱/混元这类混合思考模型写开关。
+	ApplyReasoningEffort(body, m, in)
 	return body
 }
 
@@ -111,7 +119,7 @@ func (a *OpenAIAdapter) Chat(ctx context.Context, up Upstream, m store.Model, in
 		return nil, err
 	}
 	if in.Stream && emit != nil {
-		return a.consumeStream(resp, m, in, emit)
+		return consumeStream(resp, m, in, emit)
 	}
 	raw, err := decodeJSONBytes(resp)
 	if err != nil {
@@ -122,7 +130,8 @@ func (a *OpenAIAdapter) Chat(ctx context.Context, up Upstream, m store.Model, in
 
 // consumeStream 逐条读取上游 SSE，把增量回调给上层。
 // 上游已是 OpenAI 格式，这里做归一化后转发，未知字段直接丢弃。
-func (a *OpenAIAdapter) consumeStream(resp *http.Response, m store.Model, in *ChatInput, emit StreamFunc) (*ChatOutput, error) {
+// 包级函数：WorkBuddyAdapter（官方上游同为 OpenAI 兼容 SSE）也复用它。
+func consumeStream(resp *http.Response, m store.Model, in *ChatInput, emit StreamFunc) (*ChatOutput, error) {
 	defer resp.Body.Close()
 	reader := newSSEReader(resp.Body)
 	out := &ChatOutput{ID: "chatcmpl-relay", Model: m.Name}
@@ -198,21 +207,46 @@ func (a *OpenAIAdapter) consumeStream(resp *http.Response, m store.Model, in *Ch
 	out.Reasoning = reasoning.String()
 	out.ToolCalls = acc.result()
 	if out.FinishReason == "" {
-		out.FinishReason = "stop"
+		// 上游没给结束原因时按有没有工具调用兜底，否则带工具调用的流会被
+		// 标成 stop，严格客户端不会去执行工具。
+		if len(out.ToolCalls) > 0 {
+			out.FinishReason = "tool_calls"
+		} else {
+			out.FinishReason = "stop"
+		}
 	}
 	return out, nil
 }
 
 // toolAccumulator 处理流式 tool_calls 分片：同 index 的 name/arguments 需要拼接。
+//
+// 关键点：它同时承担两个互相矛盾的职责，必须分开对待——
+//   - 对下（结果聚合）要「累加后的完整 JSON」，给非流式回包和日志用（result）；
+//   - 对上（流式下发）只能给「本帧新增的那一段」，因为标准客户端是按
+//     arguments += 每帧.arguments 拼接的，发累加快照会被拼成 {{"city"... 这种非法 JSON。
+//
+// 早期实现两处共用同一个累加值整发，导致所有流式工具调用参数都重复前缀，
+// 工具参数解析失败后变成 {}，客户端报 invalid arguments 并死循环重试。
 type toolAccumulator struct {
 	byIndex map[int]*ToolCall
 	order   []int
+	// sent 记录每个 index 已经下发给客户端的 arguments 长度，只用于切片取增量。
+	// 多个并行调用各自独立计数，互不影响。
+	sent map[int]int
+	// announced 记录该 index 的 id / name 是否已经随首帧发过，之后不再重复。
+	announced map[int]bool
 }
 
 func newToolAccumulator() *toolAccumulator {
-	return &toolAccumulator{byIndex: map[int]*ToolCall{}}
+	return &toolAccumulator{
+		byIndex:   map[int]*ToolCall{},
+		sent:      map[int]int{},
+		announced: map[int]bool{},
+	}
 }
 
+// add 消费上游一帧里的 tool_calls，返回**只含本帧新增片段**的增量 ToolCall。
+// 内部仍然维护完整累加值，供 result() 给非流式回包使用。
 func (t *toolAccumulator) add(v any) []ToolCall {
 	arr, ok := v.([]any)
 	if !ok {
@@ -230,7 +264,7 @@ func (t *toolAccumulator) add(v any) []ToolCall {
 		}
 		cur, exists := t.byIndex[idx]
 		if !exists {
-			cur = &ToolCall{}
+			cur = &ToolCall{Index: idx}
 			t.byIndex[idx] = cur
 			t.order = append(t.order, idx)
 		}
@@ -245,11 +279,31 @@ func (t *toolAccumulator) add(v any) []ToolCall {
 			case string:
 				cur.Arguments += args
 			case map[string]any, []any:
+				// 少数上游把参数直接给成对象（非标准），只能整段拼进去。
 				b, _ := json.Marshal(args)
 				cur.Arguments += string(b)
 			}
 		}
-		out = append(out, *cur)
+		// 取增量：切片只复制新增部分，代价 O(增量长度)，不会每帧重扫全量。
+		prev := t.sent[idx]
+		if prev > len(cur.Arguments) {
+			prev = len(cur.Arguments) // 防御：上游若回退，不切出负数区间
+		}
+		piece := cur.Arguments[prev:]
+		if piece != "" {
+			t.sent[idx] = len(cur.Arguments)
+		}
+		// id / name 只在首次出现时下发一次，之后不再重复。
+		announce := !t.announced[idx] && (cur.ID != "" || cur.Name != "")
+		if piece == "" && !announce {
+			continue // 本帧对这个调用没有任何新增信息，不产生空帧
+		}
+		t.announced[idx] = t.announced[idx] || announce
+		d := ToolCall{Index: idx, Arguments: piece}
+		if announce {
+			d.ID, d.Name = cur.ID, cur.Name
+		}
+		out = append(out, d)
 	}
 	return out
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"happy-relay/internal/relay"
 	"happy-relay/internal/store"
 )
 
@@ -21,6 +22,17 @@ func (s *Server) handleCatalogList(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeStoreErr(w, err)
 		return
+	}
+	// 模型库也在返回时补上思考能力识别结果，面板据此显示「支持 低/中/高」。
+	for i := range list {
+		spec := relay.ReasoningOf(store.Model{
+			ProviderKind: list[i].ProviderKind,
+			Name:         list[i].ModelID,
+			UpstreamName: list[i].ModelID,
+		})
+		if spec.Supported {
+			list[i].Reasoning = spec
+		}
 	}
 	writeJSON(w, http.StatusOK, list)
 }

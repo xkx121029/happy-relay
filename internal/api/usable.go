@@ -45,12 +45,16 @@ func (s *Server) usableSnapshot() (map[int64]bool, []store.Provider, error) {
 
 // providerUsable 判定渠道当前是否可能调通：
 //   - 已停用 → 不可用；
+//   - workbuddy 渠道已完成网页 CLI 授权（Meta 里有令牌）→ 可用（无需 APIKeys）；
 //   - 配了密钥 → 可用；
 //   - 没密钥 → 只有最近一次连通巡检通过才算可用（自建免密钥服务，
 //     如 LM Studio / Ollama）。从未巡检通过且没密钥的内置渠道不可用。
 func providerUsable(p store.Provider, lastHealthOK bool) bool {
 	if !p.Enabled {
 		return false
+	}
+	if p.Kind == store.KindWorkBuddy && p.Meta["access_token"] != "" {
+		return true
 	}
 	return len(p.APIKeys) > 0 || lastHealthOK
 }

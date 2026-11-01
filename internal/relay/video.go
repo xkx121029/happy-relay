@@ -70,7 +70,7 @@ func (e *Engine) CreateVideo(ctx context.Context, m store.Model, ps []store.Prov
 		need = append(need, store.ModalityImage)
 	}
 	var lastErr error
-	for _, t := range e.orderTargets(m, e.expandTargets(m, ps, need)) {
+	for _, t := range e.orderTargets(m, e.expandTargets(m, ps, need), nil) {
 		p := t.Provider
 		mu := m
 		mu.UpstreamName = t.UpstreamName
@@ -111,6 +111,8 @@ func (e *Engine) CreateVideo(ctx context.Context, m store.Model, ps []store.Prov
 			return e.st.CreateVideoTask(task)
 		}
 		e.breaker.report(p.ID, providerErr)
+		// 模型级熔断：该 (渠道, 上游) 报硬错误时冷却期内跳过它。
+		e.reportModelBreak(p, t.UpstreamName, providerErr)
 	}
 	if lastErr == nil {
 		lastErr = errors.New("渠道未配置任何入口地址")

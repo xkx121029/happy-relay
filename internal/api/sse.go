@@ -37,6 +37,10 @@ func (s *sseWriter) start() {
 	})
 }
 
+// sseLinePool 复用 SSE 事件行缓冲，降低高并发流式下的 GC 压力。
+// 存 *[]byte 以便 append 增长后的底层数组也能被复用。
+var sseLinePool = sync.Pool{New: func() any { b := make([]byte, 0, 256); return &b }}
+
 func (s *sseWriter) send(v any) error {
 	buf, err := json.Marshal(v)
 	if err != nil {
@@ -45,14 +49,18 @@ func (s *sseWriter) send(v any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.start()
-	if _, err := s.w.Write([]byte("data: ")); err != nil {
-		return err
-	}
-	if _, err := s.w.Write(buf); err != nil {
-		return err
-	}
-	if _, err := s.w.Write([]byte("\n\n")); err != nil {
-		return err
+	// 把 "data: " + json + "\n\n" 拼成一条连续字节一次写出，
+	// 避免每 chunk 多两次 bufio 拷贝（高吞吐流式下累积可观）。
+	linep := sseLinePool.Get().(*[]byte)
+	line := (*linep)[:0]
+	line = append(line, "data: "...)
+	line = append(line, buf...)
+	line = append(line, '\n', '\n')
+	_, werr := s.w.Write(line)
+	*linep = line
+	sseLinePool.Put(linep)
+	if werr != nil {
+		return werr
 	}
 	s.flush()
 	return nil
@@ -72,6 +80,40 @@ func (s *sseWriter) ping() {
 	defer s.mu.Unlock()
 	s.start()
 	_, _ = s.w.Write([]byte(": keep-alive\n\n"))
+	s.flush()
+}
+
+// pad 补写约 kb 千字节的 SSE 注释行，0 或负值直接返回。
+//
+// 为什么需要它：某些内网穿透服务（节点小宝的边缘）对源站响应开着 proxy_buffering，
+// 而且**不理会上游声明的 X-Accel-Buffering: no**。缓冲区不填满就不往客户端刷，
+// 于是 start() 写的响应头、抢发的 role 帧、15s 一条的心跳全被囤在缓冲区里，
+// 客户端看到的就是「请求挂起」——直到上游真正吐出内容把缓冲区撑满才放行，
+// 或者等到边缘自己的超时（实测 300s）一刀 504，客户端连一个字节都没收到。
+//
+// 注释行按 SSE 规范必须被客户端忽略，所以补多少都不改变协议语义，
+// 纯粹是用体积换「让反代赶紧把已经收到的东西刷出去」。
+// 代价是每次抢发多走 kb KB 流量，穿透服务按流量计费时要注意。
+func (s *sseWriter) pad(kb int) {
+	if kb <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.start()
+	// 每行 480 字节左右：行数不至于太多，也远低于常见代理的行长上限。
+	const lineLen = 480
+	line := make([]byte, lineLen+1)
+	line[0] = ':'
+	for i := 1; i < lineLen; i++ {
+		line[i] = 'x'
+	}
+	line[lineLen] = '\n'
+	for written := 0; written < kb*1024; written += len(line) {
+		if _, err := s.w.Write(line); err != nil {
+			return
+		}
+	}
 	s.flush()
 }
 

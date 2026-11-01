@@ -125,7 +125,11 @@ func (e *Engine) Health(id int64) ProviderHealth {
 }
 
 // ResetHealth 清除熔断状态；id <= 0 时清除全部。
-func (e *Engine) ResetHealth(id int64) { e.breaker.reset(id) }
+// 同时清掉渠道级与模型级熔断：面板「恢复」一个渠道时，它名下被屏蔽的模型一并放行。
+func (e *Engine) ResetHealth(id int64) {
+	e.breaker.reset(id)
+	e.modelBreaker.reset(id, "")
+}
 
 // filterOpen 过滤掉处于熔断冷却中的渠道。
 func (e *Engine) filterOpen(ps []store.Provider) []store.Provider {

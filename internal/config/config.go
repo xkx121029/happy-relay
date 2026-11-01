@@ -30,6 +30,17 @@ type Config struct {
 	H2C     bool   // 明文 HTTP/2（h2c）：无 TLS 时也接受 h2 预检，适合挂在支持 h2c 透传的公网代理后面
 
 	AdminPassword string // 管理员密码（环境变量兜底/换密码通道，设置页配置优先以此为准）
+
+	// AdminAPITokens 是开放管理 API（/open/v1/*）的 Token，逗号分隔多个。
+	// 与面板密码相互独立：这是给脚本与 CI 用的程序化入口，忘记面板密码时它仍能救场。
+	// 留空时开放 API 整体关闭（fail-closed），绝不会「忘了配置就敞开管理面」。
+	AdminAPITokens string
+
+	// TraeProxyAddr 是 TRAE 官网「同源身份代理」的专用监听地址（如 :18790）。
+	// 留空则不启动该监听。它以与 trae 完全一致的路径整站反代官网，
+	// 供面板 iframe 内嵌使用——trae 前端用 location.origin 拼的绝对 URL
+	// 只有大源一致时才不会逃逸（详见 internal/api/traeproxy.go 注释）。
+	TraeProxyAddr string
 }
 
 func Load() *Config {
@@ -43,19 +54,23 @@ func Load() *Config {
 		TimeoutSec:     getenvInt("RELAY_TIMEOUT", 600),
 		VideoPollSec:   getenvInt("RELAY_VIDEO_POLL", 10),
 		DisableLogBody: getenvBool("RELAY_DISABLE_LOG_BODY", false),
-		StreamSmooth:   getenvBool("RELAY_STREAM_SMOOTH", true),
-		// 600 字/秒：打字机观感仍在，但 600 字回复的人为拖长 <1s（120 字/秒时长达 5s，是「调用特别慢」的主因）。
-		StreamRate:   getenvInt("RELAY_STREAM_RATE", 600),
+		StreamSmooth: getenvBool("RELAY_STREAM_SMOOTH", true),
+		// 1500 字/秒：配合令牌桶 + 单次增量封顶 600ms 的算法，正常流式基本等同裸接上游
+		// （只有厂商单次回吐超过 900 字的超大块才会被摊平到 600ms 内下发）；
+		// 旧默认 120 字/秒会把整段回复人为拖长数秒，是「比裸接上游慢」的主因。
+		StreamRate: getenvInt("RELAY_STREAM_RATE", 1500),
 		HeartbeatSec:   getenvIntZero("RELAY_SSE_HEARTBEAT", 15),
 		BreakerFails:   getenvIntZero("RELAY_BREAKER_FAILS", 5),
 		BreakerCoolSec: getenvInt("RELAY_BREAKER_COOLDOWN", 60),
 		AlertWebhook:   getenv("RELAY_ALERT_WEBHOOK", ""),
+		TraeProxyAddr:  getenv("TRAE_PROXY_ADDR", ""),
 
 		TLSCert: getenv("RELAY_TLS_CERT", ""),
 		TLSKey:  getenv("RELAY_TLS_KEY", ""),
 		H2C:     getenvBool("RELAY_H2C", true),
 
 		AdminPassword: getenv("RELAY_ADMIN_PASSWORD", ""),
+		AdminAPITokens: getenv("RELAY_ADMIN_API_TOKENS", ""),
 	}
 	return cfg
 }

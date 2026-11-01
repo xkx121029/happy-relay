@@ -1,13 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import VendorLogo from '../components/VendorLogo.vue'
 import { api, streamChat, type Skill, type VideoTask } from '../api'
 import { models, providers, skills, state, toast } from '../store'
 import { capLabel, fmtTime, renderMarkdown } from '../utils'
+import { reasoningLevelLabel } from '../reasoning'
 
 interface ChatMsg {
   role: string
   content: string
   reasoning?: string
+  /** 本轮请求的对外模型名（用于回复头部的厂商徽标与模型名） */
+  model?: string
   /** 用户消息附带的图片（data URI），仅用于本地展示，回放时不重发。 */
   images?: string[]
   /** 本次回复实际命中的上游渠道 */
@@ -85,6 +89,22 @@ const capSkills = computed(() =>
 )
 
 const selModelInfo = computed(() => capModels.value.find((m) => m.name === selModel.value))
+// 当前模型的思考能力（服务端按渠道类型 + 上游模型名识别）。
+const selReasoning = computed(() => selModelInfo.value?.reasoning)
+// 可选项只列该模型真正支持的档位；不支持思考的模型隐藏整个选择器。
+const reasoningChoices = computed(() =>
+  (selReasoning.value?.levels || []).map((id) => ({ id, label: reasoningLevelLabel(id) })),
+)
+// 换模型后如果原来选的档位不被支持，就清空，避免发出必然被收敛的值。
+watch(selReasoning, (spec) => {
+  if (!spec?.supported) {
+    reasoningEffort.value = ''
+    return
+  }
+  if (reasoningEffort.value && !spec.levels?.includes(reasoningEffort.value)) {
+    reasoningEffort.value = ''
+  }
+})
 
 // ---------- 指定上游（仅调试台） ----------
 
@@ -122,6 +142,9 @@ const systemPrompt = ref('')
 const temperature = ref('')
 const topP = ref('')
 const maxTokens = ref('')
+// 思考档位：留空表示不指定（用模型默认档），选中后按 reasoning_effort 下发，
+// 中转站会翻译成该上游真正认识的参数。
+const reasoningEffort = ref('')
 
 const PARAMS_STORAGE_KEY = 'playground.params.v1'
 
@@ -129,7 +152,13 @@ function saveParams() {
   try {
     localStorage.setItem(
       PARAMS_STORAGE_KEY,
-      JSON.stringify({ s: systemPrompt.value, t: temperature.value, p: topP.value, m: maxTokens.value }),
+      JSON.stringify({
+        s: systemPrompt.value,
+        t: temperature.value,
+        p: topP.value,
+        m: maxTokens.value,
+        r: reasoningEffort.value,
+      }),
     )
   } catch {}
 }
@@ -143,10 +172,11 @@ function restoreParams() {
     temperature.value = o.t ?? ''
     topP.value = o.p ?? ''
     maxTokens.value = o.m ?? ''
+    reasoningEffort.value = o.r ?? ''
   } catch {}
 }
 
-watch([systemPrompt, temperature, topP, maxTokens], saveParams)
+watch([systemPrompt, temperature, topP, maxTokens, reasoningEffort], saveParams)
 
 // applyChatParams 把采样参数合并进请求体；system prompt 插到消息列表最前。
 // 留空的参数不下发，交给上游用默认值。
@@ -158,6 +188,7 @@ function applyChatParams(body: any) {
   if (temperature.value !== '') body.temperature = Number(temperature.value)
   if (topP.value !== '') body.top_p = Number(topP.value)
   if (maxTokens.value !== '') body.max_tokens = Number(maxTokens.value)
+  if (reasoningEffort.value !== '') body.reasoning_effort = reasoningEffort.value
 }
 
 // ---------- 导出对话 Markdown ----------
@@ -517,7 +548,7 @@ async function streamTurn() {
   }
   pinBody(body)
   applyChatParams(body)
-  const idx = msgs.value.push({ role: 'assistant', content: '', reasoning: '' }) - 1
+  const idx = msgs.value.push({ role: 'assistant', content: '', reasoning: '', model: selModel.value }) - 1
   streaming.value = true
   controller = new AbortController()
   const startedAt = performance.now()
@@ -855,10 +886,19 @@ async function run() {
       <div class="card">
         <div class="field">
           <label>模型</label>
-          <select v-model="selModel" class="select">
-            <option v-if="!modelOptions.length" value="">（无可用{{ capLabel(capability) }}模型）</option>
-            <option v-for="m in modelOptions" :key="m.name" :value="m.name">{{ m.label }}</option>
-          </select>
+          <div class="pg-model-row">
+            <VendorLogo
+              v-if="selModel && selModel !== 'auto'"
+              :name="selModel"
+              :provider="selModelInfo?.provider_name"
+              :kind="selModelInfo?.provider_kind"
+              size="md"
+            />
+            <select v-model="selModel" class="select">
+              <option v-if="!modelOptions.length" value="">（无可用{{ capLabel(capability) }}模型）</option>
+              <option v-for="m in modelOptions" :key="m.name" :value="m.name">{{ m.label }}</option>
+            </select>
+          </div>
           <div v-if="selModel === 'auto'" class="hint">按任务难度自动挑选已启用的文本模型。</div>
           <div v-else-if="modelOptions.length" class="hint">
             {{ selModelInfo?.provider_name || '—' }}
@@ -916,6 +956,20 @@ async function run() {
           <div class="field" style="margin-bottom: 4px">
             <label>Max Tokens</label>
             <input v-model="maxTokens" class="input" type="number" min="1" placeholder="默认（不限）" />
+          </div>
+          <!-- 思考档位：只对这个模型真正支持的档位开放，不支持时整块隐藏 -->
+          <div v-if="reasoningChoices.length" class="field" style="margin-bottom: 4px">
+            <label>
+              思考等级
+              <span v-if="selReasoning?.always_on" class="rsn-note">该模型思考恒开，无法调整</span>
+            </label>
+            <select v-model="reasoningEffort" class="select" :disabled="selReasoning?.always_on">
+              <option value="">默认（{{ selReasoning?.default || '不指定' }}）</option>
+              <option v-for="lv in reasoningChoices" :key="lv.id" :value="lv.id">{{ lv.label }}</option>
+            </select>
+            <div v-if="selReasoning?.granularity === 'toggle'" class="hint">
+              这个上游只有思考开关，选「关闭」以外的任何档位都会被当作「开启」。
+            </div>
           </div>
           <div class="hint">参数会随本次对话持久保存；temperature 控制发散度，max_tokens 限制回复长度。</div>
         </details>
@@ -1098,6 +1152,19 @@ async function run() {
               <div v-for="(m, i) in msgs" :key="i" class="msg" :class="m.role">
                 <div class="avatar">{{ m.role === 'user' ? '我' : 'AI' }}</div>
                 <div class="bubble">
+                  <!-- 回复头：厂商徽标 + 实际模型名，先认清「这是谁答的」再看内容 -->
+                  <div v-if="m.role === 'assistant'" class="msg-head">
+                    <VendorLogo
+                      :name="m.routedModel || m.model"
+                      :provider="m.provider"
+                      size="sm"
+                    />
+                    <span class="msg-head-model mono">{{ m.routedModel || m.model || '模型' }}</span>
+                    <span v-if="m.routedModel && m.routedModel !== m.model" class="msg-tag">
+                      自动选用
+                    </span>
+                    <span v-if="m.difficulty" class="msg-tag">{{ tierLabel(m.difficulty.tier) }}</span>
+                  </div>
                   <div v-if="m.reasoning" class="reasoning">{{ m.reasoning }}</div>
                   <div v-if="m.images?.length" class="msg-images">
                     <img v-for="(src, k) in m.images" :key="k" :src="src" alt="附图" />
@@ -1108,16 +1175,16 @@ async function run() {
                     v-if="streaming && i === msgs.length - 1 && m.role === 'assistant'"
                     class="typing"
                   />
-                  <div v-if="m.provider || m.routedModel || m.upstream || m.elapsedMS" class="msg-provider">
-                    <span v-if="m.provider">上游渠道：{{ m.provider }}</span>
-                    <span v-if="m.upstream"> · 命中上游：{{ m.upstream }}</span>
-                    <span v-if="m.routedModel"> · 自动选用：{{ m.routedModel }}</span>
-                    <span v-if="m.difficulty">
-                      （难度 {{ m.difficulty.score }} · {{ tierLabel(m.difficulty.tier) }}：{{
-                        m.difficulty.reason
-                      }}）
+                  <div
+                    v-if="m.provider || m.routedModel || m.upstream || m.elapsedMS"
+                    class="msg-meta"
+                  >
+                    <span v-if="m.provider" class="msg-tag">渠道 <b>{{ m.provider }}</b></span>
+                    <span v-if="m.upstream" class="msg-tag">上游 <b>{{ m.upstream }}</b></span>
+                    <span v-if="m.difficulty" class="msg-tag" :title="m.difficulty.reason">
+                      难度 {{ m.difficulty.score }}
                     </span>
-                    <span v-if="m.elapsedMS"> · {{ m.elapsedMS }} ms</span>
+                    <span v-if="m.elapsedMS" class="msg-tag">{{ m.elapsedMS }} ms</span>
                   </div>
                   <div v-if="m.content && !(streaming && i === msgs.length - 1)" class="msg-actions">
                     <button class="msg-act" @click="copyMsg(m)">复制</button>
@@ -1259,8 +1326,10 @@ async function run() {
           </div>
           <div v-if="generating" class="card row"><span class="spinner" /> <span class="muted">正在生成…</span></div>
           <div v-else-if="images.length">
-            <div v-if="imageProvider" class="row" style="margin-bottom: 10px">
-              <span class="badge brand">上游渠道：{{ imageProvider }}</span>
+            <div v-if="imageProvider" class="msg-meta" style="border-top: none; padding-top: 0; margin: 0 0 10px">
+              <VendorLogo :name="selModel" :provider="imageProvider" size="sm" />
+              <span class="msg-tag">渠道 <b>{{ imageProvider }}</b></span>
+              <span class="msg-tag">{{ selModel }}</span>
             </div>
             <div class="media-grid">
               <div v-for="(src, i) in images" :key="i" class="media-card">

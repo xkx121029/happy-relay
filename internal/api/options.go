@@ -24,7 +24,15 @@ const (
 	SettingStreamSmooth = "stream_smooth"     // on/off：流式输出是否平滑限速
 	SettingStreamRate   = "stream_rate"       // 平滑速率上限（字符/秒）
 	SettingHeartbeatSec = "heartbeat_sec"     // SSE 心跳间隔（秒），0 表示关闭
-	SettingVideoPollSec = "video_poll_sec"    // 视频任务轮询间隔（秒）
+	// SettingStreamPadKB 是抢发时补写的 SSE 注释填充量（KB），0 表示关闭。
+	// 专门对付「不理会 X-Accel-Buffering 的反代」：缓冲区不填满就不往客户端刷，
+	// 抢发的 role 帧和心跳会被一起囤住。详见 internal/api/stream.go 的 pad。
+	SettingStreamPadKB  = "stream_pad_kb"
+	SettingVideoPollSec = "video_poll_sec" // 视频任务轮询间隔（秒）
+
+	// SettingReasoningFallback 是「长输出保障」开关：思考吃满 max_tokens 导致正文为空时，
+	// 自动降一档思考重试一次，把预算还给正文。on = 开启（默认）。
+	SettingReasoningFallback = "reasoning_fallback"
 
 	SettingRequestTimeout   = "request_timeout_sec" // 全局上游请求兜底超时（秒）
 	SettingLogRetentionDays = "log_retention_days"  // 调用日志按天保留天数，0 表示不按天清理
@@ -62,6 +70,15 @@ const (
 
 	// 飞书应用推送（告警与日报共用，凭据复用「飞书整合」的 App ID/Secret）。
 	SettingNotifyFeishuChatID = "notify_feishu_chat_id" // 推送目标会话 chat_id，留空不启用该通道
+	// 告警独立会话：配置后失败告警/积分预警/新错误推到这个会话，日报与信息类仍走默认会话；
+	// 留空则全部共用 notify_feishu_chat_id。
+	SettingNotifyFeishuAlertChatID = "notify_feishu_alert_chat_id"
+	// 勿扰时段（HH:MM，如 23:00 / 07:30）：时段内的信息类推送（熔断播报、签到汇总、
+	// 新错误播报）被抑制，失败告警与积分预警照发。留空不启用；跨零点（start > end）也支持。
+	SettingNotifyQuietStart = "notify_quiet_start"
+	SettingNotifyQuietEnd   = "notify_quiet_end"
+	// 飞书卡片 2.0 渲染（副标题/图表组件/更规整布局）。发送被拒时自动永久降级 v1，不影响送达。
+	SettingNotifyCardV2 = "notify_card_v2"
 
 	// ---- 无人值守：自动备份 ----
 
@@ -117,8 +134,14 @@ type Options struct {
 	StreamSmooth bool `json:"stream_smooth"`
 	StreamRate   int  `json:"stream_rate"`
 	HeartbeatSec int  `json:"heartbeat_sec"`
-	VideoPollSec int  `json:"video_poll_sec"`
-	CacheTTL     int  `json:"cache_ttl"` // 响应缓存 TTL（秒），0 关闭
+	// StreamPadKB 是流式抢发时补写的 SSE 注释填充量（KB），0 关闭。
+	// 默认关闭：只有确认穿透链路上有「缓冲型反代」时才需要打开。
+	StreamPadKB  int `json:"stream_pad_kb"`
+	VideoPollSec int `json:"video_poll_sec"`
+	// ReasoningFallback 是「长输出保障」：思考吃满 max_tokens 导致正文为空时，
+	// 自动降一档思考重试一次。默认开——那种情况下原响应是空的，重试没有更坏的结果。
+	ReasoningFallback bool `json:"reasoning_fallback"`
+	CacheTTL          int  `json:"cache_ttl"` // 响应缓存 TTL（秒），0 关闭
 	// AlertEnabled 控制渠道失败是否推送告警（飞书/企业微信机器人）。
 	AlertEnabled bool `json:"alert_enabled"`
 	// AlertMinFails 是同一模型近 5 分钟内连续失败多少次才推送，避免抖动刷屏。
@@ -196,16 +219,19 @@ type Options struct {
 // defaultOptions 返回由环境变量推导出的默认值，供面板展示与回落使用。
 func (s *Server) defaultOptions() Options {
 	return Options{
-		MaxLogRows:    s.cfg.MaxLogRows,
-		LogBody:       !s.cfg.DisableLogBody,
-		LogBodyLimit:  64,
-		StreamSmooth:  s.cfg.StreamSmooth,
-		StreamRate:    s.cfg.StreamRate,
-		HeartbeatSec:  s.cfg.HeartbeatSec,
-		VideoPollSec:  s.cfg.VideoPollSec,
-		CacheTTL:      settingInt(s.st, SettingCacheTTL, 0, 0, 86400),
-		AlertEnabled:  settingBool(s.st, SettingAlertEnabled, false),
-		AlertMinFails: settingInt(s.st, SettingAlertMinFails, 1, 1, 100),
+		MaxLogRows:   s.cfg.MaxLogRows,
+		LogBody:      !s.cfg.DisableLogBody,
+		LogBodyLimit: 64,
+		StreamSmooth: s.cfg.StreamSmooth,
+		StreamRate:   s.cfg.StreamRate,
+		HeartbeatSec: s.cfg.HeartbeatSec,
+		StreamPadKB:  0,
+		// 长输出保障默认开：正文空手而归时重试一次，没有更坏的结果。
+		ReasoningFallback: true,
+		VideoPollSec:      s.cfg.VideoPollSec,
+		CacheTTL:          settingInt(s.st, SettingCacheTTL, 0, 0, 86400),
+		AlertEnabled:      settingBool(s.st, SettingAlertEnabled, false),
+		AlertMinFails:     settingInt(s.st, SettingAlertMinFails, 1, 1, 100),
 
 		ContextPolicy:        relay.ContextPolicyReject,
 		ContextSafetyPercent: relay.DefaultSafetyPercent,
@@ -245,16 +271,18 @@ func (s *Server) defaultOptions() Options {
 func (s *Server) loadOptions() *Options {
 	def := s.defaultOptions()
 	return &Options{
-		MaxLogRows:    settingInt(s.st, SettingMaxLogRows, def.MaxLogRows, 100, 2000000),
-		LogBody:       settingBool(s.st, SettingLogBody, def.LogBody),
-		LogBodyLimit:  settingInt(s.st, SettingLogBodyLimit, def.LogBodyLimit, 1, 2048),
-		StreamSmooth:  settingBool(s.st, SettingStreamSmooth, def.StreamSmooth),
-		StreamRate:    settingInt(s.st, SettingStreamRate, def.StreamRate, 5, 100000),
-		HeartbeatSec:  settingInt(s.st, SettingHeartbeatSec, def.HeartbeatSec, 0, 3600),
-		VideoPollSec:  settingInt(s.st, SettingVideoPollSec, def.VideoPollSec, 1, 3600),
-		CacheTTL:      settingInt(s.st, SettingCacheTTL, def.CacheTTL, 0, 86400),
-		AlertEnabled:  settingBool(s.st, SettingAlertEnabled, def.AlertEnabled),
-		AlertMinFails: settingInt(s.st, SettingAlertMinFails, def.AlertMinFails, 1, 100),
+		MaxLogRows:        settingInt(s.st, SettingMaxLogRows, def.MaxLogRows, 100, 2000000),
+		LogBody:           settingBool(s.st, SettingLogBody, def.LogBody),
+		LogBodyLimit:      settingInt(s.st, SettingLogBodyLimit, def.LogBodyLimit, 1, 2048),
+		StreamSmooth:      settingBool(s.st, SettingStreamSmooth, def.StreamSmooth),
+		StreamRate:        settingInt(s.st, SettingStreamRate, def.StreamRate, 5, 100000),
+		HeartbeatSec:      settingInt(s.st, SettingHeartbeatSec, def.HeartbeatSec, 0, 3600),
+		StreamPadKB:       settingInt(s.st, SettingStreamPadKB, def.StreamPadKB, 0, 256),
+		ReasoningFallback: settingBool(s.st, SettingReasoningFallback, def.ReasoningFallback),
+		VideoPollSec:      settingInt(s.st, SettingVideoPollSec, def.VideoPollSec, 1, 3600),
+		CacheTTL:          settingInt(s.st, SettingCacheTTL, def.CacheTTL, 0, 86400),
+		AlertEnabled:      settingBool(s.st, SettingAlertEnabled, def.AlertEnabled),
+		AlertMinFails:     settingInt(s.st, SettingAlertMinFails, def.AlertMinFails, 1, 100),
 
 		ContextPolicy: settingEnum(s.st, SettingContextPolicy, def.ContextPolicy,
 			[]string{relay.ContextPolicyOff, relay.ContextPolicyReject, relay.ContextPolicyTruncate}),
@@ -309,6 +337,11 @@ func (s *Server) reloadOptions() {
 	s.opts.Store(o)
 	// 全局上游超时存在引擎里（原子值），保存后直接写进去，无需重启。
 	s.eng.SetDefaultTimeout(o.RequestTimeout)
+	// public_url 变更时同步给引擎（仅当环境变量未显式指定时，避免被空值覆盖）。
+	// 这样「渠道绑定前向代理」的出口改写能拿到正确的对外地址。
+	if s.cfg.PublicURL == "" {
+		s.eng.SetPublicURL(o.PublicURL)
+	}
 }
 
 // settingBool 读取布尔型设置："on"/"1"/"true"/"yes" 视为真，其余视为假；

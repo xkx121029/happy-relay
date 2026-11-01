@@ -190,6 +190,8 @@ func anthropicChatBody(m store.Model, in *ChatInput, stream bool) map[string]any
 			body["tool_choice"] = choice
 		}
 	}
+	// 思考档位翻译成 extended thinking（会按 max_tokens 收口 budget）。
+	ApplyReasoningAnthropic(body, m, in, anthropicMaxTokens(in))
 	return body
 }
 
@@ -220,6 +222,10 @@ func (a *AnthropicAdapter) consumeStream(resp *http.Response, m store.Model, emi
 	var content, reasoning strings.Builder
 	calls := map[int]*ToolCall{}
 	var order []int
+	// sentJSON 记录每个 tool_use 块已经下发的 partial_json 长度。
+	// Anthropic 的 input_json_delta 本身就是片段，但这里仍按长度切片，
+	// 这样即使某个兼容上游回了「累积串」也不会把前缀重复发出去。
+	sentJSON := map[int]int{}
 	sentRole := false
 
 	// send 保证首帧带上 assistant 角色。
@@ -274,9 +280,10 @@ func (a *AnthropicAdapter) consumeStream(resp *http.Response, m store.Model, emi
 			if asString(block["type"]) != "tool_use" {
 				continue
 			}
-			call := &ToolCall{ID: asString(block["id"]), Name: asString(block["name"])}
+			call := &ToolCall{Index: idx, ID: asString(block["id"]), Name: asString(block["name"])}
 			calls[idx] = call
 			order = append(order, idx)
+			// 首帧带 id / type / name，arguments 为空串，符合 OpenAI 的增量约定。
 			if err := send(StreamDelta{ToolCalls: []ToolCall{*call}}); err != nil {
 				return nil, err
 			}
@@ -299,11 +306,21 @@ func (a *AnthropicAdapter) consumeStream(resp *http.Response, m store.Model, emi
 					}
 				}
 			case "input_json_delta":
-				// tool_use 的参数是分批下发的，按块序号拼接。
+				// tool_use 的参数是分批下发的，按块序号拼接成完整 JSON。
 				if c := calls[idx]; c != nil {
 					c.Arguments += asString(delta["partial_json"])
-					if err := send(StreamDelta{ToolCalls: []ToolCall{*c}}); err != nil {
-						return nil, err
+					// 下发给客户端的只能是「本帧新增的那一段」：
+					// 客户端按 arguments += 每帧.arguments 拼接，发累加快照会拼出非法 JSON。
+					prev := sentJSON[idx]
+					if prev > len(c.Arguments) {
+						prev = len(c.Arguments)
+					}
+					if len(c.Arguments) > prev {
+						piece := c.Arguments[prev:]
+						sentJSON[idx] = len(c.Arguments)
+						if err := send(StreamDelta{ToolCalls: []ToolCall{{Index: idx, Arguments: piece}}}); err != nil {
+							return nil, err
+						}
 					}
 				}
 			}

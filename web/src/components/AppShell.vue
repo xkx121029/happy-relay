@@ -28,9 +28,12 @@ const groups: { name: string; items: NavItem[] }[] = [
   {
     name: '配置',
     items: [
+      { path: '/workbuddy', label: 'WorkBuddy', desc: '账号档案：上游、生命周期、出口代理、保活消息与回复历史', icon: 'spark' },
+      { path: '/trae', label: 'TRAE 签到', desc: 'TRAE 账号每日自动签到领积分（普通 100/天、会员 200/天），支持官方授权自动续期', icon: 'gift' },
       { path: '/providers', label: '渠道', desc: '管理上游服务商与密钥', icon: 'server' },
       { path: '/catalog', label: '模型库', desc: '探测到的可用上游模型，仅供配置引用', icon: 'box' },
       { path: '/models', label: '模型', desc: '配置对外模型与映射', icon: 'chip' },
+      { path: '/proxies', label: '前向代理', desc: '中继自托管转发：把上游地址内嵌进 /p/ 路由，让中继替渠道去打目标', icon: 'link' },
       { path: '/builtin', label: '内置模型', desc: '永久免费平台目录与一键接入', icon: 'gift' },
       { path: '/keys', label: '秘钥', desc: '分发给客户端的访问凭据', icon: 'key' },
     ],

@@ -43,29 +43,38 @@ func (s *Server) reportLoop(ctx context.Context) {
 		if s.st.GetSetting(SettingReportLastDay, "") == day {
 			continue // 今天已经推过了
 		}
+		// 通道没配就别占位：空转一分钟毫无意义，还会把「没配通道」误标成「已推送」。
+		n := s.notifier()
+		if n.Empty() {
+			continue
+		}
 		// 先占位再推送：推送可能耗时数秒，期间下一轮循环不该重复触发。
 		if err := s.st.SetSetting(SettingReportLastDay, day); err != nil {
 			log.Printf("[report] 记录推送日期失败: %v", err)
 			continue
 		}
-		s.sendDailyReport()
+		if sent := s.sendDailyReport(n); sent == 0 {
+			// 所有通道都没送成（如飞书配置错、网络断）：清掉占位戳，
+			// 本小时内下一轮（60 秒后）自动重试，不再像以前那样静默丢掉一整天的日报。
+			_ = s.st.SetSetting(SettingReportLastDay, "")
+			log.Printf("[report] 日报推送失败（所有通道均未成功），稍后自动重试")
+		}
 	}
 }
 
-// sendDailyReport 汇总最近 24 小时的数据并推送。
-// 即便通道没配（notifier 为空），依然会检查异常预警阈值，
-// 因为预警本身可能触发其他通道；没通道时 notifyAlert 内部会静默返回。
-func (s *Server) sendDailyReport() {
+// sendDailyReport 汇总最近 24 小时的数据并推送，返回成功送出的通道数。
+// n 由调用方传入（reportLoop 已确认非空）。
+func (s *Server) sendDailyReport(n *notify.Notifier) int {
 	o := s.options()
 	models, err := s.st.ModelStats(1)
 	if err != nil {
 		log.Printf("[report] 读取模型统计失败: %v", err)
-		return
+		return 0
 	}
 	providers, err := s.st.ProviderStats(1)
 	if err != nil {
 		log.Printf("[report] 读取渠道统计失败: %v", err)
-		return
+		return 0
 	}
 
 	var total, failed int64
@@ -73,10 +82,25 @@ func (s *Server) sendDailyReport() {
 		total += m.Calls
 		failed += m.Failed
 	}
-	lines := []string{
-		fmt.Sprintf("统计窗口：%s", time.Now().AddDate(0, 0, -1).Format("2006-01-02")+" 至 "+time.Now().Format("2006-01-02")),
-		fmt.Sprintf("调用总数：%d", total),
-		fmt.Sprintf("失败次数：%d（失败率 %s）", failed, rateText(failed, total)),
+	stats := []notify.Stat{
+		{Name: "调用总数", Value: fmt.Sprintf("%d", total), Color: "blue"},
+		{Name: "失败率", Value: fmt.Sprintf("%s（%d 次）", rateText(failed, total), failed), Color: failColor(failed, total)},
+		{Name: "统计窗口", Value: time.Now().AddDate(0, 0, -1).Format("01-02") + " ~ " + time.Now().Format("01-02")},
+	}
+	var lines []string
+
+	// 近 7 天：趋势序列（v2 卡片渲染为图表组件，v1/其他通道退化为迷你柱状图）。
+	var trend *notify.Trend
+	if days, err := s.st.DailyUsage(7); err == nil && len(days) > 0 {
+		trend = &notify.Trend{Title: "近 7 天调用量"}
+		var sum, today int64
+		for _, d := range days {
+			trend.Points = append(trend.Points, notify.TrendPoint{Name: d.Day, Value: d.Calls})
+			sum += d.Calls
+		}
+		today = days[len(days)-1].Calls
+		lines = append(lines, "", "▎近 7 天",
+			fmt.Sprintf("日均 %d 次 · 今日（进行中）已 %d 次", sum/int64(len(days)), today))
 	}
 
 	// Top 模型（最多 5 个），失败非零的标注出来。
@@ -154,12 +178,58 @@ func (s *Server) sendDailyReport() {
 		}
 	}
 
-	if len(lines) == 0 {
-		return
+	// WB 积分快照：总余量 + 低于两成的账号单列（该充值/换号的信号）。
+	if credits, ok := s.wbCreditsSnapshot(); ok && len(credits) > 0 {
+		var total int64
+		var low []string
+		nOK := 0
+		for _, e := range credits {
+			if !e.OK || e.Size <= 0 {
+				continue
+			}
+			nOK++
+			total += e.Remain
+			if pct := e.Remain * 100 / e.Size; pct < 20 {
+				name := e.Name
+				if e.Nickname != "" {
+					name += "（" + e.Nickname + "）"
+				}
+				low = append(low, fmt.Sprintf("· %s 余 %d/%d（%d%%）", name, e.Remain, e.Size, pct))
+			}
+		}
+		if nOK > 0 {
+			lines = append(lines, "", fmt.Sprintf("▎WB 积分（%d 个账号共 %d）", nOK, total))
+			lines = append(lines, low...)
+		}
 	}
-	s.notifier().Send(notify.Message{
+
+	// 模型级熔断：当前被屏蔽的坏上游（正常时这一节不出现，出现即说明有模型被拉黑）。
+	if blocked := s.eng.ModelHealth(); len(blocked) > 0 {
+		lines = append(lines, "", fmt.Sprintf("▎熔断屏蔽中的模型（%d 个）", len(blocked)))
+		names := map[int64]string{}
+		if ps, err := s.st.ListProviders(); err == nil {
+			for _, p := range ps {
+				names[p.ID] = p.Name
+			}
+		}
+		for i, b := range blocked {
+			if i >= 5 {
+				lines = append(lines, fmt.Sprintf("…等 %d 个", len(blocked)))
+				break
+			}
+			lines = append(lines, fmt.Sprintf("· %s / %s（剩 %d 分钟）",
+				names[b.ProviderID], b.Upstream, (b.RemainSec+59)/60))
+		}
+	}
+
+	if len(lines) == 0 && len(stats) == 0 {
+		return 0
+	}
+	return n.Send(notify.Message{
 		Title: "【Happy Relay】昨日用量日报",
 		Lines: lines,
+		Stats: stats,
+		Trend: trend,
 		URL:   s.panelURL(),
 	})
 }
@@ -171,3 +241,23 @@ func rateText(failed, total int64) string {
 	}
 	return fmt.Sprintf("%.1f%%", float64(failed)/float64(total)*100)
 }
+
+// failColor 给失败率瓦片定语义底色：全绿→零失败，灰→正常，橙→>1%，红→>5%。
+func failColor(failed, total int64) string {
+	if total <= 0 {
+		return "grey"
+	}
+	if failed == 0 {
+		return "green"
+	}
+	switch rate := float64(failed) / float64(total); {
+	case rate > 0.05:
+		return "red"
+	case rate > 0.01:
+		return "orange"
+	}
+	return "grey"
+}
+
+// sparkline 迷你柱状图：逻辑在 notify 包（v1 卡片与文本通道共用），这里留个薄封装。
+func sparkline(vals []int64) string { return notify.Sparkline(vals) }

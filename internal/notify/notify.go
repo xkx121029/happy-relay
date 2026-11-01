@@ -14,24 +14,108 @@ import (
 	"time"
 )
 
+// Action 是消息附带的一个跳转按钮（飞书卡片渲染成 action 按钮，其他通道退化成 URL 文本行）。
+type Action struct {
+	Text string
+	URL  string
+}
+
+// Stat 是一张「数据瓦片」：飞书卡片里渲染成两列网格（column_set），比文字行醒目。
+// Color 是瓦片底色（飞书颜色枚举：grey/blue/green/yellow/orange/red/purple…），
+// 留空 grey。语义用法：正常/达标=green，警告=yellow|orange，严重=red，中性=grey|blue。
+type Stat struct {
+	Name  string
+	Value string
+	Color string
+}
+
+// TrendPoint 是趋势图上的一个点（飞书 2.0 卡片渲染为图表组件；其他通道退化为迷你柱状图文本）。
+type TrendPoint struct {
+	Name  string
+	Value int64
+}
+
+// Trend 是一条趋势序列（如「近 7 天调用量」）。
+type Trend struct {
+	Title  string
+	Points []TrendPoint
+}
+
 // Message 是一条待发送的通知。Title 用于邮件主题与 Webhook 首行，
 // Lines 是可选的正文条目（按行渲染），URL 可选（邮件里带一个「打开面板」按钮）。
+// Actions 是附加按钮列表；非空时飞书卡片用它渲染按钮组（URL 字段的默认按钮不再重复出现）。
+// Level 是语义级别（info | ok | warn | error），决定飞书卡片头颜色；
+// 留空时按标题关键词推断（失败/告警→红，✅/恢复→绿，预警→橙，其余蓝）。
+// Stats 是关键指标瓦片（飞书渲染成两列网格；其他通道退化为「名称：值」文本行）。
+// Trend 是趋势序列：飞书 2.0 卡片渲染为图表组件；v1 卡片与其他通道退化为迷你柱状图文本。
+// 正文约定："▎" 开头的行是分节标题（飞书卡片渲染为分隔线+加粗标题）；
+// "·" 或编号开头、含 " — " 的行会加粗主语；含状态 emoji 的行整体着对应颜色。
 type Message struct {
-	Title string
-	Lines []string
-	URL   string
+	Title   string
+	Lines   []string
+	URL     string
+	Actions []Action
+	Level   string
+	Stats   []Stat
+	Trend   *Trend
+}
+
+// Sparkline 把一列数值画成 unicode 迷你柱状图（▁▂▃▄▅▆▇，按最大值归一化）。
+// 供不支持图表组件的通道（v1 卡片/webhook/邮件）渲染 Trend 的退化形态。
+// 注意 blocks 必须转 []rune 再按下标取——多字节字符直接 s[i] 会切出半个字。
+func Sparkline(vals []int64) string {
+	if len(vals) == 0 {
+		return "—"
+	}
+	blocks := []rune("▁▂▃▄▅▆▇")
+	var max int64
+	for _, v := range vals {
+		if v > max {
+			max = v
+		}
+	}
+	if max == 0 {
+		return strings.Repeat("▁", len(vals))
+	}
+	out := make([]rune, 0, len(vals))
+	for _, v := range vals {
+		idx := int(float64(v)/float64(max)*float64(len(blocks)-1) + 0.5)
+		out = append(out, blocks[idx])
+	}
+	return string(out)
 }
 
 // Text 把消息渲染成纯文本，供 Webhook 与邮件正文共用。
+// Stats 渲染成「名称：值」行，放在正文最前（与飞书卡片的瓦片位置一致）；
+// Trend 渲染成迷你柱状图行。
 func (m Message) Text() string {
 	var b strings.Builder
 	b.WriteString(m.Title)
+	for _, st := range m.Stats {
+		b.WriteString("\n")
+		b.WriteString(st.Name)
+		b.WriteString("：")
+		b.WriteString(st.Value)
+	}
 	for _, l := range m.Lines {
 		if strings.TrimSpace(l) == "" {
 			continue
 		}
 		b.WriteString("\n")
 		b.WriteString(l)
+	}
+	if m.Trend != nil && len(m.Trend.Points) > 0 {
+		vals := make([]int64, 0, len(m.Trend.Points))
+		var sum int64
+		for _, p := range m.Trend.Points {
+			vals = append(vals, p.Value)
+			sum += p.Value
+		}
+		b.WriteString("\n")
+		b.WriteString("▎" + m.Trend.Title)
+		b.WriteString("\n")
+		b.WriteString(Sparkline(vals))
+		b.WriteString(fmt.Sprintf("（共 %d 次）", sum))
 	}
 	if m.URL != "" {
 		b.WriteString("\n")

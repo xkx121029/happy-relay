@@ -65,9 +65,7 @@ func (s *Server) runHealthRound(ctx context.Context) {
 		if !p.Enabled {
 			continue
 		}
-		// 没有密钥的渠道必然 401，探了也只是往库里灌噪音数据，
-		// 反而会把「可用率」这个指标拉垮、误导再平衡。直接跳过。
-		if len(p.APIKeys) == 0 {
+		if !shouldProbeProvider(p) {
 			continue
 		}
 		select {
@@ -100,6 +98,20 @@ func (s *Server) runHealthRound(ctx context.Context) {
 	s.refreshBalance()
 }
 
+// shouldProbeProvider 判断一个启用的渠道值不值得巡检。
+//
+// 没有密钥的渠道必然 401，探了也只是往库里灌噪音数据，反而会把「可用率」
+// 这个指标拉垮、误导再平衡，所以跳过。例外是 WorkBuddy：
+// 它的令牌不在 APIKeys 里（存在渠道 Meta 的 access_token），
+// 已授权的 WorkBuddy 渠道必须参与巡检，否则它永远没有巡检记录，
+// 首页的渠道健康速览与上游画像里都看不到它。
+func shouldProbeProvider(p store.Provider) bool {
+	if len(p.APIKeys) > 0 {
+		return true
+	}
+	return p.Kind == store.KindWorkBuddy && strings.TrimSpace(p.Meta["access_token"]) != ""
+}
+
 // healthProbeResult 是一次渠道探测的结果。
 type healthProbeResult struct {
 	ok        bool
@@ -126,13 +138,22 @@ func probeProviderHealth(ctx context.Context, p store.Provider) healthProbeResul
 	}
 	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	r := probeUpstream(pctx, probeClient, p.Kind, urls[0], key, p.NoVersionPath)
+	r := probeProviderHealthResult(pctx, p, urls[0], key)
 	return healthProbeResult{
 		ok:        r.OK,
 		status:    r.Status,
 		latencyMS: r.Latency,
 		errText:   trimProbeDetail(r.Detail),
 	}
+}
+
+// probeProviderHealthResult 探测渠道并转成巡检结果。
+// WorkBuddy 走渠道级探测（令牌在 Meta 里，通用探测拿不到）。
+func probeProviderHealthResult(ctx context.Context, p store.Provider, url, key string) probeResult {
+	if p.Kind == store.KindWorkBuddy {
+		return wbProbeProvider(ctx, p)
+	}
+	return probeUpstream(ctx, probeClient, p.Kind, url, key, p.NoVersionPath)
 }
 
 // trimProbeDetail 把探测详情压成一句人话，用于巡检记录。

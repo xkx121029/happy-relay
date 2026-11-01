@@ -12,11 +12,27 @@ import (
 	"strings"
 )
 
+// proxyClientFor 返回按代理构造的客户端（带缓存复用）。
+//
+// 走代理的客户端一律不带 Client.Timeout：单次超时由调用方用 request context 控制，
+// 这与共享池化 Transport 的约定一致（见 PooledTransport 注释）。
+func proxyClientFor(proxy string) *http.Client {
+	return &http.Client{Transport: TransportForProxy(proxy)}
+}
+
 func (u Upstream) client() *http.Client {
 	if u.Client != nil {
 		return u.Client
 	}
-	return http.DefaultClient
+	// 渠道配了代理时走该代理的连接池，让「刷新令牌 / 查目录」这类
+	// 不带渠道上下文的调用与聊天保持同一个出口 IP。
+	if spec := ProxySpec(u.Proxy); spec != "" {
+		return ClientForProxy(spec)
+	}
+	// 非流式调用（出图 / embedding / 语音 / 探测 / 模型列表）若不带自定义 Client，
+	// 此前退回 http.DefaultClient：无连接池、无 HTTP/2，每条请求都重做 TCP+TLS 握手。
+	// 改用共享池化 Transport，与聊天流共用同一连接池，消除每请求握手开销。
+	return &http.Client{Transport: PooledTransport()}
 }
 
 // doJSON 发送一次 JSON 请求，非 2xx 时返回带响应体的 UpstreamError。

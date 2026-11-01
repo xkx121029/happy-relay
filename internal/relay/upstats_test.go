@@ -3,6 +3,7 @@ package relay
 import (
 	"path/filepath"
 	"testing"
+	"time"
 
 	"happy-relay/internal/store"
 )
@@ -118,4 +119,39 @@ func names(ts []Target) string {
 		out += t.UpstreamName
 	}
 	return out
+}
+
+// TestStatGuardDeprioritizeCooldown 验证降权会过期。
+// 连续失败数只能靠成功清零，若降权永久有效，被上游侧修好的渠道会一直被压在队尾、
+// 永远拿不到成功机会（实测踩过：国际渠道连损 18 次后修复生效，流量仍全走 backup）。
+func TestStatGuardDeprioritizeCooldown(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "stats.db"))
+	if err != nil {
+		t.Fatalf("打开数据库失败：%v", err)
+	}
+	defer st.Close()
+
+	g := newStatGuard(st)
+	targets := []Target{
+		{Provider: store.Provider{ID: 2}, UpstreamName: "x"},
+		{Provider: store.Provider{ID: 2}, UpstreamName: "y"},
+	}
+
+	for i := 0; i < 5; i++ {
+		g.report(2, "x", false, 100, "boom")
+	}
+
+	// 最后一次失败在 1 小时前 → 超出冷却窗，应恢复原本的优先位置。
+	g.mu.Lock()
+	g.items[statKey{2, "x"}].LastFailAt = time.Now().Add(-time.Hour).Format(time.RFC3339)
+	g.mu.Unlock()
+	if got := g.deprioritize(targets); got[0].UpstreamName != "x" {
+		t.Fatalf("冷却期已过的上游应回到队首：%v", names(got))
+	}
+
+	// 刚又失败一次 → 重新进入冷却，被降权。
+	g.report(2, "x", false, 100, "boom")
+	if got := g.deprioritize(targets); got[0].UpstreamName != "y" {
+		t.Fatalf("仍在失败期的上游应被降权：%v", names(got))
+	}
 }

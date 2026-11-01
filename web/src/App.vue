@@ -28,6 +28,7 @@ onMounted(async () => {
     }
     // 应用面板偏好：主题、密度、默认落地页等。
     applyPrefs(meta.settings)
+    // 默认落地页跳转只在当前就在根路径时做，避免把用户从子页面踢走。
     if (prefs.defaultPage !== '/' && route.path === '/') {
       router.replace(prefs.defaultPage)
     }

@@ -277,3 +277,76 @@ func TestProbeModelIDsFromHistory(t *testing.T) {
 		t.Fatalf("应回捞去重后的 2 个模型，实际 %v", got)
 	}
 }
+
+// TestAgentResultTextKeepsJSONValid 截断后结果必须仍是合法 JSON。
+//
+// 原实现按字符硬砍，数组在中途被截断 → 语法错误 →
+// 模型看到的是解析不了的半截数据，只能瞎猜。这正是「输出被截断」的根因。
+func TestAgentResultTextKeepsJSONValid(t *testing.T) {
+	// 造一个足够长的 JSON 数组
+	// 条数与内容都要够大，确保原始 JSON 明显超过 agentResultMaxRunes
+	items := make([]map[string]any, 0, 400)
+	for i := 0; i < 400; i++ {
+		items = append(items, map[string]any{
+			"id": i, "model": "some-model-name",
+			"content": strings.Repeat("这是一段比较长的日志内容，用来撑大体积。", 20),
+		})
+	}
+	b, _ := json.Marshal(items)
+	step := agentStep{Detail: string(b), Summary: "300 条"}
+
+	out := agentResultText(step)
+	var arr []map[string]any
+	if err := json.Unmarshal([]byte(out), &arr); err != nil {
+		t.Fatalf("截断后的结果不是合法 JSON：%v（前 200 字：%s）", err, truncateStr(out, 200))
+	}
+	// 应保住了不少条目
+	if len(arr) < 10 {
+		t.Fatalf("截断后只剩 %d 条，太少了", len(arr))
+	}
+	// 最后一条应是截断说明
+	last := arr[len(arr)-1]
+	if last["_truncated"] != true {
+		t.Fatalf("最后一条应是截断说明，实际：%v", last)
+	}
+	if last["_total"] != float64(400) {
+		t.Fatalf("应告知总量 400，实际 %v", last["_total"])
+	}
+}
+
+// TestAgentResultTextShortNotTruncated 短结果原样返回，不加任何东西。
+func TestAgentResultTextShortNotTruncated(t *testing.T) {
+	step := agentStep{Detail: `[{"a":1}]`, Summary: "s"}
+	if got := agentResultText(step); got != `[{"a":1}]` {
+		t.Fatalf("短结果被改动了：%q", got)
+	}
+}
+
+// TestAgentResultTextNonArrayFallback 不是 JSON 数组时退回字符截断，但仍要说明。
+func TestAgentResultTextNonArrayFallback(t *testing.T) {
+	long := strings.Repeat("很长的文本", 20000)
+	step := agentStep{Detail: long, Summary: "s"}
+	out := agentResultText(step)
+	if len([]rune(out)) > agentResultMaxRunes+200 {
+		t.Fatalf("非数组结果没被截断：%d", len([]rune(out)))
+	}
+	if !strings.Contains(out, "截断") {
+		t.Fatal("截断后应说明被截断了")
+	}
+}
+
+// TestParamsLimitCaps 上限封顶要生效，模型不能一次拖走几千条。
+func TestParamsLimitCaps(t *testing.T) {
+	if got := paramsLimit(map[string]any{}, 50); got != 50 {
+		t.Fatalf("缺省值应为 50，实际 %d", got)
+	}
+	if got := paramsLimit(map[string]any{"limit": float64(10)}, 50); got != 10 {
+		t.Fatalf("显式小值应保留，实际 %d", got)
+	}
+	if got := paramsLimit(map[string]any{"limit": float64(99999)}, 50); got != agentListLimitCap {
+		t.Fatalf("超限应截到 %d，实际 %d", agentListLimitCap, got)
+	}
+	if got := paramsLimit(map[string]any{"limit": float64(-5)}, 50); got != 50 {
+		t.Fatalf("负数应回落到缺省值，实际 %d", got)
+	}
+}

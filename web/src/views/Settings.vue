@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import type { RuntimeOptions, SelfCheck } from '../api'
 import { api } from '../api'
-import { applyPrefs, models, panelTitle, state, toast } from '../store'
+import { BG_MODES, applyPrefs, models, panelTitle, state, toast } from '../store'
 import { renderMarkdown } from '../utils'
 
 const loading = ref(true)
@@ -30,12 +30,20 @@ const form = reactive({
   compact: false,
   confirm_danger: true,
   auto_refresh_sec: '0',
+  // ---- 背景（毛玻璃的「被模糊物」）----
+  bg_mode: 'mesh',
+  bg_image: '',
+  bg_fit: 'cover',
+  bg_blur: 8,
+  bg_veil: 38,
   max_log_rows: '',
   log_body: true,
   log_body_limit_kb: '',
   stream_smooth: true,
   stream_rate: '',
   heartbeat_sec: '',
+  stream_pad_kb: '',
+  reasoning_fallback: true,
   video_poll_sec: '',
   context_policy: 'reject',
   context_safety_percent: '',
@@ -150,11 +158,23 @@ const activeSection = ref<SectionId>('general')
 // 各分节包含的字段名，用于在左侧标出「这一节有未保存改动」。
 const SECTION_KEYS: Record<SectionId, string[]> = {
   general: ['panel_title', 'system_model', 'auto_force_tier', 'auto_exclude_models', 'auto_hard_keywords', 'default_page'],
-  appearance: ['theme', 'compact', 'confirm_danger', 'auto_refresh_sec'],
+  appearance: [
+    'theme',
+    'compact',
+    'confirm_danger',
+    'auto_refresh_sec',
+    'bg_mode',
+    'bg_image',
+    'bg_fit',
+    'bg_blur',
+    'bg_veil',
+  ],
   runtime: [
     'max_log_rows',
     'video_poll_sec',
     'heartbeat_sec',
+    'stream_pad_kb',
+    'reasoning_fallback',
     'stream_rate',
     'stream_smooth',
     'log_body',
@@ -230,6 +250,8 @@ function resetRuntimeDefaults() {
   form.log_body_limit_kb = ''
   form.stream_rate = ''
   form.heartbeat_sec = ''
+  form.stream_pad_kb = ''
+  form.reasoning_fallback = true
   form.video_poll_sec = ''
   form.context_safety_percent = ''
   form.cache_ttl = ''
@@ -260,11 +282,19 @@ async function load() {
     form.compact = s.compact === 'on'
     form.confirm_danger = s.confirm_danger !== 'off'
     form.auto_refresh_sec = s.auto_refresh_sec || '0'
+    // ---- 背景 ----
+    form.bg_mode = s.bg_mode || 'mesh'
+    form.bg_image = s.bg_image || ''
+    form.bg_fit = s.bg_fit || 'cover'
+    form.bg_blur = Number(s.bg_blur ?? 8) || 0
+    form.bg_veil = Number(s.bg_veil ?? 38)
 
     form.max_log_rows = s.max_log_rows || ''
     form.log_body_limit_kb = s.log_body_limit_kb || ''
     form.stream_rate = s.stream_rate || ''
     form.heartbeat_sec = s.heartbeat_sec || ''
+    form.stream_pad_kb = s.stream_pad_kb || ''
+    form.reasoning_fallback = s.reasoning_fallback !== 'off'
     form.video_poll_sec = s.video_poll_sec || ''
     form.context_policy = s.context_policy || 'reject'
     form.context_safety_percent = s.context_safety_percent || ''
@@ -354,6 +384,7 @@ async function load() {
 
 onMounted(load)
 onMounted(loadFeishuStatus)
+onMounted(loadOpenTokens)
 
 // Ctrl/Cmd+S 直接保存：设置页字段多，用键盘保存比挪鼠标去点按钮顺手。
 // 仅在本页挂载期间监听，离开页面即解除，不影响其它页面。
@@ -372,6 +403,149 @@ function numStr(v: string): string {
   return /^\d+$/.test(t) ? t : ''
 }
 
+// ---------- 背景设置 ----------
+// 图片存进 settings 表，随 /api/meta 一起下发，所以必须压到合理体积：
+// 原图直接塞 base64 会让首屏多传好几 MB。1600px 长边的 JPEG 一般在 300KB 内。
+
+const bgUploadBusy = ref(false)
+
+// shrinkImage 用 canvas 重编码，顺便把透明 PNG 的空白底填掉，
+// 否则 PNG 转 JPEG 后透明区会变成纯黑。
+function shrinkImage(file: File, maxSide: number, quality: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onerror = () => reject(new Error('读取文件失败'))
+    reader.onload = () => {
+      const img = new Image()
+      img.onerror = () => reject(new Error('这个文件不是有效图片'))
+      img.onload = () => {
+        const scale = Math.min(1, maxSide / Math.max(img.width, img.height))
+        const w = Math.max(1, Math.round(img.width * scale))
+        const h = Math.max(1, Math.round(img.height * scale))
+        const canvas = document.createElement('canvas')
+        canvas.width = w
+        canvas.height = h
+        const ctx = canvas.getContext('2d')
+        if (!ctx) {
+          reject(new Error('浏览器不支持 canvas'))
+          return
+        }
+        ctx.fillStyle = '#0a0d14'
+        ctx.fillRect(0, 0, w, h)
+        ctx.drawImage(img, 0, 0, w, h)
+        resolve(canvas.toDataURL('image/jpeg', quality))
+      }
+      img.src = String(reader.result)
+    }
+    reader.readAsDataURL(file)
+  })
+}
+
+async function onBgFile(e: Event) {
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  // 选完立刻清空，这样连选同一张图也能再次触发 change。
+  input.value = ''
+  if (!file) return
+  if (!file.type.startsWith('image/')) {
+    toast('请选择图片文件（jpg / png / webp）', 'error')
+    return
+  }
+  if (file.size > 16 * 1024 * 1024) {
+    toast('图片超过 16MB，请先压缩', 'error')
+    return
+  }
+  bgUploadBusy.value = true
+  try {
+    form.bg_image = await shrinkImage(file, 1600, 0.82)
+    form.bg_mode = 'custom'
+    toast('图片已载入，点「保存」生效', 'info')
+  } catch (err: any) {
+    toast(err?.message || '图片处理失败', 'error')
+  } finally {
+    bgUploadBusy.value = false
+  }
+}
+
+function clearBgImage() {
+  form.bg_image = ''
+  if (form.bg_mode === 'custom') form.bg_mode = 'mesh'
+}
+
+// bgValue 把表单里的地址兼容成能直接塞进 url() 的形式：
+// 图片太大时也提醒一下，否则用户会以为卡住了。
+const bgImageLabel = computed(() => {
+  const raw = form.bg_image
+  if (!raw) return '未选择图片'
+  if (raw.startsWith('data:')) {
+    const kb = Math.round((raw.length * 3) / 4 / 1024)
+    return `本地图片 · 约 ${kb >= 1024 ? (kb / 1024).toFixed(1) + ' MB' : kb + ' KB'}`
+  }
+  return raw
+})
+
+// 预览用表单值实时算，不写进全局 prefs，避免「还没保存界面就变了」。
+const bgPreviewStyle = computed(() => {
+  const style: Record<string, string> = {}
+  if (form.bg_mode === 'custom' && form.bg_image) {
+    style.backgroundImage = `url("${form.bg_image.replace(/["\\]/g, '\\$&')}")`
+    style.backgroundSize = form.bg_fit === 'contain' ? 'contain' : form.bg_fit === 'tile' ? 'auto' : 'cover'
+    style.backgroundRepeat = form.bg_fit === 'tile' ? 'repeat' : 'no-repeat'
+  } else if (form.bg_mode !== 'none' && form.bg_mode !== 'custom') {
+    style.backgroundImage = `var(--bg-preset-${form.bg_mode})`
+    style.backgroundSize = form.bg_mode === 'grid' ? '46px 46px, 46px 46px, cover, cover' : 'cover'
+    style.backgroundRepeat = form.bg_mode === 'grid' ? 'repeat, repeat, no-repeat, no-repeat' : 'no-repeat'
+  } else {
+    style.background = 'var(--bg)'
+  }
+  style.filter = `blur(${Number(form.bg_blur) || 0}px)`
+  return style
+})
+
+const bgPreviewVeilStyle = computed(() => ({
+  background: `rgba(var(--veil-rgb), ${form.bg_mode === 'none' ? 0 : (Number(form.bg_veil) || 0) / 100})`,
+}))
+
+// 地址框里不显示 base64：几万字符塞进 input 既没法看也没法改。
+// 本地图片只在下面的说明里标出体积，要换就重新选或直接粘贴 URL。
+const bgUrlModel = computed({
+  get: () => (form.bg_image.startsWith('data:') ? '' : form.bg_image),
+  set: (v: string) => {
+    form.bg_image = v.trim()
+  },
+})
+
+// 缩略图按同一套预设缩放：网格与点阵要缩小格子，否则一块 40px 的图里
+// 只看得见一条线。
+function bgThumbStyle(mode: string): Record<string, string> {
+  if (mode === 'none') return { background: 'var(--bg)' }
+  if (mode === 'custom') {
+    if (form.bg_image) {
+      return {
+        backgroundImage: `url("${form.bg_image.replace(/["\\]/g, '\\$&')}")`,
+        backgroundSize: 'cover',
+        backgroundPosition: 'center',
+      }
+    }
+    return {
+      backgroundImage:
+        'repeating-linear-gradient(45deg, rgba(255,255,255,0.14) 0 5px, transparent 5px 10px)',
+    }
+  }
+  const style: Record<string, string> = { backgroundImage: `var(--bg-preset-${mode})` }
+  if (mode === 'grid') {
+    style.backgroundSize = '11px 11px, 11px 11px, cover, cover'
+    style.backgroundRepeat = 'repeat, repeat, no-repeat, no-repeat'
+  } else if (mode === 'dots') {
+    style.backgroundSize = '7px 7px, cover'
+    style.backgroundRepeat = 'repeat, no-repeat'
+  } else if (mode === 'noise') {
+    style.backgroundSize = '48px 48px, cover'
+    style.backgroundRepeat = 'repeat, no-repeat'
+  }
+  return style
+}
+
 async function save() {
   saving.value = true
   try {
@@ -386,12 +560,19 @@ async function save() {
       compact: form.compact ? 'on' : 'off',
       confirm_danger: form.confirm_danger ? 'on' : 'off',
       auto_refresh_sec: numStr(form.auto_refresh_sec),
+      bg_mode: form.bg_mode,
+      bg_image: form.bg_image,
+      bg_fit: form.bg_fit,
+      bg_blur: String(form.bg_blur ?? 0),
+      bg_veil: String(form.bg_veil ?? 38),
       max_log_rows: numStr(form.max_log_rows),
       log_body: form.log_body ? 'on' : 'off',
       log_body_limit_kb: numStr(form.log_body_limit_kb),
       stream_smooth: form.stream_smooth ? 'on' : 'off',
       stream_rate: numStr(form.stream_rate),
       heartbeat_sec: numStr(form.heartbeat_sec),
+      stream_pad_kb: numStr(form.stream_pad_kb),
+      reasoning_fallback: form.reasoning_fallback ? 'on' : 'off',
       video_poll_sec: numStr(form.video_poll_sec),
       context_policy: form.context_policy,
       context_safety_percent: numStr(form.context_safety_percent),
@@ -451,7 +632,8 @@ async function save() {
     if (pass) payload.email_pass = pass
     const saved = await api.saveSettings(payload)
     // 重新拉取元信息，让「当前生效值」与默认值提示保持准确。
-    const meta = await api.getMeta()
+    // 用 refetchMeta 强制绕过 in-flight 去重：这里要的是保存后的新值。
+    const meta = await api.refetchMeta()
     state.meta = meta
     // 保存后这些 key 都进了库，不再需要「默认」标记。
     explicitMap.value = Object.fromEntries(Object.keys(payload).map((k) => [k, true]))
@@ -480,7 +662,7 @@ async function saveAdminPassword() {
     const saved = await api.saveSettings({ admin_password: pw })
     form.admin_password = ''
     adminPasswordSet.value = saved.admin_password_set === '1'
-    state.meta = await api.getMeta()
+    state.meta = await api.refetchMeta()
     toast('管理员密码已生效：面板已上锁，接口需携带密码')
   } catch (e: any) {
     toast(e.message || '设置失败', 'error')
@@ -495,7 +677,7 @@ async function clearAdminPassword() {
   try {
     const saved = await api.saveSettings({ admin_password_clear: '1' })
     adminPasswordSet.value = saved.admin_password_set === '1'
-    state.meta = await api.getMeta()
+    state.meta = await api.refetchMeta()
     toast('已关闭管理面板保护')
   } catch (e: any) {
     toast(e.message || '操作失败', 'error')
@@ -509,6 +691,68 @@ const publicBaseURL = computed(() => {
   const u = (form.public_url || '').trim().replace(/\/+$/, '')
   return u ? (u.includes('://') ? u : 'https://' + u) + '/v1' : ''
 })
+
+// ---- 开放管理 API 令牌（/open/v1/* 的凭据） ----
+// 令牌明文只在生成时返回一次，所以新令牌生成后必须立刻展示并允许复制，
+// 关掉面板就再也拿不回来了——这是有意为之，避免服务端存明文。
+const openTokens = ref<{
+  enabled: boolean
+  source: string
+  stored_count: number
+  env_count: number
+  total_count: number
+  tokens: Array<{ hash: string; short_hash: string; preview: string; source: string }>
+}>({ enabled: false, source: '', stored_count: 0, env_count: 0, total_count: 0, tokens: [] })
+const openTokenBusy = ref(false)
+const newOpenTokenPlain = ref('')
+const openTokenUsage = ref('')
+
+async function loadOpenTokens() {
+  try {
+    openTokens.value = await api.listOpenTokens()
+  } catch (e: any) {
+    // 令牌接口不可用不该影响设置页其余部分，静默降级即可
+  }
+}
+
+async function createOpenToken() {
+  openTokenBusy.value = true
+  try {
+    const r = await api.createOpenToken()
+    newOpenTokenPlain.value = r.token
+    openTokenUsage.value = r.usage
+    await loadOpenTokens()
+    toast('令牌已生成：明文只显示这一次，请立刻复制保存')
+  } catch (e: any) {
+    toast(e.message || '生成失败', 'error')
+  } finally {
+    openTokenBusy.value = false
+  }
+}
+
+async function revokeOpenToken(shortHash: string) {
+  if (!window.confirm(`吊销令牌 ${shortHash}… ？用它的脚本会立刻全部失效。`)) return
+  openTokenBusy.value = true
+  try {
+    await api.revokeOpenToken(shortHash)
+    if (newOpenTokenPlain.value && openTokenUsage.value.includes(shortHash)) newOpenTokenPlain.value = ''
+    await loadOpenTokens()
+    toast('令牌已吊销')
+  } catch (e: any) {
+    toast(e.message || '吊销失败', 'error')
+  } finally {
+    openTokenBusy.value = false
+  }
+}
+
+async function copyOpenToken() {
+  try {
+    await navigator.clipboard.writeText(newOpenTokenPlain.value)
+    toast('已复制到剪贴板')
+  } catch {
+    toast('复制失败，请手动选中复制', 'error')
+  }
+}
 
 // ---- 穿透对外链接连通性测试 ----
 const pubChecking = ref(false)
@@ -888,9 +1132,169 @@ const checkSummary = computed(() => {
           </div>
         </section>
 
+        <!-- 开放管理 API 令牌 -->
+        <section v-if="activeSection === 'general'" class="card" style="margin-top: 16px">
+          <h3 class="card-title">开放管理 API 令牌</h3>
+          <p class="muted" style="margin-top: 0">
+            用令牌即可通过 <code>/open/v1/*</code> 以程序方式管理全部配置：建渠道、探测入库、
+            批量建模、开关密钥、查日志。令牌与管理员密码互相独立，互不影响。
+          </p>
+
+          <div class="hint" style="margin-bottom: 12px">
+            当前状态：<b>{{ openTokens.enabled ? '已启用' : '未启用' }}</b>
+            <template v-if="openTokens.enabled">
+              ，共 {{ openTokens.total_count }} 枚
+              <template v-if="openTokens.env_count > 0">（环境变量 {{ openTokens.env_count }} 枚）</template>
+            </template>
+            <template v-else>
+              ，所有 <code>/open/v1/*</code> 接口返回 401。未配令牌时不会误开管理面。
+            </template>
+          </div>
+
+          <div v-if="newOpenTokenPlain" class="field" style="margin-bottom: 12px">
+            <label>新令牌（只显示这一次）</label>
+            <div class="row">
+              <input :value="newOpenTokenPlain" class="input" style="flex: 1" readonly />
+              <button class="btn btn-sm" @click="copyOpenToken">复制</button>
+            </div>
+            <div class="hint">
+              <code>{{ openTokenUsage }}</code>
+              —— 服务端只保存哈希，关掉这个面板就再也取不回来了。
+            </div>
+          </div>
+
+          <div class="field" style="margin-bottom: 0">
+            <label>已配置的令牌</label>
+            <div v-if="openTokens.tokens.length === 0" class="hint">还没有令牌，点下方按钮生成一枚。</div>
+            <div
+              v-for="t in openTokens.tokens"
+              :key="t.hash"
+              class="row"
+              style="justify-content: space-between; padding: 6px 0; border-bottom: 1px solid var(--border)"
+            >
+              <code style="font-size: 12px">{{ t.preview || t.short_hash }}</code>
+              <div class="row" style="gap: 8px">
+                <span class="muted" style="font-size: 12px">
+                  {{ t.source === 'env' ? '环境变量' : '本面板生成' }}
+                </span>
+                <button
+                  v-if="t.source !== 'env'"
+                  class="btn btn-sm btn-ghost"
+                  style="color: var(--danger)"
+                  @click="revokeOpenToken(t.short_hash)"
+                >
+                  吊销
+                </button>
+              </div>
+            </div>
+            <div class="hint" style="margin-top: 10px">
+              环境变量里的令牌（<code>RELAY_ADMIN_API_TOKENS</code>）需改 env 后重启才能吊销。
+              接口清单：<a href="/open/v1/meta" target="_blank" rel="noopener"><code>/open/v1/meta</code></a>
+              · <a href="/open/v1/openapi.json" target="_blank" rel="noopener">OpenAPI 规格</a>
+            </div>
+          </div>
+
+          <div class="row" style="margin-top: 12px">
+            <button class="btn btn-primary" :disabled="openTokenBusy" @click="createOpenToken">
+              {{ openTokenBusy ? '生成中…' : '生成新令牌' }}
+            </button>
+            <button class="btn btn-ghost" :disabled="openTokenBusy" @click="loadOpenTokens">刷新</button>
+          </div>
+        </section>
+
         <!-- 外观与体验 -->
         <section v-show="activeSection === 'appearance'" class="card">
           <h3 class="card-title">外观与体验</h3>
+          <div class="field">
+            <label>背景</label>
+            <div class="bg-picker">
+              <button
+                v-for="m in BG_MODES"
+                :key="m.value"
+                type="button"
+                class="bg-pick"
+                :class="{ active: form.bg_mode === m.value }"
+                :title="m.hint"
+                @click="form.bg_mode = m.value"
+              >
+                <span class="bg-pick-thumb" :style="bgThumbStyle(m.value)" />
+                <span class="bg-pick-name">{{ m.label }}</span>
+              </button>
+            </div>
+            <div class="hint">
+              毛玻璃得背后有东西才糊得出质感。选「不使用」会退回纯色，卡片就会显得很平。
+            </div>
+          </div>
+
+          <div v-if="form.bg_mode === 'custom'" class="field">
+            <label>背景图片</label>
+            <div class="bg-file-row">
+              <input
+                v-model="bgUrlModel"
+                class="input"
+                placeholder="粘贴图片地址，或从本机选一张"
+              />
+              <label class="btn btn-ghost bg-file-btn">
+                {{ bgUploadBusy ? '处理中…' : '选图片' }}
+                <input type="file" accept="image/*" hidden @change="onBgFile" />
+              </label>
+              <button
+                v-if="form.bg_image"
+                class="btn btn-ghost"
+                type="button"
+                @click="clearBgImage"
+              >
+                清除
+              </button>
+            </div>
+            <div class="hint">{{ bgImageLabel }}</div>
+          </div>
+
+          <div v-if="form.bg_mode === 'custom'" class="field">
+            <label>填充方式</label>
+            <select v-model="form.bg_fit" class="select">
+              <option value="cover">铺满（可能裁切）</option>
+              <option value="contain">完整显示</option>
+              <option value="tile">平铺</option>
+            </select>
+          </div>
+
+          <div v-if="form.bg_mode !== 'none'" class="field">
+            <label>背景模糊 · {{ form.bg_blur }}px</label>
+            <input
+              v-model.number="form.bg_blur"
+              class="range"
+              type="range"
+              min="0"
+              max="40"
+              step="1"
+            />
+            <div class="hint">越大越柔。0 表示保留原图细节。</div>
+          </div>
+
+          <div v-if="form.bg_mode !== 'none'" class="field">
+            <label>背景遮罩 · {{ form.bg_veil }}%</label>
+            <input
+              v-model.number="form.bg_veil"
+              class="range"
+              type="range"
+              min="0"
+              max="92"
+              step="1"
+            />
+            <div class="hint">遮罩越浓背景越暗、字越好读；越淡越通透。</div>
+          </div>
+
+          <!-- 预览：用表单值实时算，不落全局，保存前就能看清效果 -->
+          <div class="bg-preview">
+            <div class="bg-preview-photo" :style="bgPreviewStyle" />
+            <div class="bg-preview-veil" :style="bgPreviewVeilStyle" />
+            <div class="bg-preview-card">
+              <div class="bp-title">卡片长这样</div>
+              <div class="bp-sub">背景被糊掉，再从卡片里透出来</div>
+            </div>
+          </div>
+
           <div class="field">
             <label>主题</label>
             <select v-model="form.theme" class="select">
@@ -973,6 +1377,34 @@ const checkSummary = computed(() => {
                 :placeholder="'默认 ' + def('heartbeat_sec')"
               />
               <div class="hint">防止长连接被中间代理掐断，填 0 关闭。</div>
+            </div>
+            <div class="field">
+              <label>SSE 抢发填充（KB）</label>
+              <input
+                v-model="form.stream_pad_kb"
+                class="input"
+                type="number"
+                min="0"
+                max="256"
+                :placeholder="'默认 ' + def('stream_pad_kb')"
+              />
+              <div class="hint">
+                仅当穿透链路上有「缓冲型反代」时才需要：有些内网穿透服务攒不满缓冲区就不往客户端刷，
+                抢发的角色帧和心跳会被一起吞掉，客户端看起来就是请求挂起。填 0 关闭。
+                节点小宝边缘实测阈值约 12.3 KB，建议填 16。详见 docs/TUNNEL.md 方案 C。
+              </div>
+            </div>
+            <div class="field">
+              <label>长输出保障（思考降档重试）<span v-if="inherited('reasoning_fallback')" class="tag-default" title="未单独配置，当前状态来自服务端默认值">默认</span></label>
+              <label class="switch">
+                <input v-model="form.reasoning_fallback" type="checkbox" />
+                <span class="track" />
+                <span>{{ form.reasoning_fallback ? '已开启' : '已关闭' }}</span>
+              </label>
+              <div class="hint">
+                非流式请求里，若上游把 max_tokens 全花在思考上、正文空手而归，自动降一档思考重试一次。
+                那种情况下原响应等于没用，重试没有更坏的结果。流式不适用——思考内容早已推给客户端，没法回头。
+              </div>
             </div>
             <div class="field">
               <label>流式平滑速率（字符/秒）</label>

@@ -1,5 +1,344 @@
 // 与后端 internal/api 面板接口一一对应的类型与调用封装。
 
+/** workbuddy 渠道派生的授权摘要（不含任何令牌） */
+export interface WBAuthInfo {
+  authorized: boolean
+  /** 有等待中的登录 state（已拿授权链接，还没 poll 到令牌） */
+  logging_in?: boolean
+  realm?: string
+  nickname?: string
+  uid?: string
+  domain?: string
+  /** 最近一次每日签到成功的日期（YYYY-MM-DD，北京时区），空 = 从未签到 */
+  last_checkin?: string
+  /** 观察期截止时间（RFC3339）；in_trial 为 true 时该渠道不参与生产路由 */
+  trial_until?: string
+  in_trial?: boolean
+  /** 上游已判定该账号受限（403 code=11140），渠道启用但会被路由摘出 */
+  restricted_at?: string
+  restricted_reason?: string
+  /** 最近一次上线探测通过的时间 */
+  verified_at?: string
+  /** 出口代理（口令已打码） */
+  proxy?: string
+}
+
+/** 「账号养成进展」的单个账号快照（概览页用） */
+/** TRAE 签到账号（token 已打码） */
+export interface TraeAccount {
+  id: number
+  name: string
+  remark: string
+  token_mask: string
+  device_id: string
+  req_source: number
+  req_source_label: string
+  enabled: boolean
+  checked_today: boolean
+  last_checkin: string
+  checkin_ok: number
+  credits: number
+  credits_at: string
+  /** 该账号没有签到活动，已永久跳过 */
+  checkin_off: boolean
+  checkin_off_why: string
+  /** 登录态已过期（业务码 1001），当天暂停，需更新 token */
+  token_dead: boolean
+  created_at: string
+  // ---------- 官方授权流账号特有 ----------
+  /** realm：cn / global（空 = 手动添加的老账号） */
+  realm: string
+  /** 授权回传的 TRAE 账号昵称 */
+  account_name: string
+  /** TRAE 账号 UID */
+  uid: string
+  /** token 过期时间（RFC3339；空 = 手动号，不知道） */
+  expires_at: string
+  /** 有 refresh token = 授权流账号，token 临期自动续期 */
+  has_refresh: boolean
+  /** 累计续期成功次数 */
+  renew_ok: number
+  /** 积分包明细快照（宽松解析，可能为空数组） */
+  credit_packs: { name: string; credits: number; total: number; expire: string }[]
+  /** 剩余积分不足预警线（1000），该去官网充值了 */
+  low_credits: boolean
+}
+
+/** TRAE 在售商品（官网实时，¥ 计价；kind=subscription 订阅 / credits 积分包） */
+export interface TraeProduct {
+  id: string
+  name: string
+  price: string
+  currency: number
+  kind: 'subscription' | 'credits'
+  type: number
+  period?: string
+  credits?: number
+}
+
+export interface WbAccountStage {
+  provider_id: number
+  name: string
+  nickname?: string
+  uid?: string
+  realm: 'cn' | 'global'
+  /** unauthorized 未授权 | restricted 已受限 | disabled 已停用 | trial 观察期 | active 在池 */
+  stage: string
+  enabled: boolean
+  trial_until?: string
+  trial_days_left: number
+  trial_total_days: number
+  /** 0~1，已走过观察期的比例 */
+  trial_progress: number
+  verified_at?: string
+  restricted_at?: string
+  restricted_reason?: string
+  last_checkin?: string
+  checkin_today: boolean
+  /** 上游本来没有签到活动（如国际版），已永久跳过自动签到 */
+  checkin_off: boolean
+  checkin_off_why?: string
+  /** 出口代理来自代理池的条目 ID（空 = 手工指定） */
+  proxy_pool_id?: string
+  heartbeat_on: boolean
+  heartbeat_last?: string
+  heartbeat_next?: string
+  /** 上游最近一次回复摘要 */
+  heartbeat_reply?: string
+  heartbeat_ok: number
+  heartbeat_fail: number
+  /** 改名前昵称（如手机号打码 974****3） */
+  nickname_prev?: string
+  /** 当前昵称是否由本系统生成 */
+  nickname_auto: boolean
+  renamed_at?: string
+  /** 已排期、尚未执行的改名时间 */
+  rename_next?: string
+  rename_on: boolean
+  rename_off: boolean
+  rename_err?: string
+  proxy?: string
+  credits_remain: number
+  credits_size: number
+  credits_ok: boolean
+  /** 派猫猫旅行：traveling 在途 | claimed 归来已领 | limit 今日领满 | error 异常 */
+  travel_on: boolean
+  travel_state?: string
+  travel_last_msg?: string
+  travel_last_at?: string
+  /** 最近一次到账积分 */
+  travel_credit?: string
+  /** 累计领取次数 */
+  travel_total: number
+  /** 在途时预计到达（Unix 秒） */
+  travel_arrive_at?: number
+  travel_location?: string
+  /** 成长计划：小猫与任务领取进展 */
+  growth_buddy_name?: string
+  growth_buddy_rarity?: string
+  growth_claimed: number
+  growth_last_msg?: string
+  growth_off: boolean
+  growth_off_why?: string
+  /** 上游没有该活动 → 已永久跳过 */
+  travel_off: boolean
+  travel_off_why?: string
+  /** 今天被路由调用过几次 */
+  calls_today: number
+}
+
+/** wb-auth-poll 的响应：pending 还没登录完；ok 授权完成 */
+export interface WBAuthPollResult {
+  status: 'pending' | 'ok'
+  detail?: string
+  account?: { nickname?: string; uid?: string; realm?: string; domain?: string }
+  imported?: number
+  import_error?: string
+}
+
+/** workbuddy 凭据文件导入的结果（只含派生摘要，不含任何令牌） */
+export interface WBCredImportResult {
+  status: string
+  created: boolean
+  provider_id: number
+  name: string
+  /** 批量导入时回显的原始文件名 */
+  file?: string
+  /** 新建渠道才有：这个号什么时候改名 / 开始活跃（单位：分钟/小时） */
+  schedule?: { rename_in_min: number; active_in_min: number; trial_in_hour: number }
+  account: {
+    nickname?: string
+    uid?: string
+    enterprise_id?: string
+    realm?: string
+    domain?: string
+    expires_at?: number
+  }
+  imported: number
+  warning?: string
+  credits?: { remain: number; used: number; size: number; packs: number }
+}
+
+/** 批量导入的单条结果 */
+export interface WBCredBatchItem {
+  file: string
+  ok: boolean
+  error?: string
+  result?: WBCredImportResult
+}
+
+/** 批量导入的汇总 */
+export interface WBCredBatchResult {
+  status: string
+  total: number
+  created: number
+  updated: number
+  failed: number
+  items: WBCredBatchItem[]
+}
+
+/** 账号详情里的单条模型 */
+export interface WbDetailModel {
+  id: number
+  model_id: string
+  capability: string
+  enabled: boolean
+  source: string
+  context_length: number
+  remark: string
+}
+
+/** 账号活动流水的一条（心跳/签到/改名/探测/代理） */
+export interface WbActivity {
+  id: number
+  provider_id: number
+  /** heartbeat | checkin | rename | trial | proxy */
+  kind: string
+  ok: boolean
+  model?: string
+  /** 发出去的内容（心跳才有） */
+  prompt?: string
+  /** 上游回复摘要 */
+  reply?: string
+  latency_ms?: number
+  error?: string
+  at: string
+}
+
+/** 账号完整档案（详情页一次性拿全） */
+export interface WbAccountDetail {
+  account: WbAccountStage
+  upstream: {
+    kind: string
+    name: string
+    remark: string
+    base_urls: string[]
+    chat_url: string
+    origin: string
+    realm: string
+    domain: string
+    uid: string
+    enterprise_id: string
+    authorized: boolean
+    /** 凭据文件 / 网页授权 / 手动添加 */
+    add_method: string
+    token_expire_at: number
+    has_refresh: boolean
+  }
+  proxy: { on: boolean; masked: string; host: string; scheme: string }
+  heartbeat: {
+    on: boolean
+    next?: string
+    last?: string
+    last_reply?: string
+    ok: number
+    fail: number
+    interval_min: number
+  }
+  rename: {
+    current?: string
+    prev?: string
+    auto: boolean
+    renamed_at?: string
+    next?: string
+    on: boolean
+    off: boolean
+    err?: string
+  }
+  models: WbDetailModel[]
+  credits?: WBCreditEntry
+  stats: {
+    calls_today: number
+    activity_today: number
+    heartbeat_ok: number
+    heartbeat_fail: number
+  }
+  activity: WbActivity[]
+}
+
+/** 出口探测结果 */
+export interface WbEgressProbe {
+  ok: boolean
+  status: number
+  latency_ms: number
+  /** direct / socks5 / http */
+  via: string
+  egress_ip?: string
+  error?: string
+}
+
+/** 代理池里的一条出口线路 */
+export interface WbProxyEntry {
+  id: number
+  /** 归一化代理地址（口令已在展示层打码前由后端脱敏输出） */
+  spec: string
+  label: string
+  enabled: boolean
+  /** 最近一次探测是否通 */
+  ok: boolean
+  fail_streak: number
+  last_check_at?: string
+  last_ok_at?: string
+  /** 隔离截止时间（RFC3339）；探测失败的冷静期，到期才再试 */
+  quarantine_to?: string
+  /** 当前被多少个账号占用 */
+  assigned: number
+  created_at: string
+}
+
+/** 一次探活的结果 */
+export interface WbProxyProbeResult {
+  id: number
+  spec: string
+  label: string
+  ok: boolean
+  latency_ms: number
+  error?: string
+}
+
+/** workbuddy 单个渠道的积分快照 */
+export interface WBCreditEntry {
+  provider_id: number
+  name: string
+  nickname?: string
+  /** cn | global */
+  realm: string
+  remain: number
+  used: number
+  size: number
+  packages: number
+  ok: boolean
+  error?: string
+  checked_at: string
+}
+
+/** workbuddy 积分汇总：国内版 / 国际版两个总统计 + 明细 */
+export interface WBCreditsReport {
+  realms: Record<'cn' | 'global', { remain: number; used: number; size: number; accounts: number; ok: number }>
+  accounts: WBCreditEntry[]
+  checked_at?: string
+}
+
 export interface Provider {
   id: number
   name: string
@@ -13,9 +352,13 @@ export interface Provider {
   remark: string
   /** 上游接口直接挂在根路径、没有 /v1 版本前缀（如 GitHub Models） */
   no_version_path?: boolean
+  /** 绑定的前向代理 id（proxies 表）；>0 时整渠道出口走中继 /p/<slug>，访问密钥由服务端注入，前端不感知 */
+  forward_proxy_id?: number
   created_at: string
   updated_at: string
   model_count?: number
+  /** workbuddy 渠道的官方授权状态（服务端从私有 Meta 派生，不含令牌） */
+  wb_auth?: WBAuthInfo
 }
 
 export interface ResponseMap {
@@ -56,6 +399,16 @@ export interface ModelConfig {
   image_mode?: string
   /** 上下文窗口（token）。留空时回退到模型库探测值，再按上游模型名推断 */
   context_length?: number
+  /** 显式声明该模型不支持思考，覆盖自动识别结果 */
+  reasoning_disabled?: boolean
+  /** 手动指定支持的思考档位（off|minimal|low|medium|high），留空按上游模型名自动识别 */
+  reasoning_levels?: string[]
+  /** 手动指定上游方言：reasoning_effort|thinking_toggle|anthropic_thinking|gemini_thinking */
+  reasoning_dialect?: string
+  /** 默认思考档位：客户端没指定时生效 */
+  reasoning_default?: string
+  /** 声明思考关不掉：对外不提供 off 档，也不向上游注入思考参数 */
+  reasoning_always_on?: boolean
   /** 限速（仅对对外模型生效，0 表示不限制）。 */
   rpm?: number
   /** 每分钟 token 上限（按实际消耗累加），0 表示不限制。 */
@@ -111,6 +464,26 @@ export interface ModelPreset {
   realname_required?: boolean
 }
 
+/**
+ * 思考等级能力：服务端按「渠道类型 + 上游模型名」识别，客户端据此决定
+ * 要不要给用户展示思考强度选项。不支持时该字段整个不出现。
+ */
+export interface ReasoningSpec {
+  supported: boolean
+  /** 上游方言，仅用于排障展示 */
+  dialect?: string
+  /** 支持的规范档位（off|minimal|low|medium|high），按强弱排序 */
+  levels: string[]
+  /** 默认档位 */
+  default?: string
+  /** levels=真的能分档；toggle=只有开关，中间档位会被降级成「开」 */
+  granularity?: 'levels' | 'toggle'
+  /** 原生推理模型：思考恒开，关不掉也调不了档 */
+  always_on?: boolean
+  /** 识别依据，面板用来解释判定来源 */
+  source?: string
+}
+
 export interface Model {
   id: number
   provider_id: number
@@ -126,6 +499,8 @@ export interface Model {
   config: ModelConfig
   /** 模型库中探测到的上下文长度，只读回退值 */
   catalog_context_length?: number
+  /** 思考等级能力，由服务端按渠道类型 + 上游模型名识别；不支持时不返回该字段 */
+  reasoning?: ReasoningSpec
   enabled: boolean
   /** 当前是否可用（至少绑定一个可调通的渠道）；?all=1 时附带 */
   usable?: boolean
@@ -149,6 +524,9 @@ export interface CatalogModel {
   updated_at: string
   /** 探测到的上下文窗口（token），0 或缺失表示未知 */
   context_length?: number
+  /** 上游模型的输入/输出模态，如 ["text","image"] / ["text"] */
+  input_modalities?: string[]
+  output_modalities?: string[]
   /** 被多少个对外模型引用 */
   used_by?: number
 }
@@ -253,6 +631,7 @@ export interface AggCreateItem {
 export interface UpstreamStat {
   provider_id: number
   provider_name?: string
+  provider_kind?: string
   upstream_name: string
   ok_count: number
   fail_count: number
@@ -357,6 +736,10 @@ export interface RuntimeOptions {
   stream_smooth: boolean
   stream_rate: number
   heartbeat_sec: number
+  /** 流式抢发时补写的 SSE 注释填充量（KB），0 关闭。专治不理会 X-Accel-Buffering 的缓冲型反代 */
+  stream_pad_kb: number
+  /** 长输出保障：非流式请求里思考吃满 max_tokens 致正文为空时，降一档思考重试一次 */
+  reasoning_fallback: boolean
   video_poll_sec: number
   cache_ttl: number
   alert_enabled: boolean
@@ -612,9 +995,97 @@ export interface StreamHandlers {
   }) => void
 }
 
+// 元信息是全局共享的：App.vue 与几乎每个页面都会读 state.meta，
+// 缺失时各自调 getMeta()。挂 Cloudflare Tunnel 时这是实打实的浪费——
+// 首屏会看到两次并发的 /api/meta（各 21KB，且都要走隧道）。
+//
+// 两层去重：
+//  1) in-flight Promise：并发调用共享同一次请求，请求失败即清空允许重试。
+//  2) localStorage 快照：服务端已给 ETag，但浏览器重载仍会带
+//     If-None-Match 回源校验——走隧道仍要付一个 RTT。这里再省一次。
+let metaInflight: Promise<Meta> | null = null
+const META_CACHE_KEY = 'relay.meta.snapshot'
+const META_TTL_MS = 5 * 60 * 1000
+
+function readMetaSnapshot(): Meta | null {
+  try {
+    const raw = localStorage.getItem(META_CACHE_KEY)
+    if (!raw) return null
+    const o = JSON.parse(raw)
+    if (!o || typeof o.t !== 'number' || !o.meta) return null
+    if (Date.now() - o.t > META_TTL_MS) {
+      localStorage.removeItem(META_CACHE_KEY)
+      return null
+    }
+    return o.meta as Meta
+  } catch {
+    return null
+  }
+}
+
+function writeMetaSnapshot(meta: Meta) {
+  try {
+    localStorage.setItem(META_CACHE_KEY, JSON.stringify({ t: Date.now(), meta }))
+  } catch {
+    /* 隐私模式或配额满，写不进去不影响功能 */
+  }
+}
+
+async function fetchMetaOnce(): Promise<Meta> {
+  if (!metaInflight) {
+    const cached = readMetaSnapshot()
+    if (cached) {
+      metaInflight = Promise.resolve(cached).finally(() => {
+        metaInflight = null
+      })
+    } else {
+      metaInflight = request<Meta>('/api/meta')
+        .then(m => {
+          writeMetaSnapshot(m)
+          return m
+        })
+        .finally(() => {
+          metaInflight = null
+        })
+    }
+  }
+  return metaInflight
+}
+
+/** 强制重新拉取元信息（保存设置后用），同时清掉本地快照。 */
+function refetchMeta(): Promise<Meta> {
+  metaInflight = null
+  try {
+    localStorage.removeItem(META_CACHE_KEY)
+  } catch {
+    /* 忽略 */
+  }
+  return fetchMetaOnce()
+}
+
+/** 前向代理条目（中继自托管）：把上游地址内嵌在 /p/ 路由后，渠道的 base_url 填成
+ *  https://<relay>/p/<slug> 即可让中继替它去打目标。access_key 是访问密钥，
+ * 由渠道 Headers 里的 X-Proxy-Key 携带；api_key 可选，填了会在转发时注入为 Bearer。 */
+export interface RelayProxy {
+  id: number
+  name: string
+  slug: string
+  target_base: string
+  enabled: boolean
+  remark: string
+  created_at: string
+  updated_at: string
+  api_key_mask?: string
+  access_key_mask?: string
+  /** 仅在新建时返回一次明文访问密钥与可直接复制的代理 URL */
+  access_key?: string
+  proxy_url?: string
+}
+
 export const api = {
   // 元信息 / 概览
-  getMeta: () => request<Meta>('/api/meta'),
+  getMeta: fetchMetaOnce,
+  refetchMeta,
   getOverview: () => request<Overview>('/api/overview'),
 
   // 渠道
@@ -627,6 +1098,236 @@ export const api = {
     post<{ ok: boolean; affected: number; failed?: number[] }>('/api/providers/batch', { ids, action }),
   testProvider: (payload: { id?: number; kind?: string; base_url?: string; api_key?: string; no_version_path?: boolean }) =>
     post<{ results: ProbeResult[] }>('/api/providers/test', payload),
+
+  // WorkBuddy 官方网页 CLI 授权
+  /** 上传官方 CLI 的凭据文件（workbuddy-<uid>.json）直接添加/更新渠道 */
+  wbImportCredential: (payload: { text: string; name?: string; provider_id?: number }) =>
+    post<WBCredImportResult>('/api/providers/wb-credential', payload),
+  /**
+   * 批量导入凭据文件：一次多条，逐条独立成败。
+   * 每条会自动错开首次改名 / 首次活跃时间（序号越大越晚），避免整批同刻动作。
+   */
+  wbImportCredentialBatch: (items: { file?: string; text: string; name?: string }[]) =>
+    post<WBCredBatchResult>('/api/providers/wb-credential/batch', { items }),
+  /** 取授权链接：用户在浏览器打开 authUrl 完成官方登录 */
+  wbAuthStart: (id: number, realm: 'cn' | 'global') =>
+    post<{ auth_url: string; state: string; realm: string }>(`/api/providers/${id}/wb-auth-start`, { realm }),
+  /** 轮询登录结果：pending = 还没登录完；ok = 已拿到令牌并自动导入模型 */
+  wbAuthPoll: (id: number) =>
+    post<WBAuthPollResult>(`/api/providers/${id}/wb-auth-poll`, {}),
+  /** 手动重拉官方模型目录（含注释与倍率） */
+  wbAuthImport: (id: number) =>
+    post<{ imported: number }>(`/api/providers/${id}/wb-auth-import`, {}),
+  /** 清空授权（令牌 + 账号 + 等待中的登录 state） */
+  wbAuthLogout: (id: number) =>
+    post<{ ok: boolean }>(`/api/providers/${id}/wb-auth-logout`, {}),
+  /** 手动触发每日签到（后台每 30 分钟也会自动补签） */
+  wbCheckin: (id: number) =>
+    post<{ status: 'ok' | 'already'; date: string }>(`/api/providers/${id}/wb-checkin`, {}),
+  /**
+   * 观察期管理。
+   * start  —— 重新开始 N 天观察期（期间不参与路由，照常签到）
+   * verify —— 立即做一次上线探测：通过则入池，返回 11140 则标记受限
+   * clear  —— 清除观察期与受限标记，直接入池
+   */
+  wbTrial: (id: number, action: 'start' | 'verify' | 'clear', days?: number) =>
+    post<{
+      ok?: boolean
+      status: string
+      model?: string
+      reason?: string
+      trial_until?: string
+      days?: number
+    }>(`/api/providers/${id}/wb-trial`, { action, ...(days ? { days } : {}) }),
+  /**
+   * 概览页「账号养成进展」：每个 workbuddy 账号的阶段、观察期剩余、签到、心跳、余额。
+   * stage: unauthorized | restricted | disabled | trial | active
+   */
+  wbAccounts: () =>
+    request<{ accounts: WbAccountStage[]; today: string }>('/api/workbuddy/accounts'),
+  /** 账号完整档案：上游 / 代理 / 保活 / 改名 / 模型 / 活动流水 */
+  wbAccountDetail: (id: number) => request<WbAccountDetail>(`/api/workbuddy/accounts/${id}`),
+  /** 猫猫旅行手动触发：depart 立即派出（到达先领奖）/ claim 只领取 / round 跑一轮状态机 */
+  wbTravel: (id: number, action: 'depart' | 'claim' | 'round') =>
+    post<{
+      ok: boolean
+      action: string
+      state: string
+      credit?: number
+      arrive_at?: number
+      remain_sec?: number
+      location?: string
+    }>(`/api/workbuddy/accounts/${id}/travel`, { action }),
+  /** 成长计划：手动领取全部可领任务奖励（新手任务/小猫随首领任务发放） */
+  wbGrowth: (id: number) =>
+    post<{ ok: boolean; buddy_name?: string; buddy_rarity?: string; claimed?: string; last_msg?: string }>(
+      `/api/workbuddy/accounts/${id}/growth`,
+      {},
+    ),
+  /** 活动流水（分页/按类型） */
+  wbActivity: (id: number, opts?: { limit?: number; kind?: string }) => {
+    const q = new URLSearchParams()
+    if (opts?.limit) q.set('limit', String(opts.limit))
+    if (opts?.kind) q.set('kind', opts.kind)
+    const qs = q.toString()
+    return request<{ activities: WbActivity[]; count: number }>(
+      `/api/workbuddy/accounts/${id}/activity${qs ? '?' + qs : ''}`,
+    )
+  },
+  /** 设置出口代理；proxy 传空串或 clear=true 表示改回直连 */
+  wbSetProxy: (id: number, proxy: string) =>
+    post<{ status: string; on: boolean; masked: string }>(`/api/providers/${id}/wb-proxy`, {
+      proxy,
+      clear: !proxy.trim(),
+    }),
+  /** 用该账号当前的出口（代理或直连）打一次上游，验证链路是否通 */
+  wbProxyProbe: (id: number) =>
+    post<WbEgressProbe>(`/api/providers/${id}/wb-proxy-probe`, {}),
+  /** 从代理池里重新分配一个出口（挑健康且占用最少的）；池子空则改回直连 */
+  wbProxyAssign: (id: number) =>
+    post<{ status: string; proxy?: string; message?: string }>(`/api/providers/${id}/wb-proxy-assign`, {}),
+  /** 代理池：批量粘贴导入（一行一个，支持 # 注释） */
+  wbProxyPoolAdd: (specs: string, label?: string) =>
+    post<{ added: number; duplicated: number; rejected: string[] }>('/api/workbuddy/proxies', {
+      specs,
+      ...(label ? { label } : {}),
+    }),
+  /** 代理池列表（含探测状态、占用数、可用数量） */
+  wbProxyPool: () =>
+    request<{ proxies: WbProxyEntry[]; available: number }>('/api/workbuddy/proxies'),
+  /** 立即探活：id 传 0 表示整个池子 */
+  wbProxyPoolProbe: (id = 0) =>
+    post<{ results: WbProxyProbeResult[] }>('/api/workbuddy/proxies/probe', id ? { id } : {}),
+  /** 从池中删除一个代理 */
+  wbProxyPoolDelete: (id: number) =>
+    request<{ status: string }>(`/api/workbuddy/proxies?id=${id}`, { method: 'DELETE' }),
+  /** 启停池内代理：停用后不再参与自动分配（已占用它的账号会在巡检时迁走） */
+  wbProxyPoolToggle: (id: number, on: boolean) =>
+    post<{ status: string }>('/api/workbuddy/proxies/toggle', { id, on }),
+
+  // ---------- 前向代理（中继自托管） ----------
+  /** 代理条目列表（密钥脱敏） */
+  listProxies: () => request<RelayProxy[]>('/api/proxies'),
+  /**
+   * 新建/更新代理条目。
+   * api_key 仅在填写时随请求发送（留空表示沿用现有值，不覆盖）；access_key 不在此处传，
+   * 改用「重置密钥」接口，避免页面反复回显明文。
+   */
+  saveProxy: (p: Partial<RelayProxy> & { api_key?: string }) => {
+    const body: Record<string, unknown> = {
+      name: p.name,
+      target_base: p.target_base,
+      enabled: p.enabled,
+      remark: p.remark ?? '',
+    }
+    if (p.slug) body.slug = p.slug
+    if (p.api_key && p.api_key.trim()) body.api_key = p.api_key.trim()
+    return p.id
+      ? put<RelayProxy>(`/api/proxies/${p.id}`, body)
+      : post<RelayProxy>('/api/proxies', body)
+  },
+  deleteProxy: (id: number) => del<{ ok: boolean }>(`/api/proxies/${id}`),
+  /** 重置访问密钥（旧密钥立即失效，返回一次新明文） */
+  resetProxyKey: (id: number) =>
+    post<{ ok: boolean; access_key: string; access_key_mask: string; proxy_url: string }>(
+      `/api/proxies/${id}/reset-key`,
+      {},
+    ),
+  /**
+   * 改昵称：now 立刻换成随机昵称（可传 name 指定）；on 重新排一次自动改名；off 关闭自动改名。
+   */
+  wbRename: (id: number, action: 'now' | 'on' | 'off', name?: string) =>
+    post<{ ok?: boolean; status: string; nickname?: string; prev?: string; reason?: string; rename_next?: string }>(
+      `/api/providers/${id}/wb-rename`,
+      { action, ...(name ? { name } : {}) },
+    ),
+  /**
+   * 手动心跳：now 立刻用网页端形态发一条随机话题；on/off 开关每日自动心跳。
+   */
+  wbHeartbeat: (id: number, action: 'now' | 'on' | 'off') =>
+    post<{
+      ok: boolean
+      model?: string
+      reply?: string
+      latency_ms?: number
+      status?: string
+      next?: string
+      reason?: string
+      restricted?: boolean
+    }>(`/api/providers/${id}/wb-heartbeat`, { action }),
+
+  /** workbuddy 积分汇总：按 realm 分组的两个总统计 + 各账号明细；refresh=1 强制重查 */
+  wbCredits: (refresh = false) =>
+    request<WBCreditsReport>(`/api/workbuddy/credits${refresh ? '?refresh=1' : ''}`),
+
+  // ---------- TRAE 每日积分签到 ----------
+  /** TRAE 账号列表（token 打码、今日签到状态、累计积分） */
+  traeAccounts: () => request<{ accounts: TraeAccount[]; count: number }>('/api/trae/accounts'),
+  /** 添加 TRAE 账号：token + device_id 手动粘贴（SOLO 版 req_source 传 2） */
+  traeAccountAdd: (body: { token: string; device_id?: string; req_source?: number; name?: string; remark?: string }) =>
+    post<{ ok: boolean; id: number; name: string }>('/api/trae/accounts', body),
+  /** 删除 TRAE 账号 */
+  traeAccountDelete: (id: number) =>
+    request<{ ok: boolean }>(`/api/trae/accounts/${id}`, { method: 'DELETE' }),
+  /** 手动签到（会清掉 token 过期/没有活动的标记重试一次） */
+  traeCheckin: (id: number) =>
+    post<{ ok: boolean; status?: string; date?: string; credits?: number; reason?: string; auth_expired?: boolean; not_enabled?: boolean }>(
+      `/api/providers/${id}/trae-checkin`,
+      {},
+    ),
+  /** TRAE 账号的签到流水（复用活动流水表） */
+  traeActivity: (id: number, limit = 100) =>
+    request<{ activities: WbActivity[]; count: number }>(
+      `/api/trae/accounts/${id}/activity?limit=${limit}`,
+    ),
+  /** TRAE 官方实时充值：在售商品（订阅 + 积分包，令牌服务端持有） */
+  traeRechargeProducts: (accountId: number) =>
+    request<{ account_id: number; products: TraeProduct[] }>(
+      `/api/trae/recharge/products?account=${accountId}`,
+    ),
+  /** TRAE 创建充值订单：返回官方支付二维码内容（pay_url）与订单号 */
+  traeRechargeOrder: (body: { account_id: number; product_id: string }) =>
+    post<{ account_id: number; order_id: string; pay_url: string; expire_ms?: number; price_info?: unknown }>(
+      '/api/trae/recharge/order',
+      body,
+    ),
+  /** TRAE 轮询订单支付状态：status 0未知 1待支付 2成功 3失败 4超时 */
+  traeRechargeStatus: (accountId: number, orderId: string) =>
+    request<{ account_id: number; order_id: string; status: number; paid: boolean; status_label: string }>(
+      `/api/trae/recharge/status?account=${accountId}&order_id=${encodeURIComponent(orderId)}`,
+    ),
+  /** 官方授权第一步：生成授权页链接（设备与密钥现场生成，会话 30 分钟内有效） */
+  traeAuthorizeStart: (body: { realm?: string; req_source?: number; remark?: string }) =>
+    post<{
+      ok: boolean
+      state: string
+      url: string
+      callback_url: string
+      port: number
+      realm: string
+      remark: string
+    }>('/api/trae/authorize/start', body),
+  /** 官方授权第二步：粘回授权页回调链接，换 token 并建号 */
+  traeAuthorizeFinish: (body: { state: string; callback_url: string; remark?: string }) =>
+    post<{
+      ok: boolean
+      id?: number
+      name?: string
+      account_name?: string
+      uid?: string
+      /** 新 token 过期时间（RFC3339） */
+      expires?: string
+      /** 是否拿到 refresh token（能自动续期） */
+      renew?: boolean
+      reason?: string
+      auth_rejected?: boolean
+    }>('/api/trae/authorize/finish', body),
+  /** 手动续期（授权账号专用：马上换新 token，不等临期） */
+  traeRenew: (id: number) =>
+    post<{ ok: boolean; expires?: string; reason?: string; auth_rejected?: boolean }>(
+      `/api/providers/${id}/trae-renew`,
+      {},
+    ),
 
   // 渠道健康（熔断状态）
   providerHealth: () => request<ProviderHealth[]>('/api/providers/health'),
@@ -651,6 +1352,12 @@ export const api = {
   benchmarkModel: (model: string) =>
     post<BenchResult>('/api/models/benchmark', { model }),
   deleteModel: (id: number) => del<{ ok: boolean }>(`/api/models/${id}`),
+  /** 指定上游测试：对模型绑定的某个渠道发起一次最小 chat 调用（跳过调度/熔断/画像） */
+  testModelUpstream: (id: number, providerId: number) =>
+    post<{ ok: boolean; provider: string; upstream: string; ms: number }>('/api/models/test-upstream', {
+      id,
+      provider_id: providerId,
+    }),
   batchModels: (ids: number[], action: 'enable' | 'disable' | 'delete') =>
     post<{ ok: boolean; affected: number; failed?: number[] }>('/api/models/batch', { ids, action }),
 
@@ -690,7 +1397,9 @@ export const api = {
       '/api/models/auto-aggregate',
       body,
     ),
-  // AI 建模：主 AI 把自然语言转成模型配置草案（不落库，预览后走 saveModel）
+  // 自然语言建模：主 AI 把一句话转成模型配置草案（不落库）。
+  // 注意：面板上的建模入口已换成「快速建模」（前端纯本地归组，零 token 消耗），
+  // 这个接口保留给站内 agent 与 Open API(/open/v1/models/ai-create) 使用。
   aiCreateModel: (prompt: string) => post<AICreateResponse>('/api/models/ai-create', { prompt }),
   // 站内 AI 智能体：主 AI 带工具循环，与用户同权限执行管理操作
   agentChat: (messages: { role: string; content: string }[]) =>
@@ -739,6 +1448,25 @@ export const api = {
       '/api/settings/public-url-check',
       { url },
     ),
+
+  // 开放管理 API 令牌（/open/v1/* 的凭据；用管理员密码进）
+  /** 列出已配置的令牌（只有哈希，无法还原明文） */
+  listOpenTokens: () =>
+    request<{
+      enabled: boolean
+      source: string
+      stored_count: number
+      env_count: number
+      total_count: number
+      tokens: Array<{ hash: string; short_hash: string; source: string }>
+      header: string
+      env_hint: string
+    }>('/api/openapi/tokens'),
+  /** 生成新令牌；明文只在这次响应里返回 */
+  createOpenToken: () =>
+    post<{ token: string; hash: string; usage: string; note: string }>('/api/openapi/tokens', {}),
+  /** 吊销令牌，传哈希或前 8 位 */
+  revokeOpenToken: (hash: string) => del<{ ok: boolean }>(`/api/openapi/tokens/${hash}`),
 
   // 无人值守：自检 / 巡检历史 / 通知测试
   selfCheck: () => request<SelfCheck>('/api/selfcheck'),

@@ -23,8 +23,29 @@ func (s *Server) StartBackground(ctx context.Context) {
 	go s.videoLoop(ctx)
 	go s.logTrimLoop(ctx)
 	go s.backupLoop(ctx)
+	// workbuddy 渠道每日自动签到（北京时区按天判定，失败自动重试）。
+	go s.wbCheckinLoop(ctx)
+	// TRAE 账号每日自动签到（独立体系，共用错峰与流水）。
+	go s.traeCheckinLoop(ctx)
+	// workbuddy 新账号观察期：期满自动探测，通过才入池，被封的标记受限。
+	go s.wbTrialLoop(ctx)
+	// workbuddy 每日活跃心跳：每天随机时刻用网页端形态发一条随机话题的对话。
+	go s.wbHeartbeatLoop(ctx)
+	// workbuddy 导入后自动改名：按错峰排期把数字号/手机号打码换成真人风格昵称。
+	go s.wbRenameLoop(ctx)
+	// workbuddy 积分快照周期刷新，注入引擎做纯 workbuddy 模型的余额感知选号。
+	go s.wbCreditsLoop(ctx)
+	// workbuddy 派猫猫旅行：每 30 分钟巡检，arrived 领奖、idle 派出（幂等状态机）。
+	go s.wbTravelLoop(ctx)
+	// workbuddy 成长计划：每 6 小时兜底领取任务奖励（导入时也会立即跑一次）。
+	go s.wbGrowthLoop(ctx)
+	// workbuddy 出口代理池：定期探活 + 把「代理坏了」的账号自动迁到健康出口。
+	go s.wbProxyPoolLoop(ctx)
 	s.StartHealth(ctx)
 	s.StartReport(ctx)
+	// 推送增强：模型级熔断播报（屏蔽/恢复差分）与每日签到汇总。
+	go s.notifyModelBreakLoop(ctx)
+	go s.notifyCheckinSummaryLoop(ctx)
 }
 
 // bootSelfCheck 在启动时跑一次配置自省，把结论打进日志。
@@ -106,6 +127,8 @@ func (s *Server) logTrimLoop(ctx context.Context) {
 		case <-ticker.C:
 			o := s.options()
 			s.st.TrimUsageLogs(o.MaxLogRows)
+			// 账号活动流水每个账号只留最近 500 条（约一年的心跳量）。
+			s.st.TrimWBActivity(500)
 			if o.LogRetentionDays > 0 {
 				cutoff := time.Now().AddDate(0, 0, -o.LogRetentionDays).Format(time.RFC3339)
 				s.st.TrimUsageLogsBefore(cutoff)

@@ -36,7 +36,7 @@ const agentSystemPromptBase = `你是「模型中转站」的站内管理智能�
 - list_models                    {}                          列出全部对外模型（含上游、模态、启停）
 - save_model                     {name,capability,enabled,remark,inputs:[{provider_id,upstream_name,input_modalities}],config:{route_strategy}}  创建或更新模型（inputs 至少 1 条；聚合时纯文本上游排前面）
 - delete_model                   {id,confirm}                删除模型（不可逆，需 confirm）
-- list_providers                 {}                          列出渠道（含密钥数量、启停）
+- list_providers                 {}                          列出渠道（含类型、密钥数量、启停；WorkBuddy 渠道附带 authorized/account 授权状态）
 - save_provider                  {id(0=新建),name,kind,base_urls:[...],api_keys:[...],enabled,remark}  创建/更新渠道
 - list_catalog                   {provider_id(可选)}          列出模型库上游（含能力与模态标注）
 - get_settings                   {}                          读取全部设置项
@@ -57,6 +57,9 @@ const agentSystemPromptBase = `你是「模型中转站」的站内管理智能�
 - probe_upstream                 {base_url,api_key}          用任意地址+秘钥直接探测 OpenAI 兼容上游（自动规范化 /v1），返回入口地址与模型清单（含能力推断）
 - reset_provider                 {id(0=全部)}                复位渠道熔断状态（误熔断后立即恢复用）
 - list_health                    {provider_id(可选),limit}    最近健康巡检记录
+- wb_auth_start                  {id,realm(可选)}            给 WorkBuddy 官方渠道发起授权，返回授权链接（让用户去浏览器登录）
+- wb_auth_poll                   {id}                        轮询 WorkBuddy 授权结果，成功后自动写入令牌并导入官方模型
+- wb_import_models               {id}                        把 WorkBuddy 官方模型目录导入模型库（只进候选清单，不自动建对外模型）
 - self_check                     {}                          配置自省（发现的问题与修复建议）
 - test_notify                    {}                          发送测试通知验证告警通道
 - feishu_status                  {}                          飞书整合链路状态（凭据/长连接/回复通道）
@@ -77,7 +80,18 @@ const agentSystemPromptBase = `你是「模型中转站」的站内管理智能�
 5. 全部完成：reply 汇报建了什么，并提示可去「模型」页查看或直接分发秘钥使用。
 流程进行中用户问了别的事：先正常回答，再一句话提醒接入进行到哪一步、下一步缺什么，不要丢流程状态。
 需要用户重新选择/补充信息时，reply 同样要带对应的 ask 卡，不能只说话不给卡。
-ask 只能出现在最终 reply 里（和 action 互斥）；秘钥是敏感信息，reply 里永远不要完整回显。`
+ask 只能出现在最终 reply 里（和 action 互斥）；秘钥是敏感信息，reply 里永远不要完整回显。
+
+【WorkBuddy 官方渠道】kind=workbuddy 的渠道走网页 CLI 授权，不是 API 秘钥：
+1. save_provider 建一个 kind=workbuddy 的渠道（不要填 api_keys，令牌靠授权拿）。
+2. 调 wb_auth_start {id} 拿到授权链接，reply 里把链接给用户，说明"请在浏览器打开此链接完成登录"。
+   链接有效期很短，用户登录后要尽快继续。
+3. 用户说登录好了之后，调 wb_auth_poll {id}：若返回还在等待，就再调一次；成功会写入令牌并把官方模型目录导入「模型库」。
+4. 导入后用 list_catalog 看候选清单（对外模型此时**不会**被自动创建）。
+5. 用户要对外使用时，再按需用 save_model 建模型；同族上游建议用一条 save_model 聚合（inputs 里放多个 provider_id+upstream_name），
+   也可以提示用户去「模型」页点「快速建模」一键生成。
+注意：workbuddy 渠道的令牌存在渠道元数据里，不在 api_keys 里；save_provider 无法写入令牌，
+也不要试图用 probe_upstream 探测 workbuddy 渠道（端点和鉴权都不同）。`
 
 // agentSystemPrompt 组装系统提示词：fullAccess 开启时放宽 confirm 协议。
 func agentSystemPrompt(fullAccess bool) string {
@@ -422,7 +436,7 @@ func (s *Server) agentChatSelfHeal(ctx context.Context, systemModel string, hist
 	}
 
 	// 1) 整理上下文重试：历史够长才值得裁，短历史重试也省不出多少。
-	if compacted := compactAgentHistory(history, 12); len(compacted) < len(history) {
+	if compacted := compactAgentHistory(history, agentHistoryKeep); len(compacted) < len(history) {
 		emitStep(agentStep{Action: "failover", OK: true,
 			Summary: fmt.Sprintf("主模型「%s」调用失败（%s），已整理上下文 %d→%d 条重试",
 				systemModel, truncateStr(err.Error(), 120), len(history), len(compacted))})
@@ -440,7 +454,7 @@ func (s *Server) agentChatSelfHeal(ctx context.Context, systemModel string, hist
 	}
 	msgs := history
 	if ctxOverflowRe.MatchString(err.Error()) {
-		msgs = compactAgentHistory(history, 12)
+		msgs = compactAgentHistory(history, agentHistoryKeep)
 	}
 	tried := 0
 	for _, mm := range list {
@@ -475,6 +489,10 @@ func agentCallBudget() time.Duration {
 
 // compactAgentHistory 裁剪对话历史：保留首条（system 提示词）与最近 keep 条，
 // 并追加一条裁剪说明让模型知道上文被截断过。历史不够长时原样返回。
+// agentHistoryKeep 是上下文超限自愈时保留的最近消息条数。
+// 原先硬编码 12，偏小：裁剪后模型常常刚探测到的模型清单就丢了。
+const agentHistoryKeep = 32
+
 func compactAgentHistory(history []relay.ChatMessage, keep int) []relay.ChatMessage {
 	if len(history) <= keep+2 {
 		return history
@@ -487,19 +505,76 @@ func compactAgentHistory(history []relay.ChatMessage, keep int) []relay.ChatMess
 	return merged
 }
 
+// agentResultMaxRunes 是工具结果回灌给主模型的字符上限。
+// 原先是 20000，太小了：一次 list_logs(50) 带上请求/响应预览就轻松突破，
+// 模型拿到半截 JSON（数组在中途被砍断，语法都不完整），
+// 于是基于残缺数据下结论——这正是「agent 输出会被截断」的根因。
+const agentResultMaxRunes = 60000
+
 // agentResultText 组装回灌给主模型的工具结果文本：优先完整 Detail（各工具的
-// 全量 JSON），没有再用人类可读的 Summary。带 20k 字符保护性截断——超过说明
-// 该让工具缩小查询范围，而不是默默喂半截数据让模型瞎猜。
+// 全量 JSON），没有再用人类可读的 Summary。
+//
+// 截断策略：**按结构截断**，不按字符硬砍。
+// 硬砍会把 JSON 数组砍成语法错误的一半，模型解析不了；
+// 按数组元素边界截断则能保留完整可解析的前 N 条，并显式告知还剩多少。
 func agentResultText(step agentStep) string {
 	text := strings.TrimSpace(step.Detail)
 	if text == "" {
 		text = step.Summary
 	}
-	const agentResultMaxRunes = 20000
-	if r := []rune(text); len(r) > agentResultMaxRunes {
-		text = string(r[:agentResultMaxRunes]) + "\n…(结果过长已截断：请换用更精确的查询或分页获取，不要基于不完整数据下结论)"
+	r := []rune(text)
+	if len(r) <= agentResultMaxRunes {
+		return text
 	}
-	return text
+	return truncateAgentResultJSON(text)
+}
+
+// truncateAgentResultJSON 按 JSON 数组的元素边界截断，保证结果仍是合法 JSON。
+// 不是数组时退回字符截断（但会补一句说明，避免模型误以为数据完整）。
+func truncateAgentResultJSON(text string) string {
+	const note = "结果过长已按条目截断：以下是前 N 条，共 M 条。需要更多请用更精确的查询条件或分页参数，不要基于不完整数据下结论。"
+
+	var arr []json.RawMessage
+	if err := json.Unmarshal([]byte(text), &arr); err != nil {
+		// 不是 JSON 数组：退回字符截断。
+		r := []rune(text)
+		if len(r) > agentResultMaxRunes {
+			return string(r[:agentResultMaxRunes]) + "\n…(" + note + ")"
+		}
+		return text
+	}
+
+	total := len(arr)
+	kept := make([]json.RawMessage, 0, len(arr))
+	used := 2 // '[' + ']'
+	for _, item := range arr {
+		cost := len(item)
+		if len(kept) > 0 {
+			cost++ // 逗号
+		}
+		if used+cost > agentResultMaxRunes {
+			break
+		}
+		kept = append(kept, item)
+		used += cost
+	}
+	if len(kept) == total {
+		// 实际没截掉什么（可能只是紧凑格式），直接用原文。
+		return text
+	}
+	// 追加一条说明，让模型知道被截断了以及总量。
+	meta, _ := json.Marshal(map[string]any{
+		"_truncated": true,
+		"_total":     total,
+		"_returned":  len(kept),
+		"_note":      note,
+	})
+	kept = append(kept, meta)
+	out, err := json.Marshal(kept)
+	if err != nil {
+		return text
+	}
+	return string(out)
 }
 
 // replyPromisesRe 命中「预告式回复」：嘴上说正在/将要调用工具，实际没带 action。
@@ -929,6 +1004,24 @@ func paramsInt(params map[string]any, key string) int64 {
 	return 0
 }
 
+// agentListLimitCap 是列表类工具一次最多返回的条数。
+//
+// 原来只有下限没有上限，模型可以传 limit: 5000，
+// 一次就把几万条日志灌进上下文——既烧 token 又把关键信息淹没。
+const agentListLimitCap = 200
+
+// paramsLimit 读取列表工具的 limit 参数：缺省用 def，超出上限按上限截断。
+func paramsLimit(params map[string]any, def int64) int64 {
+	limit := paramsInt(params, "limit")
+	if limit <= 0 {
+		limit = def
+	}
+	if limit > agentListLimitCap {
+		limit = agentListLimitCap
+	}
+	return limit
+}
+
 func paramsBool(params map[string]any, key string) bool {
 	v, _ := params[key].(bool)
 	return v
@@ -1022,10 +1115,22 @@ func (s *Server) agentExec(action string, params map[string]any) agentStep {
 			Enabled  bool     `json:"enabled"`
 			BaseURLs []string `json:"base_urls"`
 			Keys     int      `json:"api_key_count"`
+			// WorkBuddy 渠道没有密钥，是否可用取决于官方授权状态，
+			// 不带这个字段 agent 就只能瞎猜「为什么这个渠道调不通」。
+			Authorized bool   `json:"authorized,omitempty"`
+			Account    string `json:"account,omitempty"`
 		}
 		out := make([]provView, 0, len(list))
 		for _, p := range list {
-			out = append(out, provView{p.ID, p.Name, p.Kind, p.Enabled, p.BaseURLs, len(p.APIKeys)})
+			v := provView{p.ID, p.Name, p.Kind, p.Enabled, p.BaseURLs, len(p.APIKeys), false, ""}
+			if p.Kind == store.KindWorkBuddy {
+				v.Authorized = strings.TrimSpace(p.Meta["access_token"]) != ""
+				v.Account = p.Meta["nickname"]
+				if v.Account == "" {
+					v.Account = p.Meta["uid"]
+				}
+			}
+			out = append(out, v)
 		}
 		b, _ := json.Marshal(out)
 		step.Detail = string(b)
@@ -1175,10 +1280,7 @@ func (s *Server) agentExec(action string, params map[string]any) agentStep {
 		step.Summary = fmt.Sprintf("已应用 %d 项聚合配置", applied)
 
 	case "list_logs":
-		limit := paramsInt(params, "limit")
-		if limit <= 0 {
-			limit = 50
-		}
+		limit := paramsLimit(params, 50)
 		list, err := s.st.ListUsageLogs(int(limit), 0, "", "")
 		if err != nil {
 			return fail("读取日志失败：%v", err)
@@ -1188,13 +1290,13 @@ func (s *Server) agentExec(action string, params map[string]any) agentStep {
 		step.Summary = fmt.Sprintf("最近 %d 条日志：%s", len(list), truncateStr(string(b), 2500))
 
 	case "upstream_stats":
-		list, err := s.st.ListUpstreamStats()
+		rows, err := s.upstreamStatRows()
 		if err != nil {
 			return fail("读取画像失败：%v", err)
 		}
-		b, _ := json.Marshal(list)
+		b, _ := json.Marshal(rows)
 		step.Detail = string(b)
-		step.Summary = fmt.Sprintf("共 %d 条画像：%s", len(list), truncateStr(string(b), 2000))
+		step.Summary = fmt.Sprintf("共 %d 条画像：%s", len(rows), truncateStr(string(b), 2000))
 
 	case "clear_logs":
 		if !s.confirmOK(params) {
@@ -1208,10 +1310,7 @@ func (s *Server) agentExec(action string, params map[string]any) agentStep {
 	// ---------- 最大权限扩展工具：任务 / 渠道探测 / 巡检 / 自省 / 通知 / 飞书 / 备份 ----------
 
 	case "list_tasks":
-		limit := paramsInt(params, "limit")
-		if limit <= 0 {
-			limit = 20
-		}
+		limit := paramsLimit(params, 20)
 		list, err := s.st.ListVideoTasks(int(limit))
 		if err != nil {
 			return fail("读取任务失败：%v", err)
@@ -1267,7 +1366,9 @@ func (s *Server) agentExec(action string, params map[string]any) agentStep {
 		defer cancel()
 		results := make([]probeResult, 0, len(urls))
 		for _, raw := range urls {
-			results = append(results, probeUpstream(pctx, probeClient, p.Kind, raw, key, p.NoVersionPath))
+			// 用渠道级探测：WorkBuddy 的令牌与 realm 在渠道 Meta 里，
+			// 通用探测拿不到，探测必然失败。
+			results = append(results, s.probeProviderUpstream(pctx, p, raw, key))
 		}
 		b, _ := json.Marshal(results)
 		step.Detail = string(b)
@@ -1316,10 +1417,7 @@ func (s *Server) agentExec(action string, params map[string]any) agentStep {
 
 	case "list_health":
 		id := paramsInt(params, "provider_id")
-		limit := paramsInt(params, "limit")
-		if limit <= 0 {
-			limit = 30
-		}
+		limit := paramsLimit(params, 30)
 		checks, err := s.st.RecentHealthChecks(id, int(limit))
 		if err != nil {
 			return fail("读取巡检记录失败：%v", err)
@@ -1333,6 +1431,74 @@ func (s *Server) agentExec(action string, params map[string]any) agentStep {
 		b, _ := json.Marshal(res)
 		step.Detail = string(b)
 		step.Summary = fmt.Sprintf("自检完成：%d 个问题、%d 个提醒（共 %d 项检查）", res.Error, res.Warn, res.OK+res.Warn+res.Error)
+
+	case "wb_auth_start":
+		// WorkBuddy 官方渠道授权第一步：生成授权链接（用户去浏览器登录）。
+		id := paramsInt(params, "id")
+		p, err := s.st.GetProvider(id)
+		if err != nil {
+			return fail("渠道不存在：#%d", id)
+		}
+		if p.Kind != store.KindWorkBuddy {
+			return fail("渠道「%s」不是 WorkBuddy 类型，只有 kind=workbuddy 才需要官方授权", p.Name)
+		}
+		realm := relay.WBResolveRealm(paramsString(params, "realm"), "")
+		// 授权服务在公网：给个上限，别让 agent 卡在一个永不返回的请求上。
+		pctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		st, err := s.wbAuthStart(pctx, p, realm)
+		if err != nil {
+			return fail("获取授权链接失败：%v", err)
+		}
+		step.Detail = st.AuthURL
+		step.Summary = "请在浏览器打开以下链接完成 WorkBuddy 官方登录（授权码有效期很短，请尽快完成）：" + st.AuthURL
+
+	case "wb_auth_poll":
+		// 第二步：轮询授权结果，拿到令牌后自动写入渠道。
+		id := paramsInt(params, "id")
+		p, err := s.st.GetProvider(id)
+		if err != nil {
+			return fail("渠道不存在：#%d", id)
+		}
+		if p.Kind != store.KindWorkBuddy {
+			return fail("渠道「%s」不是 WorkBuddy 类型", p.Name)
+		}
+		pctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		res, err := s.wbAuthPoll(pctx, p)
+		if err != nil {
+			return fail("授权校验失败：%v", err)
+		}
+		if res.Pending {
+			step.Summary = "还在等待授权确认，请用户先在浏览器完成登录，然后再调一次 wb_auth_poll"
+			return step
+		}
+		step.Summary = fmt.Sprintf("WorkBuddy 官方授权成功（账号 %s），令牌已写入渠道", res.Account)
+		if res.Imported > 0 {
+			step.Summary += fmt.Sprintf("，%d 个官方模型已进模型库（未自动创建对外模型）", res.Imported)
+		}
+
+	case "wb_import_models":
+		// 第三步：把官方模型目录导入模型库。
+		id := paramsInt(params, "id")
+		p, err := s.st.GetProvider(id)
+		if err != nil {
+			return fail("渠道不存在：%d", id)
+		}
+		if p.Kind != store.KindWorkBuddy {
+			return fail("渠道「%s」不是 WorkBuddy 类型", p.Name)
+		}
+		if p.Meta["access_token"] == "" {
+			return fail("该渠道还没完成官方授权，先调 wb_auth_start / wb_auth_poll")
+		}
+		realm := relay.WBResolveRealm(p.Meta["realm"], p.Meta["domain"])
+		ictx, icancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer icancel()
+		imported, err := s.wbImportModelsCtx(ictx, p, realm)
+		if err != nil {
+			return fail("导入官方模型失败：%v", err)
+		}
+		step.Summary = fmt.Sprintf("已从 WorkBuddy 官方导入 %d 个模型到模型库（如需对外，去「模型」页用快速建模一键生成）", imported)
 
 	case "test_notify":
 		ok, channels, err := s.SendTestNotification(context.Background())
