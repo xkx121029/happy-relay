@@ -148,6 +148,18 @@ function taskBadge(status: string) {
 function taskLabel(status: string) {
   return { queued: '排队中', running: '生成中', succeeded: '已完成', failed: '失败' }[status] || status
 }
+
+// 成功率刻度环与文字状态共用同一判定：≥95 良好 / ≥70 波动 / 否则告警。
+const rateColor = computed(() =>
+  stats.value.success_rate >= 95
+    ? 'var(--ok)'
+    : stats.value.success_rate >= 70
+      ? 'var(--warn)'
+      : 'var(--danger)',
+)
+const rateLevel = computed(() =>
+  stats.value.success_rate >= 95 ? '良好' : stats.value.success_rate >= 70 ? '波动' : '告警',
+)
 </script>
 
 <template>
@@ -193,12 +205,22 @@ function taskLabel(status: string) {
         <div class="stat stat-brand stat-hero" style="grid-column: span 2">
           <div class="row" style="justify-content: space-between; align-items: flex-start">
             <div class="label">累计调用</div>
-            <span
-              class="delta-pill"
-              :class="stats.success_rate >= 95 ? 'ok' : stats.success_rate >= 70 ? 'warn' : 'danger'"
-            >
-              成功率 {{ stats.success_rate.toFixed(1) }}%
-            </span>
+            <!-- 仪器化：刻度环表达占比，右侧文字+徽章补齐"状态必须文字+图标" -->
+            <div class="row" style="gap: 10px; align-items: center">
+              <div
+                class="gauge"
+                :style="{ '--val': stats.success_rate, '--gc': rateColor }"
+                :title="`成功率 ${stats.success_rate.toFixed(1)}%`"
+              >
+                <span class="gauge-val">{{ stats.success_rate.toFixed(1) }}%</span>
+              </div>
+              <div class="col" style="gap: 3px">
+                <span class="muted" style="font-size: 11px">成功率</span>
+                <span class="badge" :class="rateLevel === '良好' ? 'ok' : rateLevel === '波动' ? 'warn' : 'danger'">
+                  {{ rateLevel }}
+                </span>
+              </div>
+            </div>
           </div>
           <div class="value">{{ fmtNumber(stats.total_calls) }}</div>
           <div class="foot">今日 {{ fmtNumber(stats.today_calls) }} 次 · 失败 {{ fmtNumber(stats.failed_calls) }} 次</div>
@@ -398,6 +420,32 @@ function taskLabel(status: string) {
             <RouterLink class="btn btn-sm btn-ghost" to="/keys">创建访问秘钥</RouterLink>
           </div>
         </div>
+      </div>
+
+      <!-- 底部浮条：累计读数实时跟随，滚动时贴底，一眼掌握全局 -->
+      <div class="floatbar">
+        <div class="fb-item">
+          <span class="fb-k">累计调用</span>
+          <span class="fb-v">{{ fmtNumber(stats.total_calls) }}</span>
+        </div>
+        <div class="fb-sep" />
+        <div class="fb-item">
+          <span class="fb-k">今日</span>
+          <span class="fb-v">{{ fmtNumber(stats.today_calls) }}</span>
+        </div>
+        <div class="fb-sep" />
+        <div class="fb-item">
+          <span class="fb-k">失败</span>
+          <span class="fb-v" style="color: var(--danger)">{{ fmtNumber(stats.failed_calls) }}</span>
+        </div>
+        <div class="fb-sep" />
+        <div class="fb-item">
+          <span class="fb-k">成功率</span>
+          <span class="fb-v" :style="{ color: rateColor }">{{ stats.success_rate.toFixed(1) }}%</span>
+        </div>
+        <div class="fb-spacer" />
+        <span class="muted nowrap" style="font-size: 12px">更新于 {{ lastUpdated }}</span>
+        <button class="btn btn-sm" :disabled="loading" @click="load()">刷新</button>
       </div>
     </template>
   </div>

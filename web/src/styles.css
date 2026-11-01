@@ -2681,3 +2681,321 @@ details.expander[open] summary {
 .delta-pill.ok { color: var(--ok); background: var(--ok-dim); }
 .delta-pill.warn { color: var(--warn); background: var(--warn-dim); }
 .delta-pill.danger { color: var(--danger); background: var(--danger-dim); }
+
+/* ============================================================
+   版式武器库 · 仪器化语汇（移植自 scaffold-master，按深空蓝黑主题改造）
+   思路：把"数据"当仪表盘读数呈现——占比用刻度环、编码用铭牌、
+   慢操作/待处理用斜线填充、累计读数用底部浮条。
+   硬性约束沿用：状态必须文字+图标；等宽字体只给数字/编码/时间；
+   图表不引第三方库；每页一个视觉主角。
+   ============================================================ */
+
+:root {
+  /* 玻璃材质：浮层/铭牌/浮条共用的半透明磨砂 */
+  --glass-bg: color-mix(in srgb, var(--bg-elev) 72%, transparent);
+  --glass-border: color-mix(in srgb, var(--border-strong) 62%, transparent);
+  --glass-blur: 14px;
+  /* 刻度环轨道与刻度色 */
+  --gauge-track: color-mix(in srgb, var(--border) 72%, transparent);
+  --tick: color-mix(in srgb, var(--text-mute) 38%, transparent);
+  /* 斜线填充：45° 细线，用于"慢操作/待处理/受限"等需要警示但不刺眼的态 */
+  --hatch: repeating-linear-gradient(
+    45deg,
+    color-mix(in srgb, var(--text-mute) 22%, transparent) 0 1px,
+    transparent 1px 7px
+  );
+}
+
+/* 纵向堆叠工具类：与 .row 对称 */
+.col {
+  display: flex;
+  flex-direction: column;
+}
+
+/* ---- 刻度环 gauge：用 conic-gradient 画占比，零依赖 ---- */
+.gauge {
+  --val: 0;          /* 0~100 的数值，由内联 --val 注入 */
+  --gc: var(--ok);   /* 进度色，由内联 --gc 注入 */
+  --size: 56px;
+  width: var(--size);
+  height: var(--size);
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  position: relative;
+  background: conic-gradient(var(--gc) calc(var(--val) * 1%), var(--gauge-track) 0);
+}
+.gauge::after {
+  content: '';
+  position: absolute;
+  inset: 5px;
+  border-radius: 50%;
+  background: var(--bg-elev);
+}
+.gauge-val {
+  position: relative;
+  z-index: 1;
+  font-size: 12px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.gauge.lg {
+  --size: 72px;
+}
+.gauge.lg .gauge-val {
+  font-size: 14px;
+}
+
+/* ---- 铭牌 spec-plate：把编码/ID/权限/版本等"机器字"装进小铭牌 ---- */
+.spec-plate {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 11px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-xs);
+  background: var(--glass-bg);
+  min-width: 0;
+}
+.spec-plate .k {
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-mute);
+}
+.spec-plate .v {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.spec-plate.sm .v {
+  font-size: 11.5px;
+}
+
+/* ---- 刻度条 meter：带刻度纹理的进度条，强调"量"的刻度感 ---- */
+.meter {
+  --val: 0;
+  --mc: var(--accent);
+  position: relative;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--gauge-track);
+  overflow: hidden;
+}
+.meter > i {
+  display: block;
+  height: 100%;
+  width: calc(var(--val) * 1%);
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+}
+.meter.ticks::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image: repeating-linear-gradient(
+    90deg,
+    transparent 0 calc(10% - 1px),
+    color-mix(in srgb, var(--bg) 55%, transparent) calc(10% - 1px) 10%
+  );
+  pointer-events: none;
+}
+
+/* ---- 斜线填充 hatch：标记慢操作/待处理/受限态 ---- */
+.hatch {
+  background-image: var(--hatch);
+  background-color: color-mix(in srgb, var(--warn) 8%, transparent);
+}
+.hatch.ok {
+  background-color: color-mix(in srgb, var(--ok) 7%, transparent);
+}
+.hatch.danger {
+  background-color: color-mix(in srgb, var(--danger) 9%, transparent);
+}
+
+/* ---- 底部浮条 floatbar：滚动时贴底，承载累计读数（"累计提交"的仪表化）---- */
+.floatbar {
+  position: sticky;
+  bottom: 10px;
+  margin-top: 18px;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 11px 16px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius);
+  background: var(--glass-bg);
+  backdrop-filter: blur(var(--glass-blur)) saturate(1.4);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.4);
+  box-shadow: var(--e2);
+}
+.floatbar .fb-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.floatbar .fb-k {
+  font-size: 10.5px;
+  color: var(--text-mute);
+  letter-spacing: 0.02em;
+}
+.floatbar .fb-v {
+  font-size: 15px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+.floatbar .fb-sep {
+  width: 1px;
+  align-self: stretch;
+  background: var(--border);
+}
+.floatbar .fb-spacer {
+  flex: 1;
+}
+
+/* ---- 横带分层 strip：把同类信息压成一条带，纵向堆叠形成"分层" ---- */
+.strip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev);
+}
+.strip + .strip {
+  margin-top: 8px;
+}
+.strip .strip-main {
+  flex: 1;
+  min-width: 0;
+}
+
+/* ---- 看板分列 kanban：按状态分列，卡片在列内流动（渠道/代理/账号页）---- */
+.kanban {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(230px, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+.kanban-col {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px;
+  min-width: 0;
+}
+.kanban-col > .kc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.kanban-col > .kc-head .kc-count {
+  font-family: var(--mono);
+  color: var(--text-mute);
+  font-weight: 500;
+}
+.kanban-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  margin-bottom: 8px;
+}
+.kanban-card:last-child {
+  margin-bottom: 0;
+}
+.kanban-card .kc-title {
+  font-size: 13px;
+  font-weight: 550;
+}
+.kanban-card .kc-meta {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--text-mute);
+}
+.kanban-card .kc-bar {
+  margin-top: 8px;
+}
+@media (max-width: 760px) {
+  .kanban {
+    grid-auto-flow: row;
+    grid-auto-columns: auto;
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ---- 时间轴泳道 timeline：日志/任务流水按时间轴单列泳道（日志页）---- */
+.timeline {
+  display: flex;
+  flex-direction: column;
+}
+.tl-item {
+  display: grid;
+  grid-template-columns: 92px 16px 1fr;
+  gap: 10px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--border);
+  align-items: start;
+}
+.tl-item:last-child {
+  border-bottom: none;
+}
+.tl-time {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-mute);
+  text-align: right;
+  padding-top: 1px;
+}
+.tl-axis {
+  position: relative;
+  height: 100%;
+}
+.tl-axis::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--border);
+  transform: translateX(-50%);
+}
+.tl-dot {
+  position: absolute;
+  left: 50%;
+  top: 4px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--accent);
+  transform: translateX(-50%);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.tl-dot.ok {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 20%, transparent);
+}
+.tl-dot.warn {
+  background: var(--warn);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 20%, transparent);
+}
+.tl-dot.danger {
+  background: var(--danger);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 20%, transparent);
+}
+.tl-body {
+  min-width: 0;
+}

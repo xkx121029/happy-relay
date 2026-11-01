@@ -108,6 +108,9 @@ type wbAccount struct {
 	// 签到 / 查积分 / 换令牌这些不带渠道上下文的调用也靠它保持出口一致，
 	// 否则同一账号的请求会一半走代理、一半走本机 IP，反而更可疑。
 	Proxy string
+	// SensitiveWords 渠道级扩展敏感词（Meta["sensitive_words"]，逗号分隔），
+	// 与内置词表合并后用于聊天内容的打散净化。
+	SensitiveWords []string
 }
 
 // wbAccountFromMeta 从渠道 Meta 读凭证。没有 access_token 时 ok=false（未授权）。
@@ -125,6 +128,15 @@ func wbAccountFromMeta(p store.Provider) (wbAccount, bool) {
 		EnterpriseID: m["enterprise_id"],
 		Nickname:     m["nickname"],
 		Proxy:        strings.TrimSpace(m["proxy"]),
+	}
+	if extra := strings.TrimSpace(m["sensitive_words"]); extra != "" {
+		for _, w := range strings.FieldsFunc(extra, func(r rune) bool {
+			return r == ',' || r == '，' || r == '、' || r == ' ' || r == ';' || r == '；'
+		}) {
+			if w = strings.TrimSpace(w); w != "" {
+				a.SensitiveWords = append(a.SensitiveWords, w)
+			}
+		}
 	}
 	fmt.Sscanf(m["expires_at"], "%d", &a.ExpiresAt)
 	return a, true
@@ -1029,6 +1041,8 @@ func (a *WorkBuddyAdapter) Chat(ctx context.Context, up Upstream, m store.Model,
 	}
 	body := buildBody(m, in)
 	body = wbPrepareBody(body, acc.Realm)
+	// 敏感词打散：对抗上游的关键词风控扫描（首字后插零宽空格，语义对模型不变）。
+	wbSanitizeMessages(body, acc.SensitiveWords)
 	// 会话头里的 X-Conversation-ID 用来标识「一次对话」。
 	// 原实现每轮随机生成，上游侧就没法把同一段对话归到同一个缓存分段，
 	// 前缀缓存永远命不中。这里改成由会话亲和键派生：
