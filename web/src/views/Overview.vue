@@ -14,18 +14,27 @@ const loading = ref(true)
 const failed = ref(false)
 const lastUpdated = ref('')
 
-async function load(silent = false) {
+async function load(silent = false, full = true) {
   if (!silent) loading.value = true
   try {
-    const [overview, stats, provs, health] = await Promise.all([
-      api.getOverview(),
-      api.getStats(14),
-      api.listProviders(),
-      api.healthHistory({ limit: 1 }),
-    ])
+    // 轻量刷新（自动刷新 tick）只拉概览 + 健康巡检两个轻接口；
+    // 14 天用量聚合 getStats 与 providers 列表很重，只在 full 时拉，由定时器降频。
+    const overviewP = api.getOverview()
+    const healthP = api.healthHistory({ limit: 1 })
+    let statsP: ReturnType<typeof api.getStats> | null = null
+    let provsP: Promise<{ id: number; name: string; enabled: boolean }[]> | null = null
+    if (full) {
+      statsP = api.getStats(14)
+      provsP = api.listProviders()
+    }
+    const [overview, health] = await Promise.all([overviewP, healthP])
     data.value = overview
-    report.value = stats
-    buildUptime(pros(provs), health.uptime || {})
+    if (full && statsP && provsP) {
+      const [stats, provs] = await Promise.all([statsP, provsP])
+      report.value = stats
+      providersCache.value = pros(provs)
+    }
+    buildUptime(providersCache.value, health.uptime || {})
     lastUpdated.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
     failed.value = false
   } catch (e: any) {
@@ -51,6 +60,10 @@ interface UptimeRow {
 }
 
 const uptimeRows = ref<UptimeRow[]>([])
+
+// 渠道列表刷新频率远低于调用数据：全量加载时缓存一次，轻量刷新（自动刷新 tick）直接复用，
+// 避免每个 tick 都把整个 providers 列表再拉一遍。
+const providersCache = ref<{ id: number; name: string }[]>([])
 
 function pros(list: { id: number; name: string; enabled: boolean }[]) {
   return list.filter((p) => p.enabled)
@@ -89,14 +102,22 @@ function uptimeText(u: number): string {
 }
 
 let refreshTimer: number | null = null
+let refreshTick = 0
 
 // scheduleRefresh 按设置里的间隔静默刷新，0 表示关闭。
+// 轻量刷新每个 tick 都跑（概览+健康），但 14 天聚合统计约每 5 分钟才全量拉一次，
+// 避免高频 tick 反复打重查询。
 function scheduleRefresh() {
   if (refreshTimer !== null) window.clearInterval(refreshTimer)
   refreshTimer = null
+  refreshTick = 0
   const sec = prefs.autoRefreshSec
   if (sec > 0) {
-    refreshTimer = window.setInterval(() => load(true), sec * 1000)
+    const fullEvery = Math.max(1, Math.round(300 / sec))
+    refreshTimer = window.setInterval(() => {
+      refreshTick++
+      load(true, refreshTick % fullEvery === 0)
+    }, sec * 1000)
   }
 }
 

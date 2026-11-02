@@ -13,6 +13,21 @@ export default defineConfig({
   build: {
     outDir: '../internal/api/webdist',
     emptyOutDir: true,
+    target: 'es2020',
+    rollupOptions: {
+      output: {
+        // 把三方依赖拆成独立 vendor chunk：应用代码变动时，vue/vue-router 这类
+        // 稳定的运行时不跟着重新下载，命中缓存、首屏更快。
+        manualChunks(id: string) {
+          if (id.includes('node_modules')) {
+            if (/[\\/]node_modules[\\/](vue|vue-router|@vue|@vueuse|pinia)[\\/]/.test(id)) {
+              return 'vendor-vue'
+            }
+            return 'vendor'
+          }
+        },
+      },
+    },
   },
   server: {
     port: 5173,
