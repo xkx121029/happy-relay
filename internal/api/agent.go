@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"happy-relay/internal/relay"
 	"happy-relay/internal/store"
@@ -69,6 +70,8 @@ const agentSystemPromptBase = `你是「模型中转站」的站内管理智能�
 能用 settings 字段一次完成的设置变更，优先在最终 reply 里用 settings 字段声明，不必再调 save_settings 工具；
 删除与清空默认要先征得用户同意（见下方权限模式说明）；对「整合所有模型」类需求用 save_model 建聚合模型。
 所有面向用户的文字都用中文。
+
+工具结果若带 "_truncated": true 标记，表示只回灌了部分条目（共 M 条、实际返回 N 条），结果不完整：据此决策即可，不要臆测被省略的项；需要时换更精确的查询（如指定名称/筛选条件）再查一次，不要假设没看到的项不存在。
 
 【一体式接入流程】用户粘贴一个上游服务地址（URL，可能带 /v1 或只有域名）想接入时，走引导式配置，
 每步等用户回复再继续，一次只问一件事；最终 reply 可带 "ask" 字段渲染交互卡（用户点选/填写后作为普通消息回来，对话不中断）：
@@ -236,6 +239,12 @@ func (s *Server) agentCore(ctx context.Context, systemModel string, history []re
 			emitFn(step)
 		}
 	}
+	// 解析主模型上下文窗口：工具结果上限与输出 max_tokens 都按它自适应。
+	resultCap := agentResultDefaultRunes
+	if mSys, _, rerr := s.eng.ResolveAll(systemModel); rerr == nil {
+		resultCap = agentResultCap(mSys)
+	}
+
 	reply := ""
 	wroteTool := false      // 本轮请求是否真正执行过写入类工具（防「口头汇报成功但没动手」）
 	doneNudged := false     // 「声称成功」类纠偏只回灌一次，避免与只读任务的真实陈述死磕
@@ -381,7 +390,7 @@ func (s *Server) agentCore(ctx context.Context, systemModel string, history []re
 		resultJSON, _ := json.Marshal(map[string]any{
 			"ok":      step.OK,
 			"summary": step.Summary,
-			"result":  agentResultText(step),
+			"result":  agentResultText(step, resultCap),
 			"error":   step.Error,
 		})
 		history = append(history, relay.ChatMessage{
@@ -414,7 +423,7 @@ func (s *Server) agentChatSelfHeal(ctx context.Context, systemModel string, hist
 		in := &relay.ChatInput{
 			Model:    modelName,
 			Messages: msgs,
-			Options:  map[string]any{"temperature": 0.2},
+			Options:  map[string]any{"temperature": 0.2, "max_tokens": agentMaxTokens(m)},
 			Raw:      map[string]any{},
 		}
 		// 单轮主模型调用有独立上限：全局超时是给长流式请求用的（默认 600s），
@@ -505,11 +514,42 @@ func compactAgentHistory(history []relay.ChatMessage, keep int) []relay.ChatMess
 	return merged
 }
 
-// agentResultMaxRunes 是工具结果回灌给主模型的字符上限。
-// 原先是 20000，太小了：一次 list_logs(50) 带上请求/响应预览就轻松突破，
-// 模型拿到半截 JSON（数组在中途被砍断，语法都不完整），
-// 于是基于残缺数据下结论——这正是「agent 输出会被截断」的根因。
-const agentResultMaxRunes = 60000
+// agentResultDefaultRunes / agentResultCeilRunes 是工具结果回灌给主模型的字符（rune）上限。
+// 原先写死 60000，对大上下文模型太小（list_models/list_catalog 一多就砍），对小上下文模型又可能撑爆单次调用。
+// 现改为按主模型上下文窗口自适应（见 agentResultCap）：大窗口尽量给足，小窗口自动收口。
+const (
+	agentResultDefaultRunes = 60000  // 探不到上下文窗口时的兜底值
+	agentResultCeilRunes    = 200000 // 无论如何不超过这么多 rune，避免单条结果吃掉整段上下文
+)
+
+// agentResultCap 按主模型的有效上下文窗口给出工具结果上限：约取窗口的 75% 折算成 rune，
+// 给系统提示词 + 历史 + 输出留余量；窗口探不到时退回默认值。
+func agentResultCap(m store.Model) int {
+	if cl := m.EffectiveContextLength(); cl > 0 {
+		v := cl * 3 / 4
+		if v > agentResultCeilRunes {
+			v = agentResultCeilRunes
+		}
+		return v
+	}
+	return agentResultDefaultRunes
+}
+
+// agentMaxTokens 是主模型单轮输出的 token 上限。
+// 不显式设置时各家上游默认偏小（常见 1024~2048），agent 的最终回复或大段 markdown 会被截半，
+// 表现为「agent 输出被截断」。这里给足预算；小上下文模型按比例收口，避免超过其输出能力被上游拒绝。
+const agentOutTokensDefault = 8192
+
+func agentMaxTokens(m store.Model) int {
+	if cl := m.EffectiveContextLength(); cl > 0 && cl < agentOutTokensDefault*2 {
+		v := cl / 4
+		if v < 2048 {
+			v = 2048
+		}
+		return v
+	}
+	return agentOutTokensDefault
+}
 
 // agentResultText 组装回灌给主模型的工具结果文本：优先完整 Detail（各工具的
 // 全量 JSON），没有再用人类可读的 Summary。
@@ -517,29 +557,29 @@ const agentResultMaxRunes = 60000
 // 截断策略：**按结构截断**，不按字符硬砍。
 // 硬砍会把 JSON 数组砍成语法错误的一半，模型解析不了；
 // 按数组元素边界截断则能保留完整可解析的前 N 条，并显式告知还剩多少。
-func agentResultText(step agentStep) string {
+func agentResultText(step agentStep, maxRunes int) string {
 	text := strings.TrimSpace(step.Detail)
 	if text == "" {
 		text = step.Summary
 	}
 	r := []rune(text)
-	if len(r) <= agentResultMaxRunes {
+	if len(r) <= maxRunes {
 		return text
 	}
-	return truncateAgentResultJSON(text)
+	return truncateAgentResultJSON(text, maxRunes)
 }
 
 // truncateAgentResultJSON 按 JSON 数组的元素边界截断，保证结果仍是合法 JSON。
 // 不是数组时退回字符截断（但会补一句说明，避免模型误以为数据完整）。
-func truncateAgentResultJSON(text string) string {
-	const note = "结果过长已按条目截断：以下是前 N 条，共 M 条。需要更多请用更精确的查询条件或分页参数，不要基于不完整数据下结论。"
+func truncateAgentResultJSON(text string, maxRunes int) string {
+	const note = "结果过长已按条目截断：以下是前 N 条，共 M 条。需要更多请用更精确的查询条件（如指定名称/筛选），不要基于不完整数据下结论。"
 
 	var arr []json.RawMessage
 	if err := json.Unmarshal([]byte(text), &arr); err != nil {
-		// 不是 JSON 数组：退回字符截断。
+		// 不是 JSON 数组：退回字符截断（按 rune 计数，避免中文被按字节算短导致多砍）。
 		r := []rune(text)
-		if len(r) > agentResultMaxRunes {
-			return string(r[:agentResultMaxRunes]) + "\n…(" + note + ")"
+		if len(r) > maxRunes {
+			return string(r[:maxRunes]) + "\n…(" + note + ")"
 		}
 		return text
 	}
@@ -548,11 +588,13 @@ func truncateAgentResultJSON(text string) string {
 	kept := make([]json.RawMessage, 0, len(arr))
 	used := 2 // '[' + ']'
 	for _, item := range arr {
-		cost := len(item)
+		// 按 rune 计，与 maxRunes(rune) 口径一致；原先 len(item) 数的是字节，
+		// 中文结果每条被多算 2~3 倍体积，循环会提前 break → 数组被砍掉更多条目。
+		cost := utf8.RuneCount(item)
 		if len(kept) > 0 {
 			cost++ // 逗号
 		}
-		if used+cost > agentResultMaxRunes {
+		if used+cost > maxRunes {
 			break
 		}
 		kept = append(kept, item)

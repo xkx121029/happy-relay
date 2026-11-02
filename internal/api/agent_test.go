@@ -284,7 +284,7 @@ func TestProbeModelIDsFromHistory(t *testing.T) {
 // 模型看到的是解析不了的半截数据，只能瞎猜。这正是「输出被截断」的根因。
 func TestAgentResultTextKeepsJSONValid(t *testing.T) {
 	// 造一个足够长的 JSON 数组
-	// 条数与内容都要够大，确保原始 JSON 明显超过 agentResultMaxRunes
+	// 条数与内容都要够大，确保原始 JSON 明显超过 agentResultDefaultRunes
 	items := make([]map[string]any, 0, 400)
 	for i := 0; i < 400; i++ {
 		items = append(items, map[string]any{
@@ -295,7 +295,7 @@ func TestAgentResultTextKeepsJSONValid(t *testing.T) {
 	b, _ := json.Marshal(items)
 	step := agentStep{Detail: string(b), Summary: "300 条"}
 
-	out := agentResultText(step)
+	out := agentResultText(step, agentResultDefaultRunes)
 	var arr []map[string]any
 	if err := json.Unmarshal([]byte(out), &arr); err != nil {
 		t.Fatalf("截断后的结果不是合法 JSON：%v（前 200 字：%s）", err, truncateStr(out, 200))
@@ -317,7 +317,7 @@ func TestAgentResultTextKeepsJSONValid(t *testing.T) {
 // TestAgentResultTextShortNotTruncated 短结果原样返回，不加任何东西。
 func TestAgentResultTextShortNotTruncated(t *testing.T) {
 	step := agentStep{Detail: `[{"a":1}]`, Summary: "s"}
-	if got := agentResultText(step); got != `[{"a":1}]` {
+	if got := agentResultText(step, agentResultDefaultRunes); got != `[{"a":1}]` {
 		t.Fatalf("短结果被改动了：%q", got)
 	}
 }
@@ -326,8 +326,8 @@ func TestAgentResultTextShortNotTruncated(t *testing.T) {
 func TestAgentResultTextNonArrayFallback(t *testing.T) {
 	long := strings.Repeat("很长的文本", 20000)
 	step := agentStep{Detail: long, Summary: "s"}
-	out := agentResultText(step)
-	if len([]rune(out)) > agentResultMaxRunes+200 {
+	out := agentResultText(step, agentResultDefaultRunes)
+	if len([]rune(out)) > agentResultDefaultRunes+200 {
 		t.Fatalf("非数组结果没被截断：%d", len([]rune(out)))
 	}
 	if !strings.Contains(out, "截断") {
