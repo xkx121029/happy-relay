@@ -59,11 +59,8 @@ type Server struct {
 	// 分配太多号、重新形成小同源群体。只约束池子自动分配的账号，手工填的代理不算。
 	wbProxyMaxAccounts int
 
-	// pushMu 保护下面三个推送增强状态（push.go）。
+	// pushMu 保护下面推送增强状态（push.go）。
 	pushMu sync.Mutex
-	// creditTier 记录每个 workbuddy 渠道最近一次积分预警档位（0=未预警，1/2/3=20%/10%/5%），
-	// 积分回升后归零，避免同一档位反复推送。
-	creditTier map[int64]int
 	// errSeen 是已见过的错误签名集合（新错误类型播报用），带插入顺序用于容量淘汰。
 	errSeen     map[string]struct{}
 	errSeenKeys []string

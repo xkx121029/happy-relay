@@ -409,8 +409,6 @@ func (s *Server) wbFetchCredits() map[int64]wbCreditEntry {
 	s.wbCred.byID = out
 	s.wbCred.at = time.Now()
 	s.wbCred.mu.Unlock()
-	// 积分预警：跌破 20%/10%/5% 各推一次（push.go）。
-	s.wbCreditAlertCheck(out)
 	// 注入引擎：余额高的账号优先接流量（仅对纯 workbuddy 模型生效）。
 	credits := map[int64]int64{}
 	for id, e := range out {
