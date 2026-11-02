@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import NavIcon from './NavIcon.vue'
 import { cycleTheme, panelTitle, prefs, themeLabel, toast } from '../store'
@@ -56,8 +56,6 @@ const TAB_PATHS = ['/', '/agent', '/playground', '/providers', '/models']
 const tabs = computed(() => TAB_PATHS.map((p) => allItems.find((i) => i.path === p)).filter(Boolean) as NavItem[])
 const moreItems = computed(() => allItems.filter((i) => !TAB_PATHS.includes(i.path)))
 
-const current = computed(() => allItems.find((i) => i.path === route.path) || allItems[0])
-
 const moreOpen = ref(false)
 
 function go(path: string) {
@@ -87,16 +85,6 @@ onUnmounted(() => {
 function toggleTheme() {
   toast(`主题已切换为「${themeLabel(cycleTheme())}」`, 'info')
 }
-
-// 页面滚动后给顶栏加投影，让悬浮的 sticky 顶栏与内容分层
-const scrolled = ref(false)
-function onScroll() {
-  scrolled.value = (window.scrollY || document.documentElement.scrollTop) > 4
-}
-onMounted(() => {
-  window.addEventListener('scroll', onScroll, { passive: true })
-})
-onUnmounted(() => window.removeEventListener('scroll', onScroll))
 </script>
 
 <template>
@@ -123,24 +111,21 @@ onUnmounted(() => window.removeEventListener('scroll', onScroll))
         </template>
       </nav>
       <div class="sidebar-foot">
-        <div>Happy Relay</div>
+        <div class="foot-line">
+          <span>Happy Relay</span>
+          <button
+            class="btn btn-sm btn-ghost theme-btn"
+            :title="'切换主题（当前：' + themeLabel(prefs.theme) + '）'"
+            @click="toggleTheme"
+          >
+            {{ themeLabel(prefs.theme) }}
+          </button>
+        </div>
         <div>自用模型中转站</div>
       </div>
     </aside>
 
     <div class="main">
-      <header class="topbar" :class="{ scrolled }">
-        <h1>{{ current.label }}</h1>
-        <span class="sub">{{ current.desc }}</span>
-        <div class="spacer" />
-        <button
-          class="btn btn-sm btn-ghost"
-          :title="'切换主题（当前：' + themeLabel(prefs.theme) + '）'"
-          @click="toggleTheme"
-        >
-          {{ themeLabel(prefs.theme) }}
-        </button>
-      </header>
       <main class="content">
         <slot />
       </main>
@@ -189,7 +174,10 @@ onUnmounted(() => window.removeEventListener('scroll', onScroll))
               <span>{{ item.label }}</span>
             </button>
           </div>
-          <button class="btn btn-block" style="margin-top: 14px" @click="moreOpen = false">
+          <button class="btn btn-block" style="margin-top: 14px" @click="toggleTheme">
+            切换主题（{{ themeLabel(prefs.theme) }}）
+          </button>
+          <button class="btn btn-block" style="margin-top: 8px" @click="moreOpen = false">
             关闭
           </button>
         </div>
