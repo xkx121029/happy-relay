@@ -137,6 +137,12 @@ func (s *Server) notifyAlert(scope, title, detail string) {
 	if !s.alertEnabled() {
 		return
 	}
+	// 客户端主动断开 / 放弃连接时，上游请求会被取消，错误统一是 "context canceled"。
+	// 这是正常生命周期事件（通常是客户端自身 55~60s 超时先断开、上游太慢），不是上游故障，
+	// 不计入「新错误类型」、不推告警，避免误报刷屏。详见 docs/API.md。
+	if strings.Contains(detail, "context canceled") {
+		return
+	}
 	// 新错误签名：与去抖闸门独立，第一次见到就推（noteNewError 内部去重）。
 	if s.noteNewError(scope, detail) {
 		n := s.alertNotifier()
