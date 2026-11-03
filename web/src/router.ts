@@ -11,6 +11,7 @@ const routes = [
   { path: '/catalog', name: 'catalog', component: () => import('./views/Catalog.vue') },
   { path: '/models', name: 'models', component: () => import('./views/Models.vue') },
   { path: '/proxies', name: 'proxies', component: () => import('./views/Proxies.vue') },
+  { path: '/egress-proxies', name: 'egress-proxies', component: () => import('./views/EgressProxy.vue') },
   { path: '/builtin', name: 'builtin', component: () => import('./views/Builtin.vue') },
   { path: '/keys', name: 'keys', component: () => import('./views/Keys.vue') },
   { path: '/tasks', name: 'tasks', component: () => import('./views/Tasks.vue') },
