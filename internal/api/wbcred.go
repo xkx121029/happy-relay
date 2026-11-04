@@ -399,8 +399,12 @@ func (s *Server) ImportWBCredentialFile(path, name string) (wbCredImportResult, 
 //     顺手把出口换掉既突兀又危险——那个代理可能是用户手工指定的；
 //   - 没有：挑一个。新号让它的第一个请求就走独立出口，
 //     老号则相当于把漏配的号纳入自动管理。
-func wbShouldPickProxy(existingProxy string) bool {
-	return strings.TrimSpace(existingProxy) == ""
+func wbShouldPickProxy(p store.Provider) bool {
+	// 用户明确要求强制直连：绝不自动分配出口代理。
+	if strings.TrimSpace(p.Meta["proxy_mode"]) == "direct" {
+		return false
+	}
+	return strings.TrimSpace(p.Meta["proxy"]) == ""
 }
 
 // importWBCredential 是导入主流程：
@@ -424,7 +428,7 @@ func (s *Server) importWBCredential(ctx context.Context, req wbCredImportRequest
 	//    挑选必须赶在「拉模型目录 / 查积分」之前——这个号第一次露面就该只有一个出口，
 	//    不能「验证走本机 IP、之后聊天走代理」。
 	var pickedPoolID int64
-	if wbShouldPickProxy(p.Meta["proxy"]) {
+	if wbShouldPickProxy(p) {
 		if e, ok := s.wbPickProxy(); ok {
 			cred.Proxy = e.Spec
 			pickedPoolID = e.ID

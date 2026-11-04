@@ -252,6 +252,23 @@ async function saveProxy() {
   }
 }
 
+// 切换「强制直连」：direct=不走任何代理，auto=交回系统自动管理出口。
+async function toggleForceDirect() {
+  if (!detail.value) return
+  const next: 'auto' | 'direct' = detail.value.proxy.mode === 'direct' ? 'auto' : 'direct'
+  busy.value = true
+  try {
+    await api.wbSetProxyMode(detail.value.account.provider_id, next)
+    toast(next === 'direct' ? '已设为强制直连（不走出口代理）' : '已交回系统自动管理出口')
+    probe.value = null
+    await Promise.all([load(), loadDetail()])
+  } catch (e: any) {
+    toast(e.message || '操作失败', 'error')
+  } finally {
+    busy.value = false
+  }
+}
+
 // ---------- 出口代理池 ----------
 
 const pool = ref<WbProxyEntry[]>([])
@@ -952,9 +969,27 @@ async function submitAdd() {
                   <span class="badge" :class="detail.proxy.on ? (detail.proxy.scheme === 'socks5' ? 'ok' : 'brand') : ''">
                     {{ detail.proxy.on ? `代理 · ${detail.proxy.scheme}` : '直连（服务器本机 IP）' }}
                   </span>
+                  <span v-if="detail.proxy.mode === 'direct'" class="badge brand" title="此渠道已显式要求强制直连，系统绝不自动分配代理">强制直连</span>
                   <code v-if="detail.proxy.on" class="mono">{{ detail.proxy.masked }}</code>
                   <span v-if="detail.proxy.on && detail.account.proxy_pool_id" class="badge" title="由代理池自动分配，代理失效时会自动换">池内分配</span>
                   <span v-else-if="detail.proxy.on" class="badge" title="这个地址是手工填的，系统不会擅自改动">手工指定</span>
+                </div>
+                <div class="row" style="gap: 10px; margin-top: 10px; align-items: center; flex-wrap: wrap">
+                  <button
+                    class="btn btn-sm"
+                    :class="detail.proxy.mode === 'direct' ? 'btn-primary' : ''"
+                    :disabled="busy"
+                    @click="toggleForceDirect"
+                  >
+                    {{ detail.proxy.mode === 'direct' ? '✓ 强制直连中' : '设为强制直连' }}
+                  </button>
+                  <span class="dim" style="font-size: 11.5px">
+                    {{
+                      detail.proxy.mode === 'direct'
+                        ? '此渠道永远不会被自动分配出口代理，所有请求走服务器本机 IP'
+                        : '开启后不走代理池，系统也不会给它自动分配代理'
+                    }}
+                  </span>
                 </div>
                 <div class="hint" style="margin-top: 8px; max-width: 520px">
                   账号级风控看的就是出口 IP。同一批号若都从服务器同一个 IP 出去，很容易被判定为同源；
@@ -965,7 +1000,7 @@ async function submitAdd() {
                 <button class="btn btn-sm" :disabled="probing" @click="probeEgress">
                   {{ probing ? '探测中…' : '测试连通' }}
                 </button>
-                <button class="btn btn-sm btn-ghost" :disabled="busy" @click="assignProxy">
+                <button class="btn btn-sm btn-ghost" :disabled="busy || detail.proxy.mode === 'direct'" @click="assignProxy">
                   从池里重新分配
                 </button>
               </div>

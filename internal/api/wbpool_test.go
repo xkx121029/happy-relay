@@ -284,20 +284,48 @@ func TestWBProxyPoolHandler(t *testing.T) {
 	}
 }
 
-// TestWBShouldPickProxy：只有「没有代理」的号才从池子里挑。
-// 老号已有代理时一律不碰——那个代理可能是手工指定的。
+// TestWBShouldPickProxy：只有「没有代理」且未强制直连的号才从池子里挑。
+// 老号已有代理时一律不碰——那个代理可能是手工指定的；proxy_mode=direct 也表示不要自动分配。
 func TestWBShouldPickProxy(t *testing.T) {
 	cases := []struct {
-		existing string
-		want     bool
+		meta map[string]string
+		want bool
 	}{
-		{"", true},                 // 没有代理：挑（新号 / 漏配的老号都走这条）
-		{"socks5://x:1080", false}, // 已有代理：绝不碰（可能是手工指定的）
-		{"   ", true},              // 空白串视同没有
+		{nil, true},                                           // 没有代理：挑
+		{map[string]string{"proxy": "socks5://x:1080"}, false}, // 已有代理：不碰
+		{map[string]string{"proxy": "   "}, true},               // 空白串视同没有
+		{map[string]string{"proxy_mode": "direct"}, false},     // 强制直连：不挑
+		{map[string]string{"proxy": "", "proxy_mode": "direct"}, false}, // 强制直连即便空也不挑
 	}
 	for _, c := range cases {
-		if got := wbShouldPickProxy(c.existing); got != c.want {
-			t.Errorf("wbShouldPickProxy(%q) = %v，期望 %v", c.existing, got, c.want)
+		p := store.Provider{Meta: c.meta}
+		if got := wbShouldPickProxy(p); got != c.want {
+			t.Errorf("wbShouldPickProxy(%v) = %v，期望 %v", c.meta, got, c.want)
 		}
+	}
+}
+
+// TestWBAssignRespectsForcedDirect：proxy_mode=direct 的渠道，即便池子健康也绝不自动分配代理，
+// 显式分配与巡检 reconcile 都不会给它塞代理（用户要的就是「这条号死活不走代理」）。
+func TestWBAssignRespectsForcedDirect(t *testing.T) {
+	s := newTestServer(t)
+	_, _, _ = s.st.AddProxy("socks5://a:1080", "") // 健康可用的池内代理
+	p := wbPoolAccount(t, s, "wb-direct", map[string]string{"proxy_mode": "direct"})
+
+	// 1) 显式分配应被拒绝，且不写入任何代理/Meta。
+	spec, poolID, ok := s.wbAssignProxy(p)
+	if ok || spec != "" || poolID != 0 {
+		t.Fatalf("强制直连渠道不应被分配到代理，实际 spec=%q poolID=%d ok=%v", spec, poolID, ok)
+	}
+	fresh, _ := s.st.GetProvider(p.ID)
+	if fresh.Meta["proxy"] != "" || fresh.Meta["proxy_pool_id"] != "" {
+		t.Fatalf("强制直连渠道不应写入代理/Meta，实际 %+v", fresh.Meta)
+	}
+
+	// 2) 巡检 reconcile 后依然不应出现代理。
+	s.wbProxyReconcile()
+	fresh, _ = s.st.GetProvider(p.ID)
+	if fresh.Meta["proxy"] != "" || fresh.Meta["proxy_pool_id"] != "" {
+		t.Fatalf("reconcile 后强制直连渠道仍不应有代理，实际 %+v", fresh.Meta)
 	}
 }

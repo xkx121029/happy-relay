@@ -245,7 +245,7 @@ export interface WbAccountDetail {
     token_expire_at: number
     has_refresh: boolean
   }
-  proxy: { on: boolean; masked: string; host: string; scheme: string }
+  proxy: { on: boolean; masked: string; host: string; scheme: string; mode?: string }
   heartbeat: {
     on: boolean
     next?: string
@@ -1180,6 +1180,9 @@ export const api = {
       proxy,
       clear: !proxy.trim(),
     }),
+  /** 切换出口策略：mode="direct" 强制直连（系统永不自动分配代理），mode="auto" 交回系统自动管理 */
+  wbSetProxyMode: (id: number, mode: 'auto' | 'direct') =>
+    post<{ status: string; mode: string; on: boolean }>(`/api/providers/${id}/wb-proxy`, { mode }),
   /** 用该账号当前的出口（代理或直连）打一次上游，验证链路是否通 */
   wbProxyProbe: (id: number) =>
     post<WbEgressProbe>(`/api/providers/${id}/wb-proxy-probe`, {}),

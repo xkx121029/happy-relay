@@ -293,6 +293,10 @@ func (s *Server) wbFirstUnderCap(avail []store.WBProxyEntry) (store.WBProxyEntry
 // 只在账号「没有代理」或「代理已不可用」时调用；已配了可用代理的账号不会被
 // 强行换出口（频繁换出口本身就是异常特征）。
 func (s *Server) wbAssignProxy(p store.Provider) (spec string, poolID int64, ok bool) {
+	// 强制直连的渠道不分配代理（用户显式选择，系统不擅自改）。
+	if strings.TrimSpace(p.Meta["proxy_mode"]) == "direct" {
+		return "", 0, false
+	}
 	cur := strings.TrimSpace(p.Meta["proxy"])
 	if cur != "" && s.wbProxyUsable(cur) {
 		return "", 0, false // 已有可用代理，不折腾
@@ -447,6 +451,10 @@ func (s *Server) wbProxyReconcile() {
 		switch {
 		case cur == "" && poolID == 0:
 			// 没有代理也没分配过：池子非空就发一个（新导入的号走这条）。
+			// 但用户明确要求强制直连的渠道，绝不自动分配。
+			if strings.TrimSpace(p.Meta["proxy_mode"]) == "direct" {
+				continue
+			}
 			if len(avail) > 0 {
 				if spec, _, ok := s.wbAssignProxy(p); ok {
 					s.wbLogActivity(p, store.WBActProxy, true, "", "",

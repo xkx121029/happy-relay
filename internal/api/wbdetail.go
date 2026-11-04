@@ -48,6 +48,9 @@ type wbAccountDetail struct {
 		Masked string `json:"masked"`
 		Host   string `json:"host"`
 		Scheme string `json:"scheme"`
+		// Mode 是出口策略："" / "auto"（默认，空代理会被池子自动分配）或
+		// "direct"（用户明确要求强制直连，系统绝不自动分配代理）。
+		Mode string `json:"mode"`
 	} `json:"proxy"`
 
 	// Heartbeat 是保活消息的开关与统计。
@@ -148,7 +151,11 @@ func (s *Server) handleWBAccountDetail(w http.ResponseWriter, r *http.Request) {
 
 	// ---- 代理 ----
 	raw := strings.TrimSpace(p.Meta["proxy"])
-	out.Proxy.On = raw != ""
+	mode := strings.TrimSpace(p.Meta["proxy_mode"])
+	out.Proxy.Mode = mode
+	// 强制直连（proxy_mode=direct）时即便没有代理，也不算「开着代理」；
+	// 但要在 UI 上和「自动管理（空代理会被池子分配）」区分开。
+	out.Proxy.On = raw != "" && mode != "direct"
 	if p.WBAuth != nil {
 		out.Proxy.Masked = p.WBAuth.Proxy
 	}
@@ -265,9 +272,49 @@ func (s *Server) handleWBProxy(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Proxy string `json:"proxy"`
 		Clear bool   `json:"clear"`
+		// Mode 是出口策略切换，与 proxy/clear 互斥：
+		//   "direct" → 强制直连（清掉代理与池指针，系统永不自动分配）
+		//   "auto"   → 交回系统自动管理（删掉 proxy_mode，空代理会被池子分配）
+		Mode string `json:"mode"`
 	}
 	if err := decodeBody(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request_error", "参数解析失败："+err.Error())
+		return
+	}
+
+	mode := strings.TrimSpace(req.Mode)
+
+	// 模式切换优先于 proxy/clear：这是「强制直连 / 交回自动」的显式表态。
+	if mode != "" {
+		if mode != "direct" && mode != "auto" {
+			writeErr(w, http.StatusBadRequest, "invalid_request_error", "mode 只能是 direct 或 auto")
+			return
+		}
+		old := strings.TrimSpace(p.Meta["proxy_mode"])
+		if err := s.wbPatchMeta(p, func(m map[string]string) {
+			if mode == "direct" {
+				m["proxy_mode"] = "direct"
+				delete(m, "proxy")
+				delete(m, "proxy_pool_id")
+			} else { // auto：不动 proxy，交由巡检按池子状态自动管理
+				delete(m, "proxy_mode")
+			}
+		}); err != nil {
+			writeErr(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		if old != mode {
+			msg := "交回系统自动管理出口代理"
+			if mode == "direct" {
+				msg = "改为强制直连（不走出口代理）"
+			}
+			s.wbLogActivity(p, store.WBActProxy, true, "", "", msg, 0, "")
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status": "ok",
+			"mode":   mode,
+			"on":     mode == "direct",
+		})
 		return
 	}
 
@@ -294,9 +341,12 @@ func (s *Server) handleWBProxy(w http.ResponseWriter, r *http.Request) {
 	if err := s.wbPatchMeta(p, func(m map[string]string) {
 		if raw == "" {
 			delete(m, "proxy")
+			delete(m, "proxy_pool_id")
 			return
 		}
 		m["proxy"] = raw
+		delete(m, "proxy_pool_id") // 手工指定代理不再挂池指针，避免被池子状态覆盖
+		delete(m, "proxy_mode")    // 手工代理不算强制直连
 	}); err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal_error", err.Error())
 		return
