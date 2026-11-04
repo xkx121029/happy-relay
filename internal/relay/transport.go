@@ -71,7 +71,7 @@ func PooledTransport() *http.Transport {
 
 var (
 	proxyMu    sync.RWMutex
-	proxyTrans = map[string]*http.Transport{} // 代理地址 → Transport（同代理共用一个池）
+	proxyTrans = map[string]http.RoundTripper{} // 代理地址 → Transport（同代理共用一个池）
 	proxyCli   = map[string]*http.Client{}
 )
 
@@ -90,7 +90,7 @@ func ProxySpec(raw string) string {
 
 // TransportForProxy 返回指定代理的 Transport；proxy 为空时复用全局共享池。
 // 同一代理地址的所有渠道共用一个连接池（省握手），不同代理之间完全隔离。
-func TransportForProxy(proxy string) *http.Transport {
+func TransportForProxy(proxy string) http.RoundTripper {
 	spec := ProxySpec(proxy)
 	if spec == "" {
 		return PooledTransport()
@@ -114,11 +114,19 @@ func TransportForProxy(proxy string) *http.Transport {
 
 // newProxyTransport 按代理协议构造 Transport。解析失败时退回全局池并记日志，
 // 避免一个填错的代理把整个渠道打成不可用（可在面板看到告警）。
-func newProxyTransport(spec string) *http.Transport {
+func newProxyTransport(spec string) http.RoundTripper {
 	u, err := url.Parse(spec)
 	if err != nil || u.Host == "" {
 		log.Printf("WARN: [proxy] 代理地址无法解析，已退回直连：%q（%v）", spec, err)
 		return PooledTransport()
+	}
+	sc := strings.ToLower(u.Scheme)
+	if strings.HasPrefix(sc, "fwd") {
+		realScheme := "https"
+		if strings.HasPrefix(sc, "fwd+http") && !strings.HasPrefix(sc, "fwd+https") {
+			realScheme = "http"
+		}
+		return newForwardTransport(realScheme + "://" + u.Host)
 	}
 	base := &http.Transport{
 		DialContext: (&net.Dialer{
@@ -234,6 +242,9 @@ func ProxySchemeLabel(raw string) string {
 	if sc == "socks5h" {
 		return "socks5" // 对使用者而言是同一个东西
 	}
+	if strings.HasPrefix(sc, "fwd") {
+		return "fwd"
+	}
 	return sc
 }
 
@@ -276,15 +287,18 @@ func ValidateProxySpec(raw string) error {
 	if err != nil {
 		return fmt.Errorf("代理地址无法解析：%v", err)
 	}
-	switch strings.ToLower(u.Scheme) {
-	case "http", "https", "socks5", "socks5h", "socks":
+	sc := strings.ToLower(u.Scheme)
+	switch {
+	case sc == "http", sc == "https", sc == "socks5", sc == "socks5h", sc == "socks":
+	case strings.HasPrefix(sc, "fwd"):
+		// fwd / fwd+http / fwd+https：中继前向代理出网，用 /p/ 路径转发，无需端口。
 	default:
-		return fmt.Errorf("不支持的代理协议 %q（只支持 http / https / socks5）", u.Scheme)
+		return fmt.Errorf("不支持的代理协议 %q（只支持 http / https / socks5 / fwd）", u.Scheme)
 	}
 	if u.Hostname() == "" {
 		return fmt.Errorf("代理地址缺少主机名")
 	}
-	if u.Port() == "" && !strings.HasPrefix(strings.ToLower(u.Scheme), "socks") {
+	if u.Port() == "" && !strings.HasPrefix(sc, "socks") && !strings.HasPrefix(sc, "fwd") {
 		return fmt.Errorf("代理地址缺少端口（应形如 http://1.2.3.4:8080）")
 	}
 	if p := u.Port(); p != "" {
@@ -334,6 +348,116 @@ func IsProxyError(err error) bool {
 	return false
 }
 
+// ---------- 中继前向代理出网（fwd://） ----------
+
+// IsForwardEgress 判断 spec 是否为「中继前向代理出网」模式：fwd://host（或 fwd+http://、fwd+https://）。
+//
+// 与标准 CONNECT 代理的区别：前向代理（/p/）要求把「完整目标 URL」写进请求路径，
+// 而不是用 CONNECT 建隧道。详见 newForwardTransport。
+func IsForwardEgress(spec string) bool {
+	s := strings.TrimSpace(spec)
+	if i := strings.Index(s, "://"); i >= 0 {
+		return strings.HasPrefix(strings.ToLower(s[:i]), "fwd")
+	}
+	return false
+}
+
+// ForwardBase 从 fwd 类 spec 取出转发基址（含协议前缀），例如 fwd://h → https://h。
+func ForwardBase(spec string) string {
+	s := strings.TrimSpace(spec)
+	s = strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(s, "fwd+https://"), "fwd+http://"), "fwd://")
+	s = strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(s, "FWD+HTTPS://"), "FWD+HTTP://"), "FWD://")
+	if i := strings.Index(s, "/"); i >= 0 {
+		s = s[:i]
+	}
+	scheme := "https"
+	if strings.HasPrefix(strings.ToLower(spec), "fwd+http") && !strings.HasPrefix(strings.ToLower(spec), "fwd+https") {
+		scheme = "http"
+	}
+	return scheme + "://" + strings.Trim(s, "/")
+}
+
+// forwardRewrite 把目标 URL 改写成「前向代理」形态：<base>/p/<target>。
+func forwardRewrite(base, target string) string {
+	t := target
+	if !strings.HasPrefix(t, "http://") && !strings.HasPrefix(t, "https://") {
+		t = "https://" + t
+	}
+	return strings.TrimRight(base, "/") + "/p/" + t
+}
+
+// forwardRoundTripper 在转发前把请求 URL 改写成「前向代理」形态（<base>/p/<target>），
+// 方法 / 请求体 / 鉴权头原样保留；内层仍是标准 Transport，负责真正的拨号与 TLS。
+type forwardRoundTripper struct {
+	inner http.RoundTripper
+	base  string
+}
+
+func (f *forwardRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	rewritten, err := url.Parse(forwardRewrite(f.base, req.URL.String()))
+	if err != nil {
+		return nil, err
+	}
+	cp := req.Clone(req.Context())
+	cp.URL = rewritten
+	cp.Host = rewritten.Host
+	return f.inner.RoundTrip(cp)
+}
+
+// newForwardTransport 构造「中继前向代理出网」的 Transport。
+//
+// 把发往 https://upstream/path 的请求改写成 https://<base>/p/https://upstream/path，
+// 方法 / 请求体 / 鉴权头原样保留。这样 WB 的 access_token 会随请求透传到真实上游
+// （经由这台第三方中继转发），实现「换出网 IP」。拨号失败包上 errProxyDial，使上游把
+// 前向代理故障当成「代理问题」隔离并切换。
+func newForwardTransport(base string) http.RoundTripper {
+	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	inner := &http.Transport{
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			c, err := dialer.DialContext(ctx, network, address)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", errProxyDial, err)
+			}
+			return c, nil
+		},
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       120 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 0,
+	}
+	return &forwardRoundTripper{inner: inner, base: base}
+}
+
+// probeForward 探测「中继前向代理出网」是否可达。
+//
+// 没法像标准代理那样直接打上游 account 端点（目标 URL 是写进 /p/ 路径的，且中继
+// 可能带白名单），这里只验证「中继 /p/ 端点有响应」：任何 HTTP 状态码都算可达
+// （含 404——那通常是目标不在白名单，不是中继挂了），只有连不上（超时/拒绝）才算失败。
+// 真正的端到端可用性以 WB 账号实际调用为准。
+func probeForward(ctx context.Context, spec string) EgressProbe {
+	out := EgressProbe{Via: "fwd"}
+	start := time.Now()
+	client := &http.Client{Transport: newForwardTransport(ForwardBase(spec)), Timeout: 12 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.example.com/", nil)
+	if err != nil {
+		out.Error = err.Error()
+		return out
+	}
+	resp, err := client.Do(req)
+	out.LatencyMS = time.Since(start).Milliseconds()
+	if err != nil {
+		out.Error = "连不上：" + err.Error()
+		return out
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	out.Status = resp.StatusCode
+	out.OK = true // 中继有响应即视为可达；目标白名单问题不在此判。
+	return out
+}
+
 // ProbeProxy 只探测一个代理本身通不通（不带任何账号上下文）。
 //
 // 判据与 ProbeEgress 一致：打上游 account 端点，拿到 401/2xx 就算通。
@@ -341,6 +465,9 @@ func IsProxyError(err error) bool {
 // 「这个出口还能不能用」，与「某个账号有没有被限」无关。
 func ProbeProxy(ctx context.Context, proxy string) EgressProbe {
 	spec := ProxySpec(proxy)
+	if IsForwardEgress(spec) {
+		return probeForward(ctx, spec)
+	}
 	out := EgressProbe{Via: ProxySchemeLabel(spec)}
 	if spec == "" {
 		out.OK = true

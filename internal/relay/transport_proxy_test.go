@@ -49,7 +49,7 @@ func TestTransportForProxyIsolatesAndCaches(t *testing.T) {
 	if a1 == PooledTransport() || b == PooledTransport() {
 		t.Fatalf("配了代理就不该退回全局直连池")
 	}
-	if a1.Proxy == nil {
+	if tr, ok := a1.(*http.Transport); !ok || tr.Proxy == nil {
 		t.Fatalf("HTTP 代理应将 Proxy 函数挂到 Transport 上")
 	}
 }
