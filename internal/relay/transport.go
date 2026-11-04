@@ -404,27 +404,65 @@ func (f *forwardRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	return f.inner.RoundTrip(cp)
 }
 
+// dialPreferV4 包裹一个 net.Dialer，优先用 IPv4 建连，IPv4 全失败再退回 IPv6。
+//
+// 动机：容器里 hosts 同时解析出 A/AAAA（如 Cloudflare 前置的中继），而 IPv6 链路常因
+// PMTUD 黑洞把较大的 TLS ClientHello 丢光，导致握手卡死、触发 TLS handshake timeout；
+// 同环境的 wget（musl，默认 IPv4 优先）却能正常连通。这里让 Go 走和 wget 一样的
+// IPv4 优先路径，避免 IPv6 握手挂死。串行回退而非并行竞速，逻辑更简单、行为可预期。
+func dialPreferV4(d *net.Dialer) func(ctx context.Context, network, address string) (net.Conn, error) {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return d.DialContext(ctx, network, address)
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil || len(ips) == 0 {
+			return d.DialContext(ctx, network, address)
+		}
+		// 第一轮只试 IPv4，第二轮再试 IPv6（顺序保证 IPv4 优先）。
+		var firstErr error
+		for round := 0; round < 2; round++ {
+			for _, a := range ips {
+				isV4 := a.IP.To4() != nil
+				if isV4 != (round == 0) {
+					continue
+				}
+				nw := "tcp4"
+				if !isV4 {
+					nw = "tcp6"
+				}
+				c, err := d.DialContext(ctx, nw, net.JoinHostPort(a.IP.String(), port))
+				if err == nil {
+					return c, nil
+				}
+				if firstErr == nil {
+					firstErr = err
+				}
+			}
+		}
+		if firstErr == nil {
+			firstErr = errors.New("no address to dial")
+		}
+		return nil, fmt.Errorf("%w: %v", errProxyDial, firstErr)
+	}
+}
+
 // newForwardTransport 构造「中继前向代理出网」的 Transport。
 //
 // 把发往 https://upstream/path 的请求改写成 https://<base>/p/https://upstream/path，
 // 方法 / 请求体 / 鉴权头原样保留。这样 WB 的 access_token 会随请求透传到真实上游
 // （经由这台第三方中继转发），实现「换出网 IP」。拨号失败包上 errProxyDial，使上游把
-// 前向代理故障当成「代理问题」隔离并切换。
+// 前向代理故障当成「代理问题」隔离并切换。拨号优先 IPv4（见 dialPreferV4）。
 func newForwardTransport(base string) http.RoundTripper {
 	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 	inner := &http.Transport{
-		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			c, err := dialer.DialContext(ctx, network, address)
-			if err != nil {
-				return nil, fmt.Errorf("%w: %v", errProxyDial, err)
-			}
-			return c, nil
-		},
+		DialContext: dialPreferV4(dialer),
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          64,
 		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       120 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
 		ExpectContinueTimeout: 0,
 	}
 	return &forwardRoundTripper{inner: inner, base: base}
@@ -439,7 +477,7 @@ func newForwardTransport(base string) http.RoundTripper {
 func probeForward(ctx context.Context, spec string) EgressProbe {
 	out := EgressProbe{Via: "fwd"}
 	start := time.Now()
-	client := &http.Client{Transport: newForwardTransport(ForwardBase(spec)), Timeout: 12 * time.Second}
+	client := &http.Client{Transport: newForwardTransport(ForwardBase(spec)), Timeout: 20 * time.Second}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.example.com/", nil)
 	if err != nil {
 		out.Error = err.Error()
