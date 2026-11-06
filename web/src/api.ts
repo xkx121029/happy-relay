@@ -803,6 +803,11 @@ export interface RuntimeOptions {
   backup_auto_hour: number
   backup_auto_keep: number
 
+  // ---- 无人值守：WorkBuddy 模型库自动更新 ----
+  wb_catalog_auto: boolean
+  /** 刷新间隔（小时，1-168） */
+  wb_catalog_interval_h: number
+
   // ---- 无人值守：负载再平衡 ----
   /** off | prefer_fast | prefer_healthy */
   balance_mode: string
@@ -1411,6 +1416,12 @@ export const api = {
   deleteCatalog: (id: number) => del<{ ok: boolean }>(`/api/catalog/${id}`),
   importCatalog: (body: { provider_id: number; models: Partial<CatalogModel>[] }) =>
     post<{ created: number; updated: number }>('/api/catalog/import', body),
+  /** 立即重拉全部 WorkBuddy 渠道的官方模型目录（后台也会按设置定时自动刷新） */
+  wbCatalogRefresh: () =>
+    post<{ ok: boolean; providers: number; failed: number; changed: number }>(
+      '/api/catalog/wb-refresh',
+      {},
+    ),
 
   // 秘钥
   listKeys: () => request<APIKey[]>('/api/keys'),

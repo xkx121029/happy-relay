@@ -85,6 +85,9 @@ const form = reactive({
   backup_auto_enabled: false,
   backup_auto_hour: '',
   backup_auto_keep: '',
+  // ---- 无人值守：WorkBuddy 模型库自动更新 ----
+  wb_catalog_auto: true,
+  wb_catalog_interval_h: '',
   email_enabled: false,
   email_host: '',
   email_port: '',
@@ -226,6 +229,8 @@ const SECTION_KEYS: Record<SectionId, string[]> = {
     'backup_auto_enabled',
     'backup_auto_hour',
     'backup_auto_keep',
+    'wb_catalog_auto',
+    'wb_catalog_interval_h',
   ],
   backup: ['public_url'],
 }
@@ -342,6 +347,11 @@ async function load() {
     // ---- 无人值守：自动备份 ----
     form.backup_auto_hour = s.backup_auto_hour || ''
     form.backup_auto_keep = s.backup_auto_keep || ''
+    // ---- 无人值守：WorkBuddy 模型库自动更新 ----
+    form.wb_catalog_interval_h = s.wb_catalog_interval_h || ''
+    form.wb_catalog_auto = s.wb_catalog_auto
+      ? s.wb_catalog_auto !== 'off'
+      : (effective.value?.wb_catalog_auto ?? true)
     form.backup_auto_enabled = s.backup_auto_enabled
       ? s.backup_auto_enabled !== 'off'
       : (effective.value?.backup_auto_enabled ?? false)
@@ -616,6 +626,9 @@ async function save() {
       backup_auto_enabled: form.backup_auto_enabled ? 'on' : 'off',
       backup_auto_hour: numStr(form.backup_auto_hour),
       backup_auto_keep: numStr(form.backup_auto_keep),
+      // ---- 无人值守：WorkBuddy 模型库自动更新 ----
+      wb_catalog_auto: form.wb_catalog_auto ? 'on' : 'off',
+      wb_catalog_interval_h: numStr(form.wb_catalog_interval_h),
 
       // ---- 通知渠道 ----
       email_enabled: form.email_enabled ? 'on' : 'off',
@@ -1577,6 +1590,36 @@ const checkSummary = computed(() => {
               :placeholder="'默认 ' + def('health_keep')"
             />
             <div class="hint">超出上限的老记录会被自动裁剪，避免数据库膨胀。</div>
+          </div>
+
+          <div class="subhead">WorkBuddy 模型库自动更新</div>
+          <div class="field">
+            <label>
+              定时刷新官方模型目录
+              <span v-if="inherited('wb_catalog_auto')" class="tag-default" title="未单独配置，当前状态来自服务端默认值">默认</span>
+            </label>
+            <label class="switch">
+              <input v-model="form.wb_catalog_auto" type="checkbox" />
+              <span class="track" />
+              <span>{{ form.wb_catalog_auto ? '已开启' : '已关闭' }}</span>
+            </label>
+            <div class="hint">
+              逐个 WorkBuddy 渠道重拉官方目录，只增/更新候选清单，不删手工登记的条目、也不自动建对外模型。
+              官方上新模型后就能在「模型 → WB 聚合建模」里直接选到。
+            </div>
+          </div>
+          <div class="field" style="margin-bottom: 0">
+            <label>刷新间隔（小时）</label>
+            <input
+              v-model="form.wb_catalog_interval_h"
+              class="input"
+              type="number"
+              min="1"
+              max="168"
+              :disabled="!form.wb_catalog_auto"
+              :placeholder="'默认 ' + def('wb_catalog_interval_h')"
+            />
+            <div class="hint">1~168 小时，默认 6。账号之间随机错峰，避免一批号同一秒打上游。</div>
           </div>
 
           <div class="subhead">日报与异常预警</div>

@@ -951,6 +951,28 @@ function toggleWBAggAllModels(on: boolean) {
   previewWBAgg()
 }
 
+// 立即重拉官方目录，并让新上架的模型马上出现在候选里（保留已勾选的项）。
+const wbCatalogRefreshing = ref(false)
+async function refreshWBCatalog() {
+  wbCatalogRefreshing.value = true
+  try {
+    const res = await api.wbCatalogRefresh()
+    toast(
+      `模型库已刷新：${res.providers} 个渠道成功、新增/更新 ${res.changed} 条` +
+        (res.failed ? `，${res.failed} 个渠道失败` : ''),
+    )
+    const o = await api.wbAggregateOptions()
+    wbAggOptions.value = o
+    wbAggModels.value = wbAggModels.value.filter((id) => o.models.some((m) => m.model_id === id))
+    wbAggProviders.value = wbAggProviders.value.filter((id) => o.providers.some((p) => p.id === id))
+    await previewWBAgg()
+  } catch (e: any) {
+    toast(e.message || '刷新模型库失败', 'error')
+  } finally {
+    wbCatalogRefreshing.value = false
+  }
+}
+
 // ---------- 一键连通测试 ----------
 // 走调试台入口对模型发一条最小请求，验证「对外模型 → 上游 → 密钥」整条链路，
 // 并回显实际命中的渠道与耗时。仅支持 chat（image 会真实出图、花钱，留去调试台试）。
@@ -2134,6 +2156,13 @@ async function runBenchAll() {
 
       <template #footer>
         <span class="muted" style="font-size: 12.5px">组合上限 1000 条；上游模型名按原样传给上游</span>
+        <button
+          class="btn btn-sm"
+          :disabled="wbCatalogRefreshing || wbAggLoading || wbAggApplying"
+          @click="refreshWBCatalog"
+        >
+          {{ wbCatalogRefreshing ? '刷新中…' : '刷新模型库' }}
+        </button>
         <button class="btn" @click="wbAggOpen = false">关闭</button>
         <button
           class="btn btn-primary"

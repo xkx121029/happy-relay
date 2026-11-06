@@ -86,6 +86,14 @@ const (
 	SettingBackupHour = "backup_auto_hour"    // 自动备份时刻（0-23，本地时间）
 	SettingBackupKeep = "backup_auto_keep"    // 保留最近多少份自动备份文件
 
+	// ---- 无人值守：WorkBuddy 模型库自动更新 ----
+
+	// SettingWBCatalogAuto 定时从官方目录刷新 WorkBuddy 模型库（只增/更新候选清单，
+	// 不动对外模型），让「聚合建模」能选到官方新上架的模型。
+	SettingWBCatalogAuto = "wb_catalog_auto"
+	// SettingWBCatalogInterval 是刷新间隔（小时，1-168）。
+	SettingWBCatalogInterval = "wb_catalog_interval_h"
+
 	// ---- 无人值守：负载再平衡 ----
 
 	SettingBalanceMode = "balance_mode" // off | prefer_fast | prefer_healthy
@@ -191,6 +199,14 @@ type Options struct {
 	BackupHour int  `json:"backup_auto_hour"`
 	BackupKeep int  `json:"backup_auto_keep"`
 
+	// ---- 无人值守：WorkBuddy 模型库自动更新 ----
+
+	// WBCatalogAuto 为真时定时从官方目录刷新每个 WorkBuddy 渠道的模型库。
+	// 官方会不定期上新模型，不刷新的话「聚合建模」里永远选不到新条目。
+	WBCatalogAuto bool `json:"wb_catalog_auto"`
+	// WBCatalogIntervalH 是刷新间隔（小时，1-168）。
+	WBCatalogIntervalH int `json:"wb_catalog_interval_h"`
+
 	// ---- 无人值守：负载再平衡 ----
 
 	// BalanceMode 决定多上游/多渠道的排序依据：
@@ -259,6 +275,11 @@ func (s *Server) defaultOptions() Options {
 		BackupHour: 3,
 		BackupKeep: 7,
 
+		// WorkBuddy 模型库默认开启自动更新：官方上新模型后 6 小时内就能在
+		// 「聚合建模」里选到，不需要手动去每个渠道点「拉取模型」。
+		WBCatalogAuto:      true,
+		WBCatalogIntervalH: 6,
+
 		BalanceMode: relay.BalancePreferHealthy,
 		BalanceBad:  70,
 
@@ -305,6 +326,9 @@ func (s *Server) loadOptions() *Options {
 		BackupAuto: settingBool(s.st, SettingBackupAuto, def.BackupAuto),
 		BackupHour: settingInt(s.st, SettingBackupHour, def.BackupHour, 0, 23),
 		BackupKeep: settingInt(s.st, SettingBackupKeep, def.BackupKeep, 1, 365),
+
+		WBCatalogAuto:      settingBool(s.st, SettingWBCatalogAuto, def.WBCatalogAuto),
+		WBCatalogIntervalH: settingInt(s.st, SettingWBCatalogInterval, def.WBCatalogIntervalH, 1, 168),
 
 		BalanceMode: settingEnum(s.st, SettingBalanceMode, def.BalanceMode,
 			[]string{relay.BalanceOff, relay.BalancePreferFast, relay.BalancePreferHealthy}),

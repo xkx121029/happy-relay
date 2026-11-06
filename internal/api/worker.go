@@ -25,6 +25,8 @@ func (s *Server) StartBackground(ctx context.Context) {
 	go s.backupLoop(ctx)
 	// workbuddy 令牌自动续期：定期主动轮换 refresh token，避免闲置后凭据悄悄作废。
 	go s.wbTokenRenewLoop(ctx)
+	// workbuddy 模型库自动更新：定时重拉官方目录，让聚合建模能选到新上架的模型。
+	go s.wbCatalogRefreshLoop(ctx)
 	// workbuddy 渠道每日自动签到（北京时区按天判定，失败自动重试）。
 	go s.wbCheckinLoop(ctx)
 	// TRAE 账号每日自动签到（独立体系，共用错峰与流水）。

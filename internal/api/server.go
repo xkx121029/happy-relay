@@ -231,6 +231,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/catalog/{id}", s.handleCatalogSave)
 	mux.HandleFunc("DELETE /api/catalog/{id}", s.handleCatalogDelete)
 	mux.HandleFunc("POST /api/catalog/import", s.handleCatalogImport)
+	// 立即刷新全部 WorkBuddy 渠道的模型库（后台也会按设置定时自动刷新）。
+	mux.HandleFunc("POST /api/catalog/wb-refresh", s.handleWBCatalogRefresh)
 
 	// 免费模型自动识别：实时探测上游 /v1/models，挑出每日限量免费模型。
 	mux.HandleFunc("GET /api/free", s.handleFreeModels)

@@ -53,6 +53,7 @@ func (s *Server) registerOpenRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /open/v1/catalog", s.openCatalogSave)
 	mux.HandleFunc("POST /open/v1/catalog/import", s.openCatalogImport)
 	mux.HandleFunc("POST /open/v1/catalog/discover", s.openCatalogDiscover)
+	mux.HandleFunc("POST /open/v1/catalog/wb-refresh", s.handleWBCatalogRefresh)
 	mux.HandleFunc("GET /open/v1/catalog/{id}", s.openCatalogGet)
 	mux.HandleFunc("PUT /open/v1/catalog/{id}", s.openCatalogSave)
 	mux.HandleFunc("DELETE /open/v1/catalog/{id}", s.openCatalogDelete)
