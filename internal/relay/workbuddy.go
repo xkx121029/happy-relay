@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"errors"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -47,13 +47,21 @@ const (
 	wbBaseGlobal  = "https://www.workbuddy.ai"
 	wbOriginCN    = "https://www.codebuddy.cn"
 	wbOriginGLB   = "https://www.workbuddy.ai"
-	wbClientVer   = "5.5.4"  // 桌面端版本段（UA 的 WorkBuddy/<ver>）
+	wbClientVer   = "5.5.4"   // 桌面端版本段（UA 的 WorkBuddy/<ver>）
 	wbCLIVer      = "2.137.1" // UA 的 CLI/<ver> 段
 	wbChatPath    = "/v2/chat/completions"
 	wbRefreshPath = "/v2/plugin/auth/token/refresh"
 
 	// 令牌临期阈值：剩余寿命不足 5 分钟就先刷新，避免请求中途掉线。
 	wbRefreshWithin = 5 * time.Minute
+
+	// 授权失效标记：refresh token 被服务端作废后，凭本地凭据再怎么刷也刷不回来，
+	// 必须重新走网页 CLI 授权。打上标记后所有刷新路径直接短路，避免每个后台任务
+	// 每轮都拿废令牌去撞 401（日志刷屏 + 给上游送多余的风控信号）。
+	// 授权成功（wbAuthPoll）时会清掉，自动续期随即恢复。
+	MetaWBAuthInvalid    = "auth_invalid"        // "1" = 凭据已作废，需重新授权
+	MetaWBAuthInvalidAt  = "auth_invalid_at"     // RFC3339，判定时间
+	MetaWBAuthInvalidWhy = "auth_invalid_reason" // 上游原文，面板/告警回显用
 )
 
 // wbRealmBase 按 realm 返回官方上游 base（login/模型目录/chat 共用）。
@@ -66,9 +74,9 @@ func wbRealmBase(realm string) string {
 
 // WBBase / WBOrigin / WBResolveRealm / WBCommonHeaders 是导出包装，
 // 供 api 层的授权 handler 与模型导入复用同一套协议常量。
-func WBBase(realm string) string          { return wbRealmBase(realm) }
-func WBOrigin(realm string) string        { return wbRealmOrigin(realm) }
-func WBResolveRealm(explicit, domain string) string { return wbResolveRealm(explicit, domain) }
+func WBBase(realm string) string                          { return wbRealmBase(realm) }
+func WBOrigin(realm string) string                        { return wbRealmOrigin(realm) }
+func WBResolveRealm(explicit, domain string) string       { return wbResolveRealm(explicit, domain) }
 func WBCommonHeaders(realm, uid string) map[string]string { return wbCommonHeaders(realm, uid) }
 
 // TruncateText 截断长文本（api 层错误透传用）。
@@ -201,6 +209,21 @@ func isUnauthorized(err error) bool {
 
 // WBIsUnauthorized 是 isUnauthorized 的导出版本，供 api 层判断上游 401。
 func WBIsUnauthorized(err error) bool { return isUnauthorized(err) }
+
+// WBIsRefreshRevoked 判断刷新失败是否属于「refresh token 已被作废/过期」这类
+// 确定性失败——本地凭据已经救不回来，只能重新走网页 CLI 授权。
+// 它与网络抖动 / 5xx 严格区分：后者要留着下轮重试，绝不能把渠道判成需重新授权。
+// 匹配上游原文（含 invalid_grant / refresh token revoked 等）与包装后的错误消息。
+func WBIsRefreshRevoked(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "invalid_grant") ||
+		strings.Contains(s, "refresh token revoked") ||
+		strings.Contains(s, "refresh token expired") ||
+		strings.Contains(s, "refresh_token_invalid")
+}
 
 // wbStableID 按 uid+用途派生稳定设备/会话标识（36 hex）：官方桌面端
 // 「每账号一台固定虚拟设备」语义，防多号被按设备指纹缺失风控。
@@ -690,6 +713,14 @@ var wbRefreshMu sync.Mutex
 // force=true 时忽略 exp 临近判断、始终尝试用 refresh token 换新令牌——
 // 用于上游返回 401（令牌被服务端作废/轮换，但本地 JWT exp 仍显示有效）时的自愈重试。
 func WBEnsureToken(ctx context.Context, st *store.Store, p store.Provider, force bool) (wbAccount, error) {
+	// 已判定凭据作废的渠道直接短路：不再拿废 refresh token 去撞上游，
+	// 也避免每个后台任务每轮都重复报同一条 401。
+	if p.Meta[MetaWBAuthInvalid] == "1" {
+		return wbAccount{}, &UpstreamError{
+			StatusCode: http.StatusUnauthorized,
+			Message:    "该 workbuddy 渠道的 refresh token 已作废，请在渠道面板重新完成网页 CLI 授权",
+		}
+	}
 	acc, ok := wbAccountFromMeta(p)
 	if !ok {
 		return wbAccount{}, &UpstreamError{
@@ -708,12 +739,24 @@ func WBEnsureToken(ctx context.Context, st *store.Store, p store.Provider, force
 	// 临期/强制刷新。刷新是渠道级操作，串行化避免并发双刷。
 	wbRefreshMu.Lock()
 	defer wbRefreshMu.Unlock()
-	// 双检：等锁期间可能别人已刷过，重读最新渠道。强制刷新不走这个短路——
-	// 强制场景是「令牌刚被上游拒了」，必须真去刷，不该被旧快照拦下来。
-	if st != nil && !force {
-		if fresh, err := st.GetProvider(p.ID); err == nil {
-			if fa, ok := wbAccountFromMeta(fresh); ok && !fa.wbNeedsRefresh(wbRefreshWithin) {
-				return fa, nil
+	// 等锁期间别人可能已经刷过。上游是轮换刷新（rotate）：旧 refresh token
+	// 用过一次即作废，所以这里必须重读库里的最新快照——否则拿着自己进场时那份
+	// 旧凭据再去刷，必然撞 invalid_grant: refresh token revoked，把本来好好的
+	// 渠道误判成「授权失效」。强制刷新同样要走这一步，不能跳过。
+	if st != nil {
+		if latest, err := st.GetProvider(p.ID); err == nil {
+			if fa, ok := wbAccountFromMeta(latest); ok {
+				// 非强制：别人已刷过且新令牌不临期，直接复用。
+				if !force && !fa.wbNeedsRefresh(wbRefreshWithin) {
+					return fa, nil
+				}
+				// 强制：库里的 access_token 已不是进场时那份 → 并发方刚换发成功，
+				// 直接用新的，别再拿旧 refresh token 做二次刷新。
+				if force && fa.AccessToken != acc.AccessToken {
+					return fa, nil
+				}
+				acc = fa
+				p = latest // 基于最新渠道落库，别覆盖期间的其它配置改动
 			}
 		}
 	}
@@ -723,15 +766,22 @@ func WBEnsureToken(ctx context.Context, st *store.Store, p store.Provider, force
 	refreshed, err := wbRefreshToken(ctx, base, acc)
 	if err != nil {
 		log.Printf("WARN: [workbuddy] token refresh failed: %v", err)
-		// 强制刷新（令牌刚被上游拒过）失败：本地换发已无意义，直接判死让调用方提示重新授权。
 		// 非强制刷新失败且旧令牌还没真过期：再给旧令牌一次机会（可能只是刷新端点抖动）。
-		if force || time.Now().Unix() >= acc.ExpiresAt {
+		if !force && time.Now().Unix() < acc.ExpiresAt {
+			return acc, nil
+		}
+		// 确定性作废：判 401，让调用方提示重新授权。
+		if WBIsRefreshRevoked(err) {
 			return wbAccount{}, &UpstreamError{
 				StatusCode: http.StatusUnauthorized,
-				Message:    "workbuddy 令牌刷新失败，请在渠道面板重新完成网页 CLI 授权：" + err.Error(),
+				Message:    "workbuddy refresh token 已作废，请在渠道面板重新完成网页 CLI 授权：" + err.Error(),
 			}
 		}
-		return acc, nil
+		// 网络抖动 / 5xx 属可重试故障，别把渠道误判成「需重新授权」。
+		return wbAccount{}, &UpstreamError{
+			StatusCode: http.StatusBadGateway,
+			Message:    "workbuddy 令牌刷新失败（可重试）：" + err.Error(),
+		}
 	}
 	acc.AccessToken = refreshed.AccessToken
 	if refreshed.RefreshToken != "" {
@@ -916,7 +966,7 @@ func WBToday() string {
 const (
 	wbResourcePathV2   = "/v2/billing/meter/get-user-resource" // cn 现状 / global 回落
 	wbResourcePathNoV2 = "/billing/meter/get-user-resource"    // global 首选（国际版无 /v2 前缀）
-	wbPackageEndLayout = "2006-01-02 15:04:05"                  // 上游套餐到期时间格式（墙钟 UTC+8）
+	wbPackageEndLayout = "2006-01-02 15:04:05"                 // 上游套餐到期时间格式（墙钟 UTC+8）
 )
 
 // wbResourcePaths 按 realm 返回余额端点候选：global 先无 /v2 再 /v2；cn 单路径 /v2。

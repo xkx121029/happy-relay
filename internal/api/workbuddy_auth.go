@@ -135,6 +135,10 @@ func (s *Server) wbAuthPoll(ctx context.Context, p store.Provider) (*wbAuthPollR
 	delete(p.Meta, "state")
 	delete(p.Meta, "auth_url")
 	delete(p.Meta, "login_state")
+	// 重新授权拿到全新 refresh token，解除「已作废」熔断，自动续期随即恢复。
+	delete(p.Meta, relay.MetaWBAuthInvalid)
+	delete(p.Meta, relay.MetaWBAuthInvalidAt)
+	delete(p.Meta, relay.MetaWBAuthInvalidWhy)
 	// 官方入口写入渠道：chat 路径自带 /v2，base 不再补版本段。
 	p.BaseURLs = []string{relay.WBBase(resolved)}
 	p.NoVersionPath = true
