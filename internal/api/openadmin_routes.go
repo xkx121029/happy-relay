@@ -67,6 +67,9 @@ func (s *Server) registerOpenRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /open/v1/models/batch", s.openModelBatch)
 	mux.HandleFunc("POST /open/v1/models/preset", s.openModelPreset)
 	mux.HandleFunc("POST /open/v1/models/aggregate", s.openModelsAggregate)
+	// WorkBuddy 渠道聚合建模（与面板共用同一套实现，鉴权由外层统一处理）。
+	mux.HandleFunc("GET /open/v1/models/wb-aggregate/options", s.handleWBAggregateOptions)
+	mux.HandleFunc("POST /open/v1/models/wb-aggregate", s.handleWBAggregate)
 	mux.HandleFunc("POST /open/v1/models/ai-create", s.openModelAICreate)
 	mux.HandleFunc("POST /open/v1/models/ai-create/commit", s.openModelAICreateCommit)
 	mux.HandleFunc("POST /open/v1/models/benchmark", s.openModelBenchmark)

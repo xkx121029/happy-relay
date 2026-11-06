@@ -121,6 +121,8 @@ func (s *Server) wbAuthPoll(ctx context.Context, p store.Provider) (*wbAuthPollR
 	if p.Meta == nil {
 		p.Meta = map[string]string{}
 	}
+	// 首次授权才触发自动接入；令牌作废后重新授权不算「新渠道」。
+	firstAuth := p.Meta["access_token"] == ""
 	p.Meta["access_token"] = tok.AccessToken
 	p.Meta["refresh_token"] = tok.RefreshToken
 	p.Meta["expires_at"] = fmt.Sprintf("%d", time.Now().Add(time.Duration(tok.ExpiresIn)*time.Second).Unix())
@@ -146,6 +148,13 @@ func (s *Server) wbAuthPoll(ctx context.Context, p store.Provider) (*wbAuthPollR
 		return nil, fmt.Errorf("保存授权结果失败：%w", err)
 	}
 	log.Printf("workbuddy 渠道「%s」授权成功：%s（%s）", p.Name, acct.Nickname, resolved)
+
+	// 新渠道首次授权：自动接到已有的纯 WorkBuddy 聚合模型上（纯追加、幂等）。
+	if firstAuth {
+		if _, _, e := s.wbAttachProviderToModels(p.ID); e != nil {
+			log.Printf("WARN: [workbuddy] 渠道「%s」自动接入聚合模型失败：%v", p.Name, e)
+		}
+	}
 
 	// 授权成功后立刻分配出口：这个号的第一次拉模型/第一次调用都用同一个 IP，
 	// 不留「验证走本机、之后走代理」的裂口。

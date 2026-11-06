@@ -239,6 +239,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/models", s.handleModelSave)
 	mux.HandleFunc("POST /api/models/preset", s.handleModelFromPreset)
 	mux.HandleFunc("POST /api/models/auto-aggregate", s.handleAutoAggregate)
+	// WorkBuddy 渠道聚合建模：N 个 WB 渠道 × M 个上游模型 → 一个对外模型。
+	mux.HandleFunc("GET /api/models/wb-aggregate/options", s.handleWBAggregateOptions)
+	mux.HandleFunc("POST /api/models/wb-aggregate", s.handleWBAggregate)
 	mux.HandleFunc("POST /api/models/ai-create", s.handleModelAICreate)
 	mux.HandleFunc("POST /api/agent/chat", s.handleAgentChat)
 	mux.HandleFunc("GET /api/stats/upstreams", s.handleUpstreamStats)

@@ -17,6 +17,9 @@ import {
   type TemplateSpec,
   type UpstreamStat,
   type VideoPreset,
+  type WBAggOptions,
+  type WBAggPlan,
+  type WBAggResult,
 } from '../api'
 import { confirmDialog, models, providers, state, toast } from '../store'
 import { capLabel, prettyJSON } from '../utils'
@@ -866,6 +869,88 @@ async function applyQuick() {
   }
 }
 
+// ---------- WorkBuddy 渠道聚合建模 ----------
+// 一个对外模型 = N 个 WB 渠道 × M 个上游模型；以后新渠道授权成功会自动接进来。
+const wbAggOpen = ref(false)
+const wbAggLoading = ref(false)
+const wbAggApplying = ref(false)
+const wbAggOptions = ref<WBAggOptions>({ providers: [], models: [] })
+const wbAggProviders = ref<number[]>([])
+const wbAggModels = ref<string[]>([])
+const wbAggName = ref('HY4')
+const wbAggPlan = ref<WBAggPlan | null>(null)
+const wbAggErr = ref('')
+
+async function openWBAgg() {
+  wbAggOpen.value = true
+  wbAggLoading.value = true
+  wbAggPlan.value = null
+  wbAggErr.value = ''
+  try {
+    const o = await api.wbAggregateOptions()
+    wbAggOptions.value = o
+    wbAggProviders.value = o.providers.filter((p) => p.enabled).map((p) => p.id)
+    // 默认勾「支持渠道数最多」的 4 个模型，正好对应常见的 4 个上游模型打通全部渠道。
+    wbAggModels.value = o.models.slice(0, 4).map((m) => m.model_id)
+    await previewWBAgg()
+  } catch (e: any) {
+    wbAggErr.value = e.message || '读取 WorkBuddy 渠道 / 模型库失败'
+  } finally {
+    wbAggLoading.value = false
+  }
+}
+
+function wbAggPayload(apply: boolean) {
+  return {
+    name: wbAggName.value.trim(),
+    provider_ids: wbAggProviders.value,
+    upstream_names: wbAggModels.value,
+    apply,
+  }
+}
+
+async function previewWBAgg() {
+  wbAggPlan.value = null
+  wbAggErr.value = ''
+  if (!wbAggName.value.trim() || !wbAggProviders.value.length || !wbAggModels.value.length) return
+  try {
+    wbAggPlan.value = (await api.wbAggregate(wbAggPayload(false))) as WBAggPlan
+  } catch (e: any) {
+    wbAggErr.value = e.message || '生成计划失败'
+  }
+}
+
+async function applyWBAgg() {
+  wbAggApplying.value = true
+  try {
+    const res = (await api.wbAggregate(wbAggPayload(true))) as WBAggResult
+    toast(
+      res.created
+        ? `已创建对外模型「${res.model.name}」，接入 ${res.added} 条上游`
+        : `已向「${res.model.name}」追加 ${res.added} 条上游`,
+    )
+    wbAggOpen.value = false
+    usableFilter.value = 'all'
+    await load()
+  } catch (e: any) {
+    toast(e.message || '聚合建模失败', 'error')
+  } finally {
+    wbAggApplying.value = false
+  }
+}
+
+function toggleWBAggAllProviders(on: boolean) {
+  wbAggProviders.value = on
+    ? wbAggOptions.value.providers.filter((p) => p.enabled).map((p) => p.id)
+    : []
+  previewWBAgg()
+}
+
+function toggleWBAggAllModels(on: boolean) {
+  wbAggModels.value = on ? wbAggOptions.value.models.map((m) => m.model_id) : []
+  previewWBAgg()
+}
+
 // ---------- 一键连通测试 ----------
 // 走调试台入口对模型发一条最小请求，验证「对外模型 → 上游 → 密钥」整条链路，
 // 并回显实际命中的渠道与耗时。仅支持 chat（image 会真实出图、花钱，留去调试台试）。
@@ -1097,6 +1182,13 @@ async function runBenchAll() {
         <RouterLink class="btn btn-sm" to="/builtin">内置模型</RouterLink>
         <button class="btn btn-sm" @click="openBench">智力测评</button>
         <button class="btn btn-sm" @click="openAggregate">多模态自动聚合</button>
+        <button
+          class="btn btn-ai btn-sm"
+          @click="openWBAgg"
+          title="选 WorkBuddy 渠道 × 上游模型，聚合成一个对外模型；新渠道授权成功后会自动接入"
+        >
+          WB 聚合建模
+        </button>
         <button class="btn btn-sm" @click="openProfile">上游画像</button>
         <button class="btn btn-ai btn-sm" @click="openQuick" title="按模型名自动识别厂商与同族上游，一键生成对外模型">
           快速建模
@@ -1943,6 +2035,112 @@ async function runBenchAll() {
         <button class="btn" @click="quickOpen = false">关闭</button>
         <button class="btn btn-primary" :disabled="quickBuilding || !quickModel.total" @click="applyQuick">
           {{ quickBuilding ? '生成中…' : `一键生成（${quickModel.total}）` }}
+        </button>
+      </template>
+    </Modal>
+
+    <!-- WorkBuddy 渠道聚合建模：N 渠道 × M 上游模型 → 一个对外模型 -->
+    <Modal
+      v-if="wbAggOpen"
+      wide
+      title="WorkBuddy 聚合建模"
+      subtitle="选若干 WorkBuddy 渠道 + 若干上游模型，笛卡尔积合成一个对外模型；调用这个模型名即可在所有渠道、所有上游之间故障转移。以后新渠道授权成功会自动接进来。"
+      @close="wbAggOpen = false"
+    >
+      <div v-if="wbAggLoading" class="card empty"><div class="big">正在读取渠道与模型库…</div></div>
+
+      <template v-else>
+        <div class="card" style="padding: 12px; margin-bottom: 12px">
+          <div class="field-label">对外模型名</div>
+          <input v-model="wbAggName" class="input code" placeholder="例如 HY4" @change="previewWBAgg" />
+          <div class="muted" style="font-size: 12px; margin-top: 6px">
+            同名模型已存在时只追加缺失的上游，原有模型、渠道、配置全部保留。
+          </div>
+        </div>
+
+        <div class="row" style="gap: 12px; align-items: flex-start; flex-wrap: wrap">
+          <div class="card" style="flex: 1; min-width: 260px; padding: 12px">
+            <div class="row" style="justify-content: space-between; margin-bottom: 8px">
+              <strong>WorkBuddy 渠道（{{ wbAggProviders.length }} / {{ wbAggOptions.providers.length }}）</strong>
+              <div class="row" style="gap: 6px">
+                <button class="btn btn-sm btn-ghost" @click="toggleWBAggAllProviders(true)">全选</button>
+                <button class="btn btn-sm btn-ghost" @click="toggleWBAggAllProviders(false)">清空</button>
+              </div>
+            </div>
+            <div style="max-height: 280px; overflow: auto">
+              <label
+                v-for="p in wbAggOptions.providers"
+                :key="p.id"
+                class="row"
+                :style="{
+                  gap: '8px', padding: '8px 10px', marginBottom: '6px', cursor: 'pointer',
+                  border: '1px solid ' + (wbAggProviders.includes(p.id) ? 'var(--accent)' : 'var(--border)'),
+                  borderRadius: 'var(--r-sm)', background: 'var(--surface-2)'
+                }"
+              >
+                <input v-model="wbAggProviders" type="checkbox" class="row-check" :value="p.id" @change="previewWBAgg" />
+                <span class="mono" style="flex: 1">{{ p.name }}</span>
+                <span class="badge" :class="p.authorized ? 'ok' : ''">{{ p.authorized ? '已授权' : '未授权' }}</span>
+                <span v-if="!p.enabled" class="badge">停用</span>
+              </label>
+              <div v-if="!wbAggOptions.providers.length" class="muted" style="font-size: 12px">还没有 WorkBuddy 渠道</div>
+            </div>
+          </div>
+
+          <div class="card" style="flex: 1; min-width: 260px; padding: 12px">
+            <div class="row" style="justify-content: space-between; margin-bottom: 8px">
+              <strong>上游模型（{{ wbAggModels.length }} / {{ wbAggOptions.models.length }}）</strong>
+              <div class="row" style="gap: 6px">
+                <button class="btn btn-sm btn-ghost" @click="toggleWBAggAllModels(true)">全选</button>
+                <button class="btn btn-sm btn-ghost" @click="toggleWBAggAllModels(false)">清空</button>
+              </div>
+            </div>
+            <div style="max-height: 280px; overflow: auto">
+              <label
+                v-for="mo in wbAggOptions.models"
+                :key="mo.model_id"
+                class="row"
+                :style="{
+                  gap: '8px', padding: '8px 10px', marginBottom: '6px', cursor: 'pointer',
+                  border: '1px solid ' + (wbAggModels.includes(mo.model_id) ? 'var(--accent)' : 'var(--border)'),
+                  borderRadius: 'var(--r-sm)', background: 'var(--surface-2)'
+                }"
+              >
+                <input v-model="wbAggModels" type="checkbox" class="row-check" :value="mo.model_id" @change="previewWBAgg" />
+                <span class="mono" style="flex: 1">{{ mo.model_id }}</span>
+                <span class="badge">{{ mo.providers }} 渠道</span>
+              </label>
+              <div v-if="!wbAggOptions.models.length" class="muted" style="font-size: 12px">
+                模型库为空：先给 WorkBuddy 渠道完成授权并拉取模型
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="padding: 12px; margin-top: 12px">
+          <div v-if="wbAggErr" class="badge danger">{{ wbAggErr }}</div>
+          <div v-else-if="wbAggPlan">
+            <strong class="mono">{{ wbAggPlan.name }}</strong>：
+            {{ wbAggPlan.providers.length }} 个渠道 × {{ wbAggPlan.upstream_names.length }} 个上游模型
+            → 新增 <strong>{{ wbAggPlan.inputs.length }}</strong> 条上游
+            <span v-if="wbAggPlan.exists" class="muted">
+              （原已有 {{ wbAggPlan.existing_count }} 条，合计 {{ wbAggPlan.total_count }} 条）
+            </span>
+            <span v-else class="muted">（新建模型，合计 {{ wbAggPlan.total_count }} 条）</span>
+          </div>
+          <div v-else class="muted">选好渠道和上游模型后即可应用</div>
+        </div>
+      </template>
+
+      <template #footer>
+        <span class="muted" style="font-size: 12.5px">组合上限 1000 条；上游模型名按原样传给上游</span>
+        <button class="btn" @click="wbAggOpen = false">关闭</button>
+        <button
+          class="btn btn-primary"
+          :disabled="wbAggLoading || wbAggApplying || !wbAggName.trim() || !wbAggProviders.length || !wbAggModels.length || !!wbAggErr"
+          @click="applyWBAgg"
+        >
+          {{ wbAggApplying ? '应用中…' : '应用聚合建模' }}
         </button>
       </template>
     </Modal>

@@ -436,6 +436,41 @@ export interface ModelInput {
   output_modalities?: string[]
 }
 
+/** WorkBuddy 聚合建模：可选渠道 */
+export interface WBAggProviderOpt {
+  id: number
+  name: string
+  enabled: boolean
+  authorized: boolean
+}
+/** WorkBuddy 聚合建模：可选上游模型（model_id 已按渠道归组） */
+export interface WBAggModelOpt {
+  model_id: string
+  capability: string
+  /** 有多少个 WorkBuddy 渠道的模型库里有它 */
+  providers: number
+}
+export interface WBAggOptions {
+  providers: WBAggProviderOpt[]
+  models: WBAggModelOpt[]
+}
+/** apply=false 时返回的计划：本次会新增哪些「渠道 × 上游模型」组合 */
+export interface WBAggPlan {
+  name: string
+  exists: boolean
+  providers: WBAggProviderOpt[]
+  upstream_names: string[]
+  inputs: ModelInput[]
+  existing_count: number
+  total_count: number
+}
+export interface WBAggResult {
+  ok: boolean
+  created: boolean
+  added: number
+  model: Model
+}
+
 /** 内置模型预设：选好渠道即开箱可用 */
 export interface ModelPreset {
   id: string
@@ -1400,6 +1435,16 @@ export const api = {
       '/api/models/auto-aggregate',
       body,
     ),
+  // WorkBuddy 渠道聚合建模：N 个 WB 渠道 × M 个上游模型 → 一个对外模型。
+  // apply=false 只出计划；同名模型已存在时纯追加，不覆盖原有上游。
+  wbAggregateOptions: () => request<WBAggOptions>('/api/models/wb-aggregate/options'),
+  wbAggregate: (body: {
+    name: string
+    provider_ids: number[]
+    upstream_names: string[]
+    capability?: string
+    apply?: boolean
+  }) => post<WBAggPlan | WBAggResult>('/api/models/wb-aggregate', body),
   // 自然语言建模：主 AI 把一句话转成模型配置草案（不落库）。
   // 注意：面板上的建模入口已换成「快速建模」（前端纯本地归组，零 token 消耗），
   // 这个接口保留给站内 agent 与 Open API(/open/v1/models/ai-create) 使用。

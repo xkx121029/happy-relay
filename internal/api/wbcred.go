@@ -462,6 +462,9 @@ func (s *Server) importWBCredential(ctx context.Context, req wbCredImportRequest
 	if p.Meta == nil {
 		p.Meta = map[string]string{}
 	}
+	// 记录「这是不是这个渠道第一次拿到令牌」：只有首次授权才触发
+	// 「自动接入已有纯 WorkBuddy 对外模型」，老号刷新令牌不该反复动模型。
+	firstAuth := p.Meta["access_token"] == ""
 	p.Meta["access_token"] = cred.AccessToken
 	if cred.RefreshToken != "" {
 		p.Meta["refresh_token"] = cred.RefreshToken
@@ -539,6 +542,13 @@ func (s *Server) importWBCredential(ctx context.Context, req wbCredImportRequest
 			saved.Name, cred.Nickname, cred.Realm, relay.MaskProxyForLog(saved.Meta["proxy"]))
 	} else {
 		log.Printf("workbuddy 渠道「%s」已通过凭据文件更新令牌：%s（%s）", saved.Name, cred.Nickname, cred.Realm)
+	}
+	// 新号首次拿到令牌：把渠道自动接到已有的纯 WorkBuddy 聚合模型上。
+	// 纯追加且幂等，原有模型 / 渠道 / 配置全部保留。
+	if firstAuth {
+		if _, _, e := s.wbAttachProviderToModels(saved.ID); e != nil {
+			log.Printf("WARN: [workbuddy] 渠道「%s」自动接入聚合模型失败：%v", saved.Name, e)
+		}
 	}
 
 	// 3) 落模型。目录为空（fetchErr）时只记警告，渠道仍可用（模型可稍后手拉）。
@@ -659,11 +669,11 @@ type wbCredBatchItem struct {
 
 // wbCredBatchResult 是批量导入的汇总。
 type wbCredBatchResult struct {
-	Status  string           `json:"status"`
-	Total   int              `json:"total"`
-	Created int              `json:"created"`
-	Updated int              `json:"updated"`
-	Failed  int              `json:"failed"`
+	Status  string            `json:"status"`
+	Total   int               `json:"total"`
+	Created int               `json:"created"`
+	Updated int               `json:"updated"`
+	Failed  int               `json:"failed"`
 	Items   []wbCredBatchItem `json:"items"`
 }
 
