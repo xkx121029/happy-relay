@@ -63,31 +63,63 @@ func isCJK(r rune) bool {
 	return false
 }
 
-// EstimateChatTokens 估算一次对话请求的输入 token 总量。
-// 除正文外，还会计入消息结构、图片、工具调用与工具定义的开销。
-func EstimateChatTokens(in *ChatInput) int {
+// messageTokens 估算单条消息的 token 开销：角色/分隔符 + 正文 + 思考 +
+// 图片 + 工具调用。裁剪循环按条累减，避免每删一条都把整段会话重扫一遍。
+func messageTokens(msg ChatMessage) int {
+	total := 4 // 每条消息的角色与分隔符开销
+	total += EstimateTokens(msg.Content)
+	total += EstimateTokens(msg.Reasoning)
+	for _, part := range msg.Parts {
+		if part.Type == "image" {
+			total += imageTokenCost(len(part.Data))
+		}
+	}
+	for _, tc := range msg.ToolCalls {
+		total += EstimateTokens(tc.Name) + EstimateTokens(tc.Arguments) + 8
+	}
+	return total
+}
+
+// fixedTokens 估算与消息列表无关、随请求整体透传的开销：tools 定义，
+// 以及 Options 里的其它对象/长字符串。典型是 response_format 的 json_schema，
+// 动辄上千 token，漏算会让容量规划明显偏乐观。
+// 数字 / 布尔等标量只占几个 token，忽略不计。
+func fixedTokens(in *ChatInput) int {
 	if in == nil {
 		return 0
 	}
 	total := 0
-	for _, msg := range in.Messages {
-		total += 4 // 每条消息的角色与分隔符开销
-		total += EstimateTokens(msg.Content)
-		total += EstimateTokens(msg.Reasoning)
-		for _, part := range msg.Parts {
-			if part.Type == "image" {
-				total += imageTokenCost(len(part.Data))
+	for k, v := range in.Options {
+		if k == "tools" {
+			if tools, ok := v.([]any); ok && len(tools) > 0 {
+				if b, err := json.Marshal(tools); err == nil {
+					total += EstimateTokens(string(b))
+				}
+			}
+			continue
+		}
+		switch x := v.(type) {
+		case string:
+			total += EstimateTokens(x)
+		case map[string]any, []any:
+			if b, err := json.Marshal(x); err == nil {
+				total += EstimateTokens(string(b))
 			}
 		}
-		for _, tc := range msg.ToolCalls {
-			total += EstimateTokens(tc.Name) + EstimateTokens(tc.Arguments) + 8
-		}
 	}
-	// tools 定义同样占用上下文，按 JSON 长度估算。
-	if tools, ok := in.Options["tools"].([]any); ok && len(tools) > 0 {
-		if b, err := json.Marshal(tools); err == nil {
-			total += EstimateTokens(string(b))
-		}
+	return total
+}
+
+// EstimateChatTokens 估算一次对话请求的输入 token 总量。
+// 结果恒等于「固定开销 + 各条消息开销之和」，因此裁剪时可以 O(1) 累减，
+// 不必每删一条消息就重新估算整个会话（旧实现在超长会话下是 O(n²)）。
+func EstimateChatTokens(in *ChatInput) int {
+	if in == nil {
+		return 0
+	}
+	total := fixedTokens(in)
+	for _, msg := range in.Messages {
+		total += messageTokens(msg)
 	}
 	return total
 }

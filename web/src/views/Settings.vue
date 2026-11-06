@@ -1466,10 +1466,10 @@ const checkSummary = computed(() => {
               <label>上下文超限策略</label>
               <select v-model="form.context_policy" class="select">
                 <option value="reject">直接报错（推荐）</option>
-                <option value="truncate">自动裁剪最早的历史</option>
+                <option value="truncate">自动裁剪历史 + 压缩超长输入</option>
                 <option value="off">不校验</option>
               </select>
-              <div class="hint">按估算输入长度与模型上下文窗口判断，估算值偏保守。</div>
+              <div class="hint">按估算输入长度与模型窗口判断。自动裁剪会把最早的历史按工具调用整组移除，必要时把超长单条压成「保留头尾、中段省略」；对所有上游协议生效。</div>
             </div>
             <div class="field">
               <label>上下文安全系数（%）</label>

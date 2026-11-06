@@ -1301,12 +1301,22 @@ func safeName(p store.Provider, fallback store.Provider) string {
 	return fallback.Name
 }
 
-// contextNote 在发生了上下文裁剪时给日志预览加前缀，便于排查「历史为何变短」。
+// contextNote 在发生了上下文裁剪/压缩时给日志预览加前缀，便于排查「历史为何变短」。
 func contextNote(plan relay.ContextPlan) string {
-	if plan.Applied && plan.Trimmed > 0 {
-		return fmt.Sprintf("[已裁剪 %d 条历史消息] ", plan.Trimmed)
+	if !plan.Applied {
+		return ""
 	}
-	return ""
+	var parts []string
+	if plan.Trimmed > 0 {
+		parts = append(parts, fmt.Sprintf("已裁剪 %d 条历史消息", plan.Trimmed))
+	}
+	if plan.Compressed {
+		parts = append(parts, fmt.Sprintf("已压缩 1 条超长消息（省略 %d 字符）", plan.CompressedChars))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "[" + strings.Join(parts, "，") + "] "
 }
 
 // firstProvider 取模型的默认渠道（绑定列表首个），用于日志兜底。
