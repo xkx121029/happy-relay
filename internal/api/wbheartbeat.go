@@ -283,7 +283,7 @@ func (s *Server) wbSendHeartbeat(ctx context.Context, p store.Provider) (relay.W
 		s.wbLogActivity(p, store.WBActHeartbeat, false, "", "", "", 0, wbErrorText(err))
 		return out, err
 	}
-	acc, err := relay.WBEnsureToken(ctx, s.st, p)
+	acc, err := relay.WBEnsureToken(ctx, s.st, p, false)
 	if err != nil {
 		_ = s.wbRecordHeartbeat(p, "", "", false, err)
 		s.wbLogActivity(p, store.WBActHeartbeat, false, model, "", "", 0, wbErrorText(err))
@@ -291,6 +291,15 @@ func (s *Server) wbSendHeartbeat(ctx context.Context, p store.Provider) (relay.W
 	}
 	prompt := wbPickHeartbeatPrompt(p.Meta[relay.MetaHeartbeatLastPrompt])
 	out, err = relay.WBHeartbeat(ctx, acc, model, prompt)
+	// 上游 401：令牌被服务端作废/轮换（JWT exp 仍有效）→ 强制刷新一次重试。
+	if err != nil && relay.WBIsUnauthorized(err) && acc.RefreshToken != "" {
+		if fresh, ferr := relay.WBEnsureToken(ctx, s.st, p, true); ferr == nil && fresh.AccessToken != acc.AccessToken {
+			acc = fresh
+			out, err = relay.WBHeartbeat(ctx, acc, model, prompt)
+		} else if ferr != nil {
+			err = ferr
+		}
+	}
 	// 代理不通要立刻处理：隔离这个出口并把这个号迁走，别等下一个巡检周期，
 	// 否则接下来每次心跳都撞同一面墙，还会把这个号的活动记录打得全是失败。
 	if err != nil && relay.IsProxyError(err) {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -188,6 +189,18 @@ func (a wbAccount) wbNeedsRefresh(within time.Duration) bool {
 	}
 	return time.Now().Add(within).Unix() >= a.ExpiresAt
 }
+
+// isUnauthorized 判断错误是否上游鉴权失败（401）——用于令牌被服务端作废时触发强刷重试。
+func isUnauthorized(err error) bool {
+	var ue *UpstreamError
+	if errors.As(err, &ue) {
+		return ue.StatusCode == http.StatusUnauthorized
+	}
+	return false
+}
+
+// WBIsUnauthorized 是 isUnauthorized 的导出版本，供 api 层判断上游 401。
+func WBIsUnauthorized(err error) bool { return isUnauthorized(err) }
 
 // wbStableID 按 uid+用途派生稳定设备/会话标识（36 hex）：官方桌面端
 // 「每账号一台固定虚拟设备」语义，防多号被按设备指纹缺失风控。
@@ -664,7 +677,7 @@ type WorkBuddyAdapter struct {
 
 // wbToken 确保令牌可用：临期先刷新（带落库），返回最新快照。
 func (a *WorkBuddyAdapter) wbToken(ctx context.Context, up Upstream) (wbAccount, error) {
-	return WBEnsureToken(ctx, a.st, up.Provider)
+	return WBEnsureToken(ctx, a.st, up.Provider, false)
 }
 
 // wbRefreshMu 串行化令牌刷新，防止并发请求各自触发一次刷新
@@ -674,7 +687,9 @@ var wbRefreshMu sync.Mutex
 // WBEnsureToken 确保渠道令牌可用：临期（<wbRefreshWithin）先调官方刷新端点换新令牌，
 // 刷新结果经 st 回写渠道 Meta；返回最新账号快照。供适配器出站与签到调度共用。
 // st 为 nil 时只刷新内存态不落库（测试用）。
-func WBEnsureToken(ctx context.Context, st *store.Store, p store.Provider) (wbAccount, error) {
+// force=true 时忽略 exp 临近判断、始终尝试用 refresh token 换新令牌——
+// 用于上游返回 401（令牌被服务端作废/轮换，但本地 JWT exp 仍显示有效）时的自愈重试。
+func WBEnsureToken(ctx context.Context, st *store.Store, p store.Provider, force bool) (wbAccount, error) {
 	acc, ok := wbAccountFromMeta(p)
 	if !ok {
 		return wbAccount{}, &UpstreamError{
@@ -682,14 +697,20 @@ func WBEnsureToken(ctx context.Context, st *store.Store, p store.Provider) (wbAc
 			Message:    "该 workbuddy 渠道还未完成网页 CLI 授权，请先在渠道面板完成官方登录",
 		}
 	}
-	if !acc.wbNeedsRefresh(wbRefreshWithin) || acc.RefreshToken == "" {
+	// 非强制：未临期或无刷新令牌就直接用现有令牌。
+	if !force && (!acc.wbNeedsRefresh(wbRefreshWithin) || acc.RefreshToken == "") {
 		return acc, nil
 	}
-	// 临期刷新。刷新是渠道级操作，串行化避免并发双刷。
+	// 强制但没刷新令牌：没法刷，原样返回交给上层判死。
+	if force && acc.RefreshToken == "" {
+		return acc, nil
+	}
+	// 临期/强制刷新。刷新是渠道级操作，串行化避免并发双刷。
 	wbRefreshMu.Lock()
 	defer wbRefreshMu.Unlock()
-	// 双检：等锁期间可能别人已刷过，重读最新渠道。
-	if st != nil {
+	// 双检：等锁期间可能别人已刷过，重读最新渠道。强制刷新不走这个短路——
+	// 强制场景是「令牌刚被上游拒了」，必须真去刷，不该被旧快照拦下来。
+	if st != nil && !force {
 		if fresh, err := st.GetProvider(p.ID); err == nil {
 			if fa, ok := wbAccountFromMeta(fresh); ok && !fa.wbNeedsRefresh(wbRefreshWithin) {
 				return fa, nil
@@ -701,15 +722,16 @@ func WBEnsureToken(ctx context.Context, st *store.Store, p store.Provider) (wbAc
 	base := Upstream{BaseURL: wbRealmBase(acc.Realm), Proxy: acc.Proxy}
 	refreshed, err := wbRefreshToken(ctx, base, acc)
 	if err != nil {
-		// 刷新失败不直接判死：旧令牌若还没真过期就再给它一次机会。
-		if time.Now().Unix() < acc.ExpiresAt {
-			log.Printf("WARN: [workbuddy] token refresh failed (keep old token): %v", err)
-			return acc, nil
+		log.Printf("WARN: [workbuddy] token refresh failed: %v", err)
+		// 强制刷新（令牌刚被上游拒过）失败：本地换发已无意义，直接判死让调用方提示重新授权。
+		// 非强制刷新失败且旧令牌还没真过期：再给旧令牌一次机会（可能只是刷新端点抖动）。
+		if force || time.Now().Unix() >= acc.ExpiresAt {
+			return wbAccount{}, &UpstreamError{
+				StatusCode: http.StatusUnauthorized,
+				Message:    "workbuddy 令牌刷新失败，请在渠道面板重新完成网页 CLI 授权：" + err.Error(),
+			}
 		}
-		return wbAccount{}, &UpstreamError{
-			StatusCode: http.StatusUnauthorized,
-			Message:    "workbuddy 令牌已过期且刷新失败，请重新完成网页 CLI 授权：" + err.Error(),
-		}
+		return acc, nil
 	}
 	acc.AccessToken = refreshed.AccessToken
 	if refreshed.RefreshToken != "" {
@@ -857,7 +879,9 @@ func WBCheckin(ctx context.Context, acc wbAccount) (already bool, err error) {
 			if wbLooksAlreadyCheckin(body) {
 				return true, nil
 			}
-			lastErr = fmt.Errorf("HTTP %d：%s", resp.StatusCode, truncate(body, 200))
+			// 用 UpstreamError 承载状态码，便于上层（如签到）识别 401 触发强制刷新重试。
+			msg := truncate(body, 200)
+			lastErr = &UpstreamError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("HTTP %d：%s", resp.StatusCode, msg), Body: msg}
 			if resp.StatusCode == http.StatusNotFound && i < len(wbCheckinPaths(acc.Realm))-1 {
 				continue
 			}
@@ -978,7 +1002,12 @@ func WBResource(ctx context.Context, acc wbAccount) (remain, used, size int64, p
 				lastErr = fmt.Errorf("HTTP %d：%s", resp.StatusCode, truncate(string(raw), 200))
 				continue
 			}
-			return 0, 0, 0, 0, fmt.Errorf("HTTP %d：%s", resp.StatusCode, truncate(string(raw), 200))
+			msg := truncate(string(raw), 200)
+			return 0, 0, 0, 0, &UpstreamError{
+				StatusCode: resp.StatusCode,
+				Message:    fmt.Sprintf("HTTP %d：%s", resp.StatusCode, msg),
+				Body:       msg,
+			}
 		}
 		var env struct {
 			Code int    `json:"code"`
@@ -1039,6 +1068,32 @@ func (a *WorkBuddyAdapter) Chat(ctx context.Context, up Upstream, m store.Model,
 	if err != nil {
 		return nil, err
 	}
+	// 上游强制流式（我们永远发 stream:true），因此无论调用方是否要流都按 SSE 消费：
+	// 要流的透传增量，不要流的用 no-op emit 聚合成完整结果（consumeStream 返回值即全文）。
+	emitter := emit
+	if emitter == nil {
+		emitter = func(StreamDelta) error { return nil }
+	}
+	resp, err := a.wbChatRequest(ctx, up, m, in, acc)
+	if err != nil {
+		// 上游 401：令牌被服务端作废/轮换（JWT exp 仍显示有效）。强制刷新一次后重试，
+		// 避免整个渠道因一行过期的本地令牌缓存而打挂。若刷新后令牌没变（刷新失败或上游回原值）
+		// 则不再重试，直接把错误交出去。
+		if isUnauthorized(err) && acc.RefreshToken != "" {
+			if fresh, ferr := WBEnsureToken(ctx, a.st, up.Provider, true); ferr == nil && fresh.AccessToken != acc.AccessToken {
+				acc = fresh
+				resp, err = a.wbChatRequest(ctx, up, m, in, acc)
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return consumeStream(resp, m, in, emitter)
+}
+
+// wbChatRequest 发一次聊天请求（令牌由调用方确保），返回原始响应或 UpstreamError（含 401）。
+func (a *WorkBuddyAdapter) wbChatRequest(ctx context.Context, up Upstream, m store.Model, in *ChatInput, acc wbAccount) (*http.Response, error) {
 	body := buildBody(m, in)
 	body = wbPrepareBody(body, acc.Realm)
 	// 敏感词打散：对抗上游的关键词风控扫描（首字后插零宽空格，语义对模型不变）。
@@ -1049,17 +1104,7 @@ func (a *WorkBuddyAdapter) Chat(ctx context.Context, up Upstream, m store.Model,
 	// 同一段对话的连续请求拿到同一个 ID，上游才能复用缓存。
 	hdrs := wbChatHeaders(acc)
 	wbInjectSessionHeadersWithKey(hdrs, acc.Realm, wbConversationIDFor(in))
-	resp, err := doJSON(ctx, up, http.MethodPost, wbURL(up, wbChatPath), hdrs, body)
-	if err != nil {
-		return nil, err
-	}
-	// 上游强制流式（我们永远发 stream:true），因此无论调用方是否要流都按 SSE 消费：
-	// 要流的透传增量，不要流的用 no-op emit 聚合成完整结果（consumeStream 返回值即全文）。
-	emitter := emit
-	if emitter == nil {
-		emitter = func(StreamDelta) error { return nil }
-	}
-	return consumeStream(resp, m, in, emitter)
+	return doJSON(ctx, up, http.MethodPost, wbURL(up, wbChatPath), hdrs, body)
 }
 
 func (a *WorkBuddyAdapter) Image(ctx context.Context, up Upstream, m store.Model, in *ImageInput) (*ImageOutput, error) {

@@ -127,11 +127,21 @@ func (s *Server) wbRenameFor(ctx context.Context, p store.Provider, name string)
 	if s.wbRename != nil {
 		return s.wbRename(ctx, p, name)
 	}
-	acc, err := relay.WBEnsureToken(ctx, s.st, p)
+	acc, err := relay.WBEnsureToken(ctx, s.st, p, false)
 	if err != nil {
 		return err
 	}
-	return relay.WBSetNickname(ctx, acc, name)
+	err = relay.WBSetNickname(ctx, acc, name)
+	// 上游 401：令牌被服务端作废/轮换（JWT exp 仍有效）→ 强制刷新一次重试。
+	if err != nil && relay.WBIsUnauthorized(err) && acc.RefreshToken != "" {
+		if fresh, ferr := relay.WBEnsureToken(ctx, s.st, p, true); ferr == nil && fresh.AccessToken != acc.AccessToken {
+			acc = fresh
+			err = relay.WBSetNickname(ctx, acc, name)
+		} else if ferr != nil {
+			err = ferr
+		}
+	}
+	return err
 }
 
 // wbNewNickname 生成一个与现有账号都不重名的昵称。

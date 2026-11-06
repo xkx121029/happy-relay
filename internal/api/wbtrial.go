@@ -148,7 +148,7 @@ func (s *Server) wbProbeFor(ctx context.Context, p store.Provider, model string)
 // wbProbeProvider 对一个渠道做一次真实的最小请求，用于判断账号是否还活着。
 // 直接走适配器，不经过 Engine——观察期内的渠道本来就被路由跳过。
 func (s *Server) wbProbeProvider(ctx context.Context, p store.Provider, model string) error {
-	acc, err := relay.WBEnsureToken(ctx, s.st, p)
+	acc, err := relay.WBEnsureToken(ctx, s.st, p, false)
 	if err != nil {
 		return err
 	}

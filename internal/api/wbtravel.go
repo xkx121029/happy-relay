@@ -75,13 +75,22 @@ func (s *Server) wbTravelAll() {
 func (s *Server) wbTravelRound(p store.Provider) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	acc, err := relay.WBEnsureToken(ctx, s.st, p)
+	acc, err := relay.WBEnsureToken(ctx, s.st, p, false)
 	if err != nil {
 		log.Printf("WARN: [workbuddy] 渠道「%s」猫猫旅行令牌不可用：%v", p.Name, err)
 		s.wbTravelMarkState(p, "error", err.Error())
 		return
 	}
 	action, credit, st, err := relay.WBTravelRound(ctx, acc)
+	// 上游 401：令牌被服务端作废/轮换（JWT exp 仍有效）→ 强制刷新一次重试。
+	if err != nil && relay.WBIsUnauthorized(err) && acc.RefreshToken != "" {
+		if fresh, ferr := relay.WBEnsureToken(ctx, s.st, p, true); ferr == nil && fresh.AccessToken != acc.AccessToken {
+			acc = fresh
+			action, credit, st, err = relay.WBTravelRound(ctx, acc)
+		} else if ferr != nil {
+			err = ferr
+		}
+	}
 	if err != nil {
 		// 404 / 空数据 = 该账号域没有这个活动（国际版常见），认一次就永久跳过。
 		if strings.Contains(err.Error(), "404") || errors.Is(err, relay.ErrTravelUnavailable) {
@@ -229,7 +238,7 @@ func (s *Server) handleWBTravel(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	acc, err := relay.WBEnsureToken(ctx, s.st, p)
+	acc, err := relay.WBEnsureToken(ctx, s.st, p, false)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "upstream_error", "令牌不可用："+err.Error())
 		return

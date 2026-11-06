@@ -133,7 +133,12 @@ func wbTravelRequest(ctx context.Context, acc wbAccount, method, path string, bo
 		return nil, fmt.Errorf("HTTP 404：该账号域下没有旅行活动端点")
 	}
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("HTTP %d：%s", resp.StatusCode, TruncateText(string(raw), 200))
+		msg := TruncateText(string(raw), 200)
+		return nil, &UpstreamError{
+			StatusCode: resp.StatusCode,
+			Message:    fmt.Sprintf("HTTP %d：%s", resp.StatusCode, msg),
+			Body:       msg,
+		}
 	}
 	var env struct {
 		Code int             `json:"code"`

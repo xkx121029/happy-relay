@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -167,11 +168,25 @@ func (s *Server) wbCheckinProvider(p store.Provider) (status string, err error) 
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	acc, err := relay.WBEnsureToken(ctx, s.st, p)
+	acc, err := relay.WBEnsureToken(ctx, s.st, p, false)
 	if err != nil {
 		return "", err
 	}
 	already, err := relay.WBCheckin(ctx, acc)
+	if err != nil {
+		// 上游 401：令牌被服务端作废/轮换（JWT exp 仍显示有效）→ 强制刷新一次重试，
+		// 否则渠道会因一行过期令牌缓存持续签到失败。刷新后令牌没变（刷新失败或上游回原值）
+		// 则不再重试，直接走下面的失败处理。
+		var ue *relay.UpstreamError
+		if errors.As(err, &ue) && ue.StatusCode == http.StatusUnauthorized && acc.RefreshToken != "" {
+			if fresh, ferr := relay.WBEnsureToken(ctx, s.st, p, true); ferr == nil && fresh.AccessToken != acc.AccessToken {
+				acc = fresh
+				already, err = relay.WBCheckin(ctx, acc)
+			} else if ferr != nil {
+				err = ferr
+			}
+		}
+	}
 	if err != nil {
 		// 「活动未开启/已过期」是地区差异（国际版没有这个活动），不是故障。
 		// 认一次就永久跳过，否则每 30 分钟撞一次墙、永远失败。
@@ -389,10 +404,20 @@ func (s *Server) wbFetchCredits() map[int64]wbCreditEntry {
 			ProviderID: p.ID, Name: p.Name, Nickname: p.Meta["nickname"],
 			CheckedAt: store.NowString(),
 		}
-		acc, err := relay.WBEnsureToken(ctx, s.st, p)
+		acc, err := relay.WBEnsureToken(ctx, s.st, p, false)
 		if err == nil {
 			entry.Realm = acc.Realm
 			entry.Remain, entry.Used, entry.Size, entry.Packages, err = relay.WBResource(ctx, acc)
+		}
+		// 上游 401：令牌被服务端作废/轮换（JWT exp 仍有效）→ 强制刷新一次重试。
+		if err != nil && relay.WBIsUnauthorized(err) && acc.RefreshToken != "" {
+			if fresh, ferr := relay.WBEnsureToken(ctx, s.st, p, true); ferr == nil && fresh.AccessToken != acc.AccessToken {
+				acc = fresh
+				entry.Realm = acc.Realm
+				entry.Remain, entry.Used, entry.Size, entry.Packages, err = relay.WBResource(ctx, acc)
+			} else if ferr != nil {
+				err = ferr
+			}
 		}
 		if err != nil {
 			if entry.Realm == "" {

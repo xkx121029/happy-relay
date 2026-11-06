@@ -30,7 +30,7 @@ func (s *Server) wbGrowthOnboard(p store.Provider) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	acc, err := relay.WBEnsureToken(ctx, s.st, p)
+	acc, err := relay.WBEnsureToken(ctx, s.st, p, false)
 	if err != nil {
 		log.Printf("WARN: [workbuddy] 渠道「%s」成长计划令牌不可用：%v", p.Name, err)
 		_ = s.wbPatchMeta(p, func(m map[string]string) {
@@ -40,6 +40,15 @@ func (s *Server) wbGrowthOnboard(p store.Provider) error {
 		return err
 	}
 	claimed, totalCredit, pending, err := relay.WBGrowthClaimAll(ctx, acc)
+	// 上游 401：令牌被服务端作废/轮换（JWT exp 仍有效）→ 强制刷新一次重试。
+	if err != nil && relay.WBIsUnauthorized(err) && acc.RefreshToken != "" {
+		if fresh, ferr := relay.WBEnsureToken(ctx, s.st, p, true); ferr == nil && fresh.AccessToken != acc.AccessToken {
+			acc = fresh
+			claimed, totalCredit, pending, err = relay.WBGrowthClaimAll(ctx, acc)
+		} else if ferr != nil {
+			err = ferr
+		}
+	}
 	if err != nil {
 		if strings.Contains(err.Error(), "404") {
 			s.wbMarkGrowthOff(p, err.Error())

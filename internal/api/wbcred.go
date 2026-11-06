@@ -630,7 +630,7 @@ func wbCredProbeCredits(ctx context.Context, cred wbCredential) (remain, used, s
 			"expires_at":    fmt.Sprintf("%d", cred.ExpiresAt),
 		},
 	}
-	acc, err := relay.WBEnsureToken(ctx, nil, p)
+	acc, err := relay.WBEnsureToken(ctx, nil, p, false)
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
