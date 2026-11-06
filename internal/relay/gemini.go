@@ -242,6 +242,11 @@ func geminiChatBody(m store.Model, in *ChatInput) map[string]any {
 	}
 	// 思考档位翻译成 generationConfig.thinkingConfig。
 	ApplyReasoningGemini(body, m, in)
+	// response_format → Gemini 原生 responseMimeType/responseSchema。
+	// Gemini 不认 OpenAI 的顶层 response_format，必须翻译（见 structured.go）。
+	if in != nil && in.ResponseFormat != nil {
+		ApplyStructuredGemini(body, in.ResponseFormat)
+	}
 	return body
 }
 

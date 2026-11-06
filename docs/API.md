@@ -145,6 +145,62 @@ data: [DONE]
 `thinking: {"type":"enabled","budget_tokens":N}`、`thinking_budget: N`、`enable_thinking: false`。
 模型支持的档位用 `GET /v1/reasoning` 查；传入不支持的档位会被收敛到最近的一档，不会报错。
 
+#### 结构化输出 `response_format`
+
+`json_schema` / `json_object` 对**所有上游**生效，不再取决于上游自己认不认这个参数：
+
+```json
+{
+  "model": "deepseek-v4.1-flash",
+  "messages": [{ "role": "user", "content": "给我一个人的信息" }],
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "person",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "age": { "type": "integer" }
+        },
+        "required": ["name", "age"],
+        "additionalProperties": false
+      }
+    }
+  }
+}
+```
+
+也支持 `"response_format": {"type": "json_object"}`（只要求是 JSON 对象，不给 schema），
+以及旧式字符串写法 `"response_format": "json_object"`（会自动规范化成对象）。
+
+工作中的策略是**结果校验驱动降级**，不维护模型能力白名单：
+
+1. 先按原生方式请求：OpenAI 系透传 `response_format`，Gemini 翻译成
+   `generationConfig.responseMimeType` + `responseSchema`。原生支持的模型（constrained
+   decoding）零额外开销。
+2. 中继校验返回内容能否解析成 JSON、是否符合 schema（`type` / `properties` / `required` /
+   `additionalProperties` / `enum` / `const` / `items`，含嵌套）。通过则把内容紧凑化后返回。
+3. 校验不过 → 说明上游静默忽略了这个参数。中继剥离 `response_format`、把 schema 注入
+   system 提示词，在同一上游重发一次并再校验；上游明确报「不支持 response_format」的 400
+   也走这条路，不浪费一次故障转移。已探明不支持的 `(渠道, 上游)` 缓存 1 小时，后续直接降级。
+4. 输出里的 markdown 代码围栏、前后解释文字会被自动剥掉再解析。
+
+流式（`"stream": true`）下，中继会**先缓冲全部增量、校验通过后再下发**：正文作为一帧完整
+JSON 发出，随后照常给 `finish_reason`、`usage` 和 `data: [DONE]`。reasoning 增量仍实时下发。
+这样客户端拿到的仍是标准 SSE，但首字延迟会等到全文生成完——结构化输出本来就要等完整 JSON。
+
+**局限**（别当成上游原生 constrained decoding 用）：
+
+- 降级路径靠提示词约束，属于尽力而为，不是 100% 保证。降级后仍不合格时，内容原样返回并
+  写一条 `[structured]` 告警日志，不会硬报错——调用方应自行再做一次解析/校验。
+- 思考型模型（如 `hy3`）在 `max_tokens` 偏小时会把预算全花在 reasoning 上导致正文为空，
+  此时同样拿不到合规 JSON。给足 `max_tokens`，或降低思考档位。
+- JSON Schema 只校验常用子集；`$ref` / `oneOf` / `pattern` / `format` 等关键字不解析，
+  遇到就放行。
+- 降级重发会多消耗一次上游调用（缓存命中后首发即降级，不再重复消耗）。
+
 ---
 
 ### 3. 旧版补全

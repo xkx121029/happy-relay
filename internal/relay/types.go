@@ -94,6 +94,12 @@ type ChatInput struct {
 	// 以命中上游的 prompt cache。由 api 层从请求头/请求体提取后填入，
 	// 留空表示不做亲和（走原调度策略）。见 affinity.go。
 	AffinityKey string
+	// ResponseFormat 是客户端要求的输出格式（json_schema / json_object / text）。
+	// 解析自 Raw["response_format"]，用于结果校验与降级；见 structured.go。
+	ResponseFormat *ResponseFormat
+	// StructuredDegraded 标记这份输入已经是「剥离 response_format + 注入提示词」
+	// 的降级副本，防止不合格输出触发二次降级、无限重发。
+	StructuredDegraded bool
 }
 
 // ChatOutput 是统一的对话结果。
@@ -288,6 +294,18 @@ func ParseChatInput(raw map[string]any) *ChatInput {
 			continue
 		}
 		in.Options[k] = v
+	}
+	// 结构化输出：建模一份供校验/降级使用。客户端若用了旧式字符串写法
+	// （"response_format":"json_object"），顺手规范化成对象再透传，
+	// 免得只认对象形态的上游报 400。
+	if v, exists := raw["response_format"]; exists {
+		if rf := ParseResponseFormat(v); rf != nil {
+			in.ResponseFormat = rf
+			if _, isObj := v.(map[string]any); !isObj && rf.Raw != nil {
+				raw["response_format"] = rf.Raw
+				in.Options["response_format"] = rf.Raw
+			}
+		}
 	}
 	return in
 }

@@ -3,6 +3,8 @@ package relay
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log"
 	"math/rand"
 	"net"
 	"net/http"
@@ -81,6 +83,11 @@ type Engine struct {
 	// antiBan 是防风控主动限速层：每账号并发/速率/节奏 + 同源连坐隔离。
 	// 见 antiban.go。
 	antiBan *rateGuard
+
+	// schemaUnsupported 缓存「这个 (渠道, 上游) 不原生支持 response_format」的结论，
+	// 命中后结构化输出请求直接走降级路径，省掉注定失败的一次完整调用。
+	// key = "<providerID>|<upstreamName>"，value = time.Time，1 小时后过期重探。
+	schemaUnsupported sync.Map
 }
 
 func NewEngine(st *store.Store, breakerFails, breakerCoolSec, timeoutSec int) *Engine {
@@ -844,17 +851,83 @@ func (e *Engine) Chat(ctx context.Context, m store.Model, ps []store.Provider, i
 		attemptStart := time.Now()
 		for _, up := range cands {
 			emitted := false
+			rf := in.ResponseFormat
+			structured := rf != nil && rf.StructuredKind() != ""
+			schemaKey := fmt.Sprintf("%d|%s", p.ID, t.UpstreamName)
+
+			// 结构化输出：先决定按原生发，还是直接走降级。协议本身不会把
+			// response_format 发给上游、或已探明该上游不支持时，首发就降级，
+			// 省掉一次注定失败的完整调用。
+			callIn := in
+			if structured && !in.StructuredDegraded &&
+				(!NativeSchemaCandidate(p.Kind) || IsSchemaUnsupported(&e.schemaUnsupported, schemaKey)) {
+				callIn = in.CloneForStructuredFallback(rf)
+			}
+
 			var wrapped StreamFunc
+			var buf *structuredBuffer
 			if emit != nil {
+				if structured {
+					// 结构化输出全文校验前不下发任何增量：一旦发了就没法降级重发。
+					buf = &structuredBuffer{}
+				}
 				wrapped = func(d StreamDelta) error {
+					if buf != nil {
+						buf.add(d)
+						return nil
+					}
 					emitted = true
 					return emit(d)
 				}
 			}
 			cctx, cancel := callCtx(ctx, up)
-			out, err := a.Chat(cctx, up, mu, in, wrapped)
+			out, err := a.Chat(cctx, up, mu, callIn, wrapped)
 			cancel()
+
+			// 上游明确不认 response_format：就地剥离参数重发，别换渠道——
+			// 换过去大概率还是不认，白耗一个账号。
+			if err != nil && structured && !callIn.StructuredDegraded && IsResponseFormatRejected(err) {
+				e.schemaUnsupported.Store(schemaKey, time.Now())
+				retryIn := in.CloneForStructuredFallback(rf)
+				rctx, rcancel := callCtx(ctx, up)
+				out, err = a.Chat(rctx, up, mu, retryIn, nil)
+				rcancel()
+				if err == nil {
+					callIn = retryIn
+				}
+			}
+
 			if err == nil {
+				if structured {
+					fixed, ok := NormalizeStructured(rf, out.Content)
+					if !ok && !callIn.StructuredDegraded {
+						// 上游静默忽略了 response_format（不报错、直接吐自然语言）：
+						// 结果校验是唯一能发现它的手段。降级重发一次再校验。
+						e.schemaUnsupported.Store(schemaKey, time.Now())
+						retryIn := in.CloneForStructuredFallback(rf)
+						rctx, rcancel := callCtx(ctx, up)
+						dOut, dErr := a.Chat(rctx, up, mu, retryIn, nil)
+						rcancel()
+						if dErr == nil {
+							if fixed2, ok2 := NormalizeStructured(rf, dOut.Content); ok2 {
+								dOut.Content = fixed2
+								out, fixed, ok = dOut, fixed2, true
+							}
+						}
+					}
+					if ok {
+						out.Content = fixed
+					} else {
+						// 降级也失败：尽力而为，原样返回，不硬失败（客户端至少还有内容）。
+						log.Printf("WARN: [structured] 上游 %s 未能产出符合 response_format 的输出，已原样返回", t.UpstreamName)
+					}
+					if buf != nil {
+						if rerr := buf.replay(out, emit); rerr != nil {
+							return nil, up.Provider, rerr
+						}
+						emitted = true
+					}
+				}
 				e.breaker.report(p.ID, nil)
 				e.guardNoteOutcome(p, true)
 				e.stats.report(p.ID, t.UpstreamName, true, time.Since(attemptStart).Milliseconds(), "")
