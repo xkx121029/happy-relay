@@ -269,7 +269,7 @@ async function openDetail(l: UsageLog) {
             <th>渠道 / 上游</th>
             <th>状态</th>
             <th class="num">耗时</th>
-            <th class="num">Token</th>
+            <th class="num">Token（入/出）</th>
             <th style="text-align: right">详情</th>
           </tr>
         </thead>
@@ -294,7 +294,11 @@ async function openDetail(l: UsageLog) {
               <span v-if="l.stream" class="badge" style="margin-left: 4px">流式</span>
             </td>
             <td class="num muted nowrap">{{ l.latency_ms }} ms</td>
-            <td class="num muted nowrap">{{ fmtNumber(l.prompt_tokens + l.completion_tokens) }}</td>
+            <td class="num nowrap">
+              <span>{{ fmtNumber(l.prompt_tokens) }}</span>
+              <span class="muted"> / </span>
+              <span>{{ fmtNumber(l.completion_tokens) }}</span>
+            </td>
             <td>
               <div class="row" style="justify-content: flex-end">
                 <button class="btn btn-sm btn-ghost" @click="openDetail(l)">查看</button>
