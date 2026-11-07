@@ -108,7 +108,7 @@ function exportCSV() {
     const s = String(v ?? '')
     return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s
   }
-  const head = ['时间', '能力', '模型', '渠道', '秘钥', '状态', '流式', '耗时ms', '输入Token', '输出Token', '花费', '错误']
+  const head = ['时间', '能力', '模型', '渠道', '上游模型', '状态', '流式', '耗时ms', '输入Token', '输出Token', '花费', '错误']
   const lines = [head.map(esc).join(',')]
   for (const l of list.value) {
     lines.push(
@@ -117,7 +117,7 @@ function exportCSV() {
         capLabel(l.capability),
         l.model,
         l.provider_name || '',
-        l.api_key_name || '',
+        l.upstream_name || '',
         ok(l) ? '成功' : '失败',
         l.stream ? '是' : '否',
         l.latency_ms,
@@ -242,7 +242,7 @@ async function openDetail(l: UsageLog) {
         v-model="keyword"
         class="input"
         style="width: 250px"
-        placeholder="搜索模型 / 渠道 / 秘钥 / 错误"
+        placeholder="搜索模型 / 渠道 / 错误"
         @keydown.enter="load"
       />
       <button class="btn btn-sm" @click="load">查询</button>
@@ -253,7 +253,7 @@ async function openDetail(l: UsageLog) {
       <table class="table">
         <tbody>
           <tr v-for="i in 6" :key="i">
-            <td v-for="j in 9" :key="j"><div class="skeleton" /></td>
+            <td v-for="j in 8" :key="j"><div class="skeleton" /></td>
           </tr>
         </tbody>
       </table>
@@ -266,8 +266,7 @@ async function openDetail(l: UsageLog) {
             <th>时间</th>
             <th>能力</th>
             <th>模型</th>
-            <th>渠道</th>
-            <th>秘钥</th>
+            <th>渠道 / 上游</th>
             <th>状态</th>
             <th class="num">耗时</th>
             <th class="num">Token</th>
@@ -284,8 +283,12 @@ async function openDetail(l: UsageLog) {
                 <span class="mono clamp-1">{{ l.model }}</span>
               </div>
             </td>
-            <td class="dim clamp-1">{{ l.provider_name || '—' }}</td>
-            <td class="dim clamp-1">{{ l.api_key_name || '—' }}</td>
+            <td class="dim clamp-1">
+              <div>{{ l.provider_name || '—' }}</div>
+              <div v-if="l.upstream_name" class="muted" style="font-size: 11.5px; margin-top: 1px">
+                <span class="mono">{{ l.upstream_name }}</span>
+              </div>
+            </td>
             <td>
               <span class="badge" :class="ok(l) ? 'ok' : 'danger'">{{ ok(l) ? '成功' : '失败' }}</span>
               <span v-if="l.stream" class="badge" style="margin-left: 4px">流式</span>
@@ -344,8 +347,11 @@ async function openDetail(l: UsageLog) {
           <VendorLogo :name="detail.model" :provider="detail.provider_name" size="sm" />
           <span>{{ capLabel(detail.capability) }} · <span class="mono">{{ detail.model }}</span></span>
         </dd>
-        <dt>渠道 / 秘钥</dt>
-        <dd>{{ detail.provider_name || '—' }} · {{ detail.api_key_name || '—' }}</dd>
+        <dt>渠道 / 上游</dt>
+        <dd>
+          {{ detail.provider_name || '—' }}
+          <template v-if="detail.upstream_name"> · <span class="mono">{{ detail.upstream_name }}</span></template>
+        </dd>
         <dt>状态 / 耗时</dt>
         <dd>{{ ok(detail) ? '成功' : '失败' }} · {{ detail.latency_ms }} ms{{ detail.stream ? ' · 流式' : '' }}</dd>
         <dt>Token</dt>

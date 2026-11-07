@@ -503,13 +503,16 @@ func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKe
 		}
 		sse.done()
 		usage := relay.Usage{}
+		upstreamName := ""
 		if out != nil {
 			usage = out.Usage
+			upstreamName = out.UpstreamName
 		}
 		s.logUsage(store.UsageLog{
 			Capability: store.CapChat, Model: usedModel, ProviderName: safeName(usedProvider, firstProvider(ps)),
 			APIKeyName: key.Name, Status: 200, Stream: true, LatencyMS: latency,
 			PromptTokens: usage.PromptTokens, CompletionTokens: usage.CompletionTokens,
+			UpstreamName:    upstreamName,
 			RequestBody:     requestBody,
 			ResponsePreview: s.fullLogBody(contextNote(plan), contentBuf.String(), reasoningBuf.String()),
 		})
@@ -617,7 +620,8 @@ func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKe
 		Capability: store.CapChat, Model: usedModel, ProviderName: safeName(usedProvider, firstProvider(ps)),
 		APIKeyName: key.Name, Status: 200, LatencyMS: latency, Cost: cost,
 		PromptTokens: out.Usage.PromptTokens, CompletionTokens: out.Usage.CompletionTokens,
-		RequestBody: requestBody, ResponsePreview: s.fullLogBody(contextNote(plan), out.Content, out.Reasoning),
+		UpstreamName: out.UpstreamName,
+		RequestBody:  requestBody, ResponsePreview: s.fullLogBody(contextNote(plan), out.Content, out.Reasoning),
 	})
 }
 

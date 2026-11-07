@@ -215,7 +215,8 @@ CREATE TABLE IF NOT EXISTS usage_logs (
   completion_tokens INTEGER NOT NULL DEFAULT 0,
   error             TEXT    NOT NULL DEFAULT '',
   request_body      TEXT    NOT NULL DEFAULT '',
-  response_preview  TEXT    NOT NULL DEFAULT ''
+  response_preview  TEXT    NOT NULL DEFAULT '',
+  upstream_name     TEXT    NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_usage_logs_created ON usage_logs(created_at DESC);
@@ -397,6 +398,11 @@ func (s *Store) migrate() error {
 	}
 	// 调用日志补充成本列，供按模型计费统计。
 	if err := s.addColumnIfMissing("usage_logs", "cost", "REAL NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	// 调用日志记录实际命中的上游模型名：聚合模型有多个上游、故障转移会换渠道，
+	// 只看对外模型名排查不出「到底调了谁」。
+	if err := s.addColumnIfMissing("usage_logs", "upstream_name", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
 	if err := s.seedBuiltinSkills(); err != nil {

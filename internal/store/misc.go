@@ -297,6 +297,9 @@ type UsageLog struct {
 	Error            string  `json:"error"`
 	RequestBody      string  `json:"request_body,omitempty"`
 	ResponsePreview  string  `json:"response_preview,omitempty"`
+	// UpstreamName 是实际命中的上游模型名（聚合模型的多个上游之一），
+	// 与对外模型名 Model 不同；故障转移后排查「到底调了谁」靠它。
+	UpstreamName string `json:"upstream_name,omitempty"`
 }
 
 // usageLogWorker 后台串行落库调用日志；队列关闭后退出。
@@ -367,11 +370,11 @@ func (s *Store) FlushUsageLogs() {
 func (s *Store) insertUsageLog(l UsageLog) {
 	_, _ = s.db.Exec(`INSERT INTO usage_logs
 		(created_at,capability,model,provider_name,api_key_name,status,stream,latency_ms,
-		 prompt_tokens,completion_tokens,cost,error,request_body,response_preview)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		 prompt_tokens,completion_tokens,cost,error,request_body,response_preview,upstream_name)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		l.CreatedAt, l.Capability, l.Model, l.ProviderName, l.APIKeyName, l.Status,
 		boolInt(l.Stream), l.LatencyMS, l.PromptTokens, l.CompletionTokens, l.Cost, l.Error,
-		l.RequestBody, l.ResponsePreview)
+		l.RequestBody, l.ResponsePreview, l.UpstreamName)
 }
 
 // bumpDailyUsage 日志落库后增量维护当日用量缓存（配额校验的读路径依赖它）。
@@ -412,7 +415,8 @@ func (s *Store) ListUsageLogs(limit int, beforeID int64, capability, keyword str
 	q := `SELECT id,created_at,capability,model,provider_name,api_key_name,status,stream,
 		latency_ms,prompt_tokens,completion_tokens,cost,error,
 		substr(request_body,1,` + itoa(listBodyPreviewLen) + `),
-		substr(response_preview,1,` + itoa(listBodyPreviewLen) + `)
+		substr(response_preview,1,` + itoa(listBodyPreviewLen) + `),
+		upstream_name
 		FROM usage_logs WHERE 1=1`
 	args := []any{}
 	if beforeID > 0 {
@@ -441,7 +445,8 @@ func (s *Store) ListUsageLogs(limit int, beforeID int64, capability, keyword str
 		var stream int
 		if err := rows.Scan(&l.ID, &l.CreatedAt, &l.Capability, &l.Model, &l.ProviderName,
 			&l.APIKeyName, &l.Status, &stream, &l.LatencyMS, &l.PromptTokens,
-			&l.CompletionTokens, &l.Cost, &l.Error, &l.RequestBody, &l.ResponsePreview); err != nil {
+			&l.CompletionTokens, &l.Cost, &l.Error, &l.RequestBody, &l.ResponsePreview,
+			&l.UpstreamName); err != nil {
 			return nil, err
 		}
 		l.Stream = stream == 1
@@ -455,11 +460,12 @@ func (s *Store) GetUsageLog(id int64) (UsageLog, error) {
 	var l UsageLog
 	var stream int
 	err := s.db.QueryRow(`SELECT id,created_at,capability,model,provider_name,api_key_name,status,stream,
-		latency_ms,prompt_tokens,completion_tokens,cost,error,request_body,response_preview
+		latency_ms,prompt_tokens,completion_tokens,cost,error,request_body,response_preview,upstream_name
 		FROM usage_logs WHERE id=?`, id).
 		Scan(&l.ID, &l.CreatedAt, &l.Capability, &l.Model, &l.ProviderName,
 			&l.APIKeyName, &l.Status, &stream, &l.LatencyMS, &l.PromptTokens,
-			&l.CompletionTokens, &l.Cost, &l.Error, &l.RequestBody, &l.ResponsePreview)
+			&l.CompletionTokens, &l.Cost, &l.Error, &l.RequestBody, &l.ResponsePreview,
+			&l.UpstreamName)
 	if err == sql.ErrNoRows {
 		return l, ErrNotFound
 	}
@@ -501,7 +507,7 @@ func (s *Store) ListUsageLogsByKey(name string, limit int) ([]UsageLog, error) {
 		limit = 50
 	}
 	rows, err := s.db.Query(`SELECT id,created_at,capability,model,provider_name,api_key_name,status,stream,
-		latency_ms,prompt_tokens,completion_tokens,cost,error,request_body,response_preview
+		latency_ms,prompt_tokens,completion_tokens,cost,error,request_body,response_preview,upstream_name
 		FROM usage_logs WHERE api_key_name=? ORDER BY id DESC LIMIT ?`, name, limit)
 	if err != nil {
 		return nil, err
@@ -513,7 +519,8 @@ func (s *Store) ListUsageLogsByKey(name string, limit int) ([]UsageLog, error) {
 		var stream int
 		if err := rows.Scan(&l.ID, &l.CreatedAt, &l.Capability, &l.Model, &l.ProviderName,
 			&l.APIKeyName, &l.Status, &stream, &l.LatencyMS, &l.PromptTokens,
-			&l.CompletionTokens, &l.Cost, &l.Error, &l.RequestBody, &l.ResponsePreview); err != nil {
+			&l.CompletionTokens, &l.Cost, &l.Error, &l.RequestBody, &l.ResponsePreview,
+			&l.UpstreamName); err != nil {
 			return nil, err
 		}
 		l.Stream = stream == 1

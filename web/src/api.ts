@@ -716,6 +716,7 @@ export interface UsageLog {
   error: string
   request_body?: string
   response_preview?: string
+  upstream_name?: string
 }
 
 export interface VideoTask {

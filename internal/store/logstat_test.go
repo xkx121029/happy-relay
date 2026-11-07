@@ -87,3 +87,35 @@ func TestStatsAggregateWithCoveringIndex(t *testing.T) {
 		t.Fatalf("索引缺失时统计应回退而不是报错：%v", err)
 	}
 }
+
+// TestUsageLogUpstreamName 日志要记下实际命中的上游模型名：
+// 聚合模型有多个上游、故障转移会换渠道，排查「到底调了谁」靠它。
+func TestUsageLogUpstreamName(t *testing.T) {
+	s := newLogTestStore(t)
+	s.AddUsageLog(UsageLog{Model: "hy4", ProviderName: "wb小开心", UpstreamName: "hy4-preview", Status: 200})
+	// 失败路径拿不到上游名，upstream_name 应为空且不影响落库。
+	s.AddUsageLog(UsageLog{Model: "hy4", ProviderName: "wb小开心", Status: 502, Error: "上游超时"})
+	s.FlushUsageLogs()
+
+	rows, err := s.ListUsageLogs(10, 0, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("应有 2 条日志，实际 %d", len(rows))
+	}
+	// id 倒序：第一条是失败记录。
+	if rows[0].UpstreamName != "" {
+		t.Fatalf("失败记录不应带上游名，实际 %q", rows[0].UpstreamName)
+	}
+	if rows[1].UpstreamName != "hy4-preview" {
+		t.Fatalf("成功记录应带上游名，实际 %q", rows[1].UpstreamName)
+	}
+	full, err := s.GetUsageLog(rows[1].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if full.UpstreamName != "hy4-preview" {
+		t.Fatalf("单条查询应带上游名，实际 %q", full.UpstreamName)
+	}
+}
