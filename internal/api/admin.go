@@ -286,6 +286,122 @@ func toPositiveInt(v any) int {
 	return 0
 }
 
+// ---------- 上游模态标注解析 ----------
+//
+// 探测时尽量读上游模型条目里「官方标注」的输入/输出模态，只有拿不到才按
+// 模型名推断。标注会写进模型库并在建模时自动填充，视觉/音频上游不用再手工声明。
+
+// modalityInputKeys 是模型条目里可能出现的「输入模态数组」字段名。
+var modalityInputKeys = []string{
+	"input_modalities", "supported_input_modalities", "input_types",
+}
+
+// modalityHolderKeys 是模态标注可能所在的嵌套容器。
+// OpenRouter 把它放在 architecture.input_modalities / architecture.output_modalities。
+var modalityHolderKeys = []string{"architecture", "model_info", "top_provider", "metadata"}
+
+// modalityAliases 把上游用的模态别名归一成系统常量；不在白名单里的值丢弃。
+var modalityAliases = map[string]string{
+	"text": store.ModalityText, "txt": store.ModalityText,
+	"image": store.ModalityImage, "image_url": store.ModalityImage, "vision": store.ModalityImage,
+	"audio": store.ModalityAudio, "speech": store.ModalityAudio,
+	"video": store.ModalityVideo,
+	"file":  store.ModalityFile, "pdf": store.ModalityFile, "document": store.ModalityFile,
+}
+
+// pickModalities 从上游模型条目里读官方标注的输入/输出模态，兼容三种形态：
+//   - 顶层数组字段：input_modalities / supported_input_modalities（部分聚合站）；
+//   - 嵌套容器：architecture.input_modalities 等（OpenRouter）；
+//   - 老式字符串：modality = "text+image->text"（输入+输入 -> 输出）。
+//
+// 读不到或值都不可识别时返回 nil，调用方回退按名字推断。
+func pickModalities(obj map[string]any) (in, out []string) {
+	for _, key := range modalityInputKeys {
+		if v := normalizeModalities(obj[key]); len(v) > 0 {
+			in = v
+			break
+		}
+	}
+	for _, key := range []string{"output_modalities", "supported_output_modalities", "output_types"} {
+		if v := normalizeModalities(obj[key]); len(v) > 0 {
+			out = v
+			break
+		}
+	}
+	if m, ok := obj["modality"].(string); ok {
+		in2, out2 := parseModalityString(m)
+		if len(in) == 0 {
+			in = in2
+		}
+		if len(out) == 0 {
+			out = out2
+		}
+	}
+	for _, holder := range modalityHolderKeys {
+		sub, ok := obj[holder].(map[string]any)
+		if !ok {
+			continue
+		}
+		subIn, subOut := pickModalities(sub)
+		if len(in) == 0 {
+			in = subIn
+		}
+		if len(out) == 0 {
+			out = subOut
+		}
+		if len(in) > 0 && len(out) > 0 {
+			break
+		}
+	}
+	return in, out
+}
+
+// parseModalityString 解析 OpenRouter 老式 modality 字符串，如 "text+image->text"。
+func parseModalityString(s string) (in, out []string) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	inPart, outPart := s, ""
+	if arrow := strings.Index(s, "->"); arrow >= 0 {
+		inPart, outPart = s[:arrow], s[arrow+2:]
+	}
+	split := func(part string) []string {
+		return normalizeModalityNames(strings.FieldsFunc(part, func(r rune) bool {
+			return r == '+' || r == ',' || r == '-' || r == '>'
+		}))
+	}
+	in, out = split(inPart), split(outPart)
+	return in, out
+}
+
+// normalizeModalityNames 把一批模态名归一成系统常量；非法值丢弃、未知模态忽略。
+func normalizeModalityNames(names []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, s := range names {
+		m, ok := modalityAliases[strings.ToLower(strings.TrimSpace(s))]
+		if !ok || seen[m] {
+			continue
+		}
+		seen[m] = true
+		out = append(out, m)
+	}
+	return out
+}
+
+// normalizeModalities 把上游的模态数组归一成系统常量；非法值丢弃、未知模态忽略。
+func normalizeModalities(v any) []string {
+	arr, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	names := make([]string, 0, len(arr))
+	for _, it := range arr {
+		if s, ok := it.(string); ok {
+			names = append(names, s)
+		}
+	}
+	return normalizeModalityNames(names)
+}
+
 // probeResult 是单个入口地址的连通性探测结果。
 type probeResult struct {
 	URL     string       `json:"url"`
@@ -362,7 +478,9 @@ func probeUpstream(ctx context.Context, client *http.Client, kind, baseURL, key 
 	}
 	defer resp.Body.Close()
 	out.Status = resp.StatusCode
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	// 64KB 会把 OpenRouter（460+ 模型，约 1MB）这类大目录拦腰截断，
+	// JSON unmarshal 失败后一个模型都解析不出来，这里放宽到 8MB。
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		out.OK = true
 		out.Detail = "连通正常"
@@ -402,6 +520,14 @@ func extractModels(raw map[string]any, kind string) []probeModel {
 		seen[id] = true
 		capability, hint := inferCapability(id, obj, kind)
 		inputs, outputs := store.GuessModalities(id, capability)
+		// 上游条目自带官方模态标注（OpenRouter 的 architecture 等）时优先用真实值，
+		// 没有标注才按名字推断。探测值会写进模型库，建模时自动带上。
+		if realIn, realOut := pickModalities(obj); len(realIn) > 0 {
+			inputs = realIn
+			if len(realOut) > 0 {
+				outputs = realOut
+			}
+		}
 		free, daily, reason := detectFreeModel(id, obj)
 		out = append(out, probeModel{
 			ID: id, Capability: capability, Hint: hint,

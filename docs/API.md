@@ -553,7 +553,7 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 
 ### 上下文长度与容量规划
 
-**自动获取**：探测渠道时，服务端会从上游 `/v1/models` 的返回里读取上下文窗口并写入模型库，识别 `context_length`、`context_window`、`max_input_tokens`、`inputTokenLimit`、`max_tokens` 等字段，以及 `top_provider` / `model_info` 这类嵌套结构。模型库页面可以直接看到并手工修正。
+**自动获取**：探测渠道时，服务端会从上游 `/v1/models` 的返回里读取上下文窗口并写入模型库，识别 `context_length`、`context_window`、`max_input_tokens`、`inputTokenLimit`、`max_tokens` 等字段，以及 `top_provider` / `model_info` 这类嵌套结构。模型库页面可以直接看到并手工修正。**输入/输出模态**同样自动探测：上游条目自带官方标注时优先采用（OpenRouter 的 `architecture.input_modalities`、顶层 `input_modalities`、老式 `modality: "text+image->text"` 字符串均可识别），没有标注才按模型名推断；标注随探测结果入库，建模（WB 聚合建模、一键建模）时自动填充到上游输入模态，视觉/音频上游无需再手工声明。
 
 **生效顺序**：模型编辑里的「上下文窗口」→ 模型库探测值 → 按上游模型名推断（已覆盖 Gemini、Claude、GPT、Qwen、DeepSeek、Llama 等常见系列）。
 

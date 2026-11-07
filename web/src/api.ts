@@ -920,6 +920,9 @@ export interface ProbeModel {
   hint?: string
   /** 从上游模型列表里读到的上下文窗口，读不到时为 0 */
   context_length?: number
+  /** 输入/输出模态：上游官方标注优先（如 OpenRouter architecture），否则按名字推断 */
+  input_modalities?: string[]
+  output_modalities?: string[]
 }
 
 /** 智力测评结果：单模型三道题的综合评分与档位。 */

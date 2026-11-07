@@ -354,6 +354,9 @@ async function importSelected() {
         capability: m.capability || 'chat',
         // 把探测到的上下文窗口一并入库，供后续的容量校验与 auto 路由使用。
         context_length: m.context_length || 0,
+        // 模态标注（上游官方标注或名字推断）一并入库，建模时会自动带上。
+        input_modalities: m.input_modalities || [],
+        output_modalities: m.output_modalities || [],
       }))
     const res = await api.importCatalog({ provider_id: providerID, models })
     toast(`已加入模型库：新增 ${res.created} 个，更新 ${res.updated} 个`)

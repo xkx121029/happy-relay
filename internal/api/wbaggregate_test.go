@@ -160,3 +160,43 @@ func TestWBAttachProviderToModels(t *testing.T) {
 		t.Fatalf("重复接入应无变化：err=%v attached=%d added=%d", err, attached2, added2)
 	}
 }
+
+// 建模时自动带上渠道模型库的模态标注：视觉上游不用再手工声明。
+func TestWBAggregateFillsCatalogModalities(t *testing.T) {
+	s := newTestServer(t)
+	p := addWBProvider(t, s, "wb-mod")
+	if _, _, err := s.st.ImportCatalogModels(p.ID, []store.CatalogModel{
+		{ModelID: "hy4-preview", Capability: store.CapChat, Enabled: true, InputModalities: []string{"text", "image"}},
+		{ModelID: "plain", Capability: store.CapChat, Enabled: true},
+	}); err != nil {
+		t.Fatalf("导入模型库失败：%v", err)
+	}
+	req := wbAggregateReq{
+		Name:          "MODAGG",
+		ProviderIDs:   []int64{p.ID},
+		UpstreamNames: []string{"hy4-preview", "plain"},
+	}
+	plan, err := s.wbAggregatePlan(req)
+	if err != nil {
+		t.Fatalf("出计划失败：%v", err)
+	}
+	byName := map[string]store.ModelInput{}
+	for _, in := range plan.Inputs {
+		byName[in.UpstreamName] = in
+	}
+	if got := byName["hy4-preview"].InputModalities; !equalStrings(got, []string{"text", "image"}) {
+		t.Fatalf("建模未自动带上模型库模态标注：%v", got)
+	}
+	if got := byName["plain"].InputModalities; len(got) != 0 {
+		t.Fatalf("无标注的上游应留空走名字推断，实际 %v", got)
+	}
+	saved, _, created, err := s.wbAggregateApply(req, plan)
+	if err != nil || !created {
+		t.Fatalf("应用失败：err=%v created=%v", err, created)
+	}
+	for _, in := range saved.AllInputs() {
+		if in.UpstreamName == "hy4-preview" && !equalStrings(in.InputModalities, []string{"text", "image"}) {
+			t.Fatalf("落库后模态标注丢失：%+v", in)
+		}
+	}
+}

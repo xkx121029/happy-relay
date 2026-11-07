@@ -213,12 +213,27 @@ func (s *Server) wbAggregatePlan(req wbAggregateReq) (wbAggregatePlan, error) {
 			existing[upstreamKey(in.ProviderID, in.UpstreamName)] = true
 		}
 	}
+	// 渠道模型库里的模态标注（探测时从上游元信息得到）在建模时自动带上，
+	// 视觉 / 音频上游不用再手工声明模态。
+	catByProvider := map[int64][]store.CatalogModel{}
+	catalogInputsFor := func(providerID int64, upstream string) []string {
+		items, ok := catByProvider[providerID]
+		if !ok {
+			items, _ = s.st.ListCatalogModels(providerID, "")
+			catByProvider[providerID] = items
+		}
+		return catalogInputsOf(items, upstream)
+	}
 	for _, id := range ids {
 		for _, n := range plan.UpstreamNames {
 			if existing[upstreamKey(id, n)] {
 				continue
 			}
-			plan.Inputs = append(plan.Inputs, store.ModelInput{ProviderID: id, UpstreamName: n})
+			in := store.ModelInput{ProviderID: id, UpstreamName: n}
+			if mods := catalogInputsFor(id, n); len(mods) > 0 {
+				in.InputModalities = mods
+			}
+			plan.Inputs = append(plan.Inputs, in)
 		}
 	}
 	plan.TotalCount = plan.ExistingCount + len(plan.Inputs)
@@ -272,6 +287,17 @@ func (s *Server) wbAggregateApply(req wbAggregateReq, plan wbAggregatePlan) (sto
 	return saved, len(plan.Inputs), created, nil
 }
 
+// catalogInputsOf 从渠道模型库条目里找该上游的输入模态标注；
+// 无标注时返回 nil，由建模路径按名字推断兜底（见 aggregate.go 的 catalogInputs）。
+func catalogInputsOf(items []store.CatalogModel, upstream string) []string {
+	for _, c := range items {
+		if c.ModelID == upstream && len(c.InputModalities) > 0 {
+			return c.InputModalities
+		}
+	}
+	return nil
+}
+
 // wbAttachProviderToModels 把「刚授权成功的 WorkBuddy 渠道」接到所有纯 WB 对外模型上。
 //
 // 纯 WB = 模型现有全部 Inputs 都指向 WorkBuddy 渠道；混了任何非 WB 渠道的模型不动。
@@ -322,12 +348,18 @@ func (s *Server) wbAttachProviderToModels(providerID int64) (int, int, error) {
 				names = append(names, in.UpstreamName)
 			}
 		}
+		// 模型库里有该上游的模态标注时自动带上（探测时从上游元信息得到）。
+		cat, _ := s.st.ListCatalogModels(providerID, "")
 		var add []store.ModelInput
 		for _, n := range names {
 			if existing[upstreamKey(providerID, n)] {
 				continue
 			}
-			add = append(add, store.ModelInput{ProviderID: providerID, UpstreamName: n})
+			in := store.ModelInput{ProviderID: providerID, UpstreamName: n}
+			if mods := catalogInputsOf(cat, n); len(mods) > 0 {
+				in.InputModalities = mods
+			}
+			add = append(add, in)
 		}
 		if len(add) == 0 {
 			continue
