@@ -178,9 +178,10 @@ func (s *Server) sendDailyReport(n *notify.Notifier) int {
 		}
 	}
 
-	// WB 积分快照：总余量 + 低于两成的账号单列（该充值/换号的信号）。
-	if credits, ok := s.wbCreditsSnapshot(); ok && len(credits) > 0 {
-		var total int64
+	// WB 积分快照：今日已用 + 总余量 + 低于两成的账号单列（该充值/换号的信号）。
+	// 日报生成时强刷一次而不是用 5 分钟缓存，保证「今日已用」是发报时刻的真实值。
+	if credits := s.wbFetchCredits(); len(credits) > 0 {
+		var total, usedTotal int64
 		var low []string
 		nOK := 0
 		for _, e := range credits {
@@ -189,16 +190,17 @@ func (s *Server) sendDailyReport(n *notify.Notifier) int {
 			}
 			nOK++
 			total += e.Remain
+			usedTotal += e.Used
 			if pct := e.Remain * 100 / e.Size; pct < 20 {
 				name := e.Name
 				if e.Nickname != "" {
 					name += "（" + e.Nickname + "）"
 				}
-				low = append(low, fmt.Sprintf("· %s 余 %d/%d（%d%%）", name, e.Remain, e.Size, pct))
+				low = append(low, fmt.Sprintf("· %s 余 %d/%d（%d%%），今日已用 %d", name, e.Remain, e.Size, pct, e.Used))
 			}
 		}
 		if nOK > 0 {
-			lines = append(lines, "", fmt.Sprintf("▎WB 积分（%d 个账号共 %d）", nOK, total))
+			lines = append(lines, "", fmt.Sprintf("▎WB 积分（%d 个账号：余 %d，今日已用 %d）", nOK, total, usedTotal))
 			lines = append(lines, low...)
 		}
 	}

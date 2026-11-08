@@ -95,6 +95,20 @@ function creditPct(remain: number, size: number) {
   return Math.max(0, Math.min(100, Math.round((remain / size) * 100)))
 }
 
+// 全账号合计（跨国内/国际版）：今日已用是「积分还够烧多久」的核心读数。
+const realmTotals = computed(() => {
+  let used = 0
+  let remain = 0
+  let size = 0
+  const realms = credits.value?.realms || ({} as WBCreditsReport['realms'])
+  for (const k in realms) {
+    used += realms[k]?.used || 0
+    remain += realms[k]?.remain || 0
+    size += realms[k]?.size || 0
+  }
+  return { used, remain, size }
+})
+
 onMounted(() => load())
 </script>
 
@@ -121,6 +135,22 @@ onMounted(() => load())
         <button class="btn btn-sm btn-ghost" :disabled="loading" @click="load(true)">
           {{ loading ? '查询中…' : '刷新' }}
         </button>
+      </div>
+    </div>
+
+    <!-- 全账号合计：今日消耗放最显眼的位置 -->
+    <div class="row" style="gap: 26px; margin-bottom: 12px; align-items: flex-end">
+      <div class="col" style="gap: 2px">
+        <span class="muted" style="font-size: 11px">今日已用</span>
+        <span style="font-size: 22px; font-weight: 700">{{ fmtCredits(realmTotals.used) }}</span>
+      </div>
+      <div class="col" style="gap: 2px">
+        <span class="muted" style="font-size: 11px">剩余</span>
+        <span style="font-size: 22px; font-weight: 600">{{ fmtCredits(realmTotals.remain) }}</span>
+      </div>
+      <div class="col" style="gap: 2px">
+        <span class="muted" style="font-size: 11px">总额</span>
+        <span class="muted" style="font-size: 22px; font-weight: 600">{{ fmtCredits(realmTotals.size) }}</span>
       </div>
     </div>
 

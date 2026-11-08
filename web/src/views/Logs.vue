@@ -101,6 +101,44 @@ async function loadFilterOptions() {
   }
 }
 
+// ---- WB 官方倍率 ----
+// 官方没有按次的积分明细接口（积分按任务在服务端内部结算），
+// 模型库 remark 里的「倍率 xN」是官方下发的扣费系数，是日志侧能拿到的
+// 最真实的消耗信号；精确积分以官方「用量管理」页为准。
+const wbRates = ref<Map<string, number>>(new Map())
+
+function parseWbRate(remark: string): number | null {
+  const m = /倍率\s*x?\s*([\d.]+)/i.exec(remark || '')
+  if (!m) return null
+  const v = parseFloat(m[1])
+  return Number.isFinite(v) ? v : null
+}
+
+async function loadWbRates() {
+  try {
+    const cat = await api.listCatalog()
+    // 归属不明（同名上游既有 WB 又有非 WB 条目）的不显示，避免把别家模型标上 WB 倍率。
+    const kinds = new Map<string, Set<string>>()
+    const rates = new Map<string, number>()
+    for (const c of cat) {
+      if (!c.model_id) continue
+      const set = kinds.get(c.model_id) || new Set<string>()
+      set.add(c.provider_kind || '')
+      kinds.set(c.model_id, set)
+      if (c.provider_kind === 'workbuddy') {
+        const r = parseWbRate(c.remark)
+        if (r !== null) rates.set(c.model_id, r)
+      }
+    }
+    for (const [id, set] of kinds) {
+      if (set.size > 1 || !set.has('workbuddy')) rates.delete(id)
+    }
+    wbRates.value = rates
+  } catch {
+    /* 倍率是锦上添花，拉不到不影响日志 */
+  }
+}
+
 async function load() {
   loading.value = true
   try {
@@ -200,6 +238,7 @@ function exportCSV() {
 onMounted(() => {
   loadBlocked()
   loadFilterOptions()
+  loadWbRates()
   load()
 })
 
@@ -393,9 +432,19 @@ async function openDetail(l: UsageLog) {
             </td>
             <td class="num muted nowrap">{{ l.latency_ms }} ms</td>
             <td class="num nowrap">
-              <span>{{ fmtNumber(l.prompt_tokens) }}</span>
-              <span class="muted"> / </span>
-              <span>{{ fmtNumber(l.completion_tokens) }}</span>
+              <div>
+                <span>{{ fmtNumber(l.prompt_tokens) }}</span>
+                <span class="muted"> / </span>
+                <span>{{ fmtNumber(l.completion_tokens) }}</span>
+              </div>
+              <div
+                v-if="l.upstream_name && wbRates.has(l.upstream_name)"
+                class="muted"
+                style="font-size: 11px; margin-top: 1px"
+                title="WorkBuddy 官方积分倍率（扣费系数）。实际积分按官方任务级结算，以官方「用量管理」页为准"
+              >
+                WB 倍率 ×{{ wbRates.get(l.upstream_name) }}
+              </div>
             </td>
             <td>
               <div class="row" style="justify-content: flex-end">
