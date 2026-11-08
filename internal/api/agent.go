@@ -251,7 +251,7 @@ func (s *Server) agentCore(ctx context.Context, systemModel string, history []re
 	protocolNudged := false // 「未守 JSON 协议」补救只试一次，仍失败就按原文回复避免死循环
 	probed := historyProbed(history)
 	needChoice := awaitingChoice(history)
-	installNudged := false  // 接入流程「探测后未落库」纠偏只催一次
+	installNudged := false // 接入流程「探测后未落库」纠偏只催一次
 	lastProviderID := int64(0)
 	lastProbeModels := probeModelIDsFromHistory(history)
 
@@ -1323,7 +1323,7 @@ func (s *Server) agentExec(action string, params map[string]any) agentStep {
 
 	case "list_logs":
 		limit := paramsLimit(params, 50)
-		list, err := s.st.ListUsageLogs(int(limit), 0, "", "")
+		list, err := s.st.ListUsageLogs(int(limit), 0, "", "", store.UsageLogFilter{})
 		if err != nil {
 			return fail("读取日志失败：%v", err)
 		}

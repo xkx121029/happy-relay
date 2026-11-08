@@ -406,9 +406,16 @@ const listBodyPreviewLen = 600
 // itoa 供 SQL 拼接常量用（值是编译期常量，无注入风险）。
 func itoa(n int) string { return strconv.Itoa(n) }
 
+// UsageLogFilter 是调用日志的结构化过滤条件（零值 = 不过滤）。
+type UsageLogFilter struct {
+	KeyName     string   // 精确匹配 api_key_name（只看某把密钥的调用）
+	Model       string   // 精确匹配 model（只看某个对外模型）
+	ExcludeKeys []string // 排除这些密钥名（日志页「屏蔽某密钥」用）
+}
+
 // ListUsageLogs 按时间倒序返回调用日志。beforeID>0 时只取 id 小于它的更早记录，
 // 配合前端「加载更多」做游标分页，避免一次性拉全表。
-func (s *Store) ListUsageLogs(limit int, beforeID int64, capability, keyword string) ([]UsageLog, error) {
+func (s *Store) ListUsageLogs(limit int, beforeID int64, capability, keyword string, f UsageLogFilter) ([]UsageLog, error) {
 	if limit <= 0 {
 		limit = 200
 	}
@@ -431,6 +438,22 @@ func (s *Store) ListUsageLogs(limit int, beforeID int64, capability, keyword str
 		q += ` AND (model LIKE ? OR provider_name LIKE ? OR error LIKE ? OR api_key_name LIKE ?)`
 		like := "%" + keyword + "%"
 		args = append(args, like, like, like, like)
+	}
+	if f.KeyName != "" {
+		q += ` AND api_key_name=?`
+		args = append(args, f.KeyName)
+	}
+	if f.Model != "" {
+		q += ` AND model=?`
+		args = append(args, f.Model)
+	}
+	if len(f.ExcludeKeys) > 0 {
+		// 排除要在后端做而不是前端过滤：游标分页按「每页条数」判断是否还有
+		// 更早记录，前端抽掉几条会让每页参差不齐、翻页判断失真。
+		q += ` AND api_key_name NOT IN (` + strings.Repeat("?,", len(f.ExcludeKeys)-1) + `?)`
+		for _, k := range f.ExcludeKeys {
+			args = append(args, k)
+		}
 	}
 	q += ` ORDER BY id DESC LIMIT ?`
 	args = append(args, limit)

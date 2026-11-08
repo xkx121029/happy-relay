@@ -36,7 +36,7 @@ func TestUsageLogStatusInvariant(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			s.AddUsageLog(c.in)
 			s.FlushUsageLogs()
-			got, err := s.ListUsageLogs(1, 0, "", "")
+			got, err := s.ListUsageLogs(1, 0, "", "", UsageLogFilter{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -97,7 +97,7 @@ func TestUsageLogUpstreamName(t *testing.T) {
 	s.AddUsageLog(UsageLog{Model: "hy4", ProviderName: "wb小开心", Status: 502, Error: "上游超时"})
 	s.FlushUsageLogs()
 
-	rows, err := s.ListUsageLogs(10, 0, "", "")
+	rows, err := s.ListUsageLogs(10, 0, "", "", UsageLogFilter{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -72,7 +72,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	daily, _ := s.st.DailyCalls(14)
-	logs, _ := s.st.ListUsageLogs(8, 0, "", "")
+	logs, _ := s.st.ListUsageLogs(8, 0, "", "", store.UsageLogFilter{})
 	tasks, _ := s.st.ListVideoTasks(5)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"stats": stats, "daily": daily, "recent_logs": logs, "recent_tasks": tasks,
@@ -1006,7 +1006,20 @@ func (s *Server) handleLogList(w http.ResponseWriter, r *http.Request) {
 	// before = 上一页最后一条的 id，实现「加载更多」游标分页。
 	var before int64
 	fmt.Sscanf(r.URL.Query().Get("before"), "%d", &before)
-	list, err := s.st.ListUsageLogs(limit, before, r.URL.Query().Get("capability"), r.URL.Query().Get("q"))
+	// 结构化筛选：key/model 精确匹配，exclude_keys 是日志页「屏蔽密钥」名单
+	//（逗号分隔，在前端过滤会破坏游标分页的每页条数）。
+	f := store.UsageLogFilter{
+		KeyName: strings.TrimSpace(r.URL.Query().Get("key")),
+		Model:   strings.TrimSpace(r.URL.Query().Get("model")),
+	}
+	if v := strings.TrimSpace(r.URL.Query().Get("exclude_keys")); v != "" {
+		for _, k := range strings.Split(v, ",") {
+			if k = strings.TrimSpace(k); k != "" {
+				f.ExcludeKeys = append(f.ExcludeKeys, k)
+			}
+		}
+	}
+	list, err := s.st.ListUsageLogs(limit, before, r.URL.Query().Get("capability"), r.URL.Query().Get("q"), f)
 	if err != nil {
 		writeStoreErr(w, err)
 		return

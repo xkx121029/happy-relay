@@ -155,7 +155,7 @@ func BenchmarkListUsageLogsRecent(b *testing.B) {
 	seedPerf(b, s, 4, 5, 20, 50000)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := s.ListUsageLogs(100, 0, "", ""); err != nil {
+		if _, err := s.ListUsageLogs(100, 0, "", "", UsageLogFilter{}); err != nil {
 			b.Fatal(err)
 		}
 	}

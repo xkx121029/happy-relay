@@ -1479,12 +1479,28 @@ export const api = {
   upstreamStats: () => request<UpstreamStat[]>('/api/stats/upstreams'),
   listTasks: (limit = 50) => request<VideoTask[]>(`/api/tasks?limit=${limit}`),
   deleteTask: (id: string) => del<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(id)}`),
-  listLogs: (params: { limit?: number; before?: number; capability?: string; q?: string } = {}) => {
+  listLogs: (
+    params: {
+      limit?: number
+      before?: number
+      capability?: string
+      q?: string
+      /** 精确匹配调用方密钥名 */
+      key?: string
+      /** 精确匹配对外模型名 */
+      model?: string
+      /** 屏蔽名单：排除这些密钥的调用记录 */
+      exclude_keys?: string[]
+    } = {},
+  ) => {
     const q = new URLSearchParams()
     if (params.limit) q.set('limit', String(params.limit))
     if (params.before) q.set('before', String(params.before))
     if (params.capability) q.set('capability', params.capability)
     if (params.q) q.set('q', params.q)
+    if (params.key) q.set('key', params.key)
+    if (params.model) q.set('model', params.model)
+    if (params.exclude_keys?.length) q.set('exclude_keys', params.exclude_keys.join(','))
     return request<UsageLog[]>(`/api/logs?${q.toString()}`)
   },
   clearLogs: () => del<{ ok: boolean }>('/api/logs'),

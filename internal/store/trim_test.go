@@ -28,7 +28,7 @@ func TestTrimUsageLogsBefore(t *testing.T) {
 	cutoff := time.Now().AddDate(0, 0, -5).Format(time.RFC3339)
 	s.TrimUsageLogsBefore(cutoff)
 
-	logs, err := s.ListUsageLogs(100, 0, "", "")
+	logs, err := s.ListUsageLogs(100, 0, "", "", UsageLogFilter{})
 	if err != nil {
 		t.Fatalf("读取日志失败：%v", err)
 	}

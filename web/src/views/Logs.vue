@@ -54,11 +54,65 @@ const capOptions = computed(
     ],
 )
 
+// ---- 密钥 / 模型筛选与屏蔽 ----
+const keyFilter = ref('')
+const modelFilter = ref('')
+const keyOptions = ref<string[]>([])
+const modelOptions = ref<string[]>([])
+// 屏蔽名单：本机视图偏好，存 localStorage；被屏蔽密钥的记录在服务端就排除——
+// 前端过滤会把「每页条数」抽稀，游标分页的是否还有更多就判断不准了。
+const blockedKeys = ref<string[]>([])
+const BLOCK_STORAGE = 'relay-logs-blocked-keys'
+
+function loadBlocked() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(BLOCK_STORAGE) || '[]')
+    blockedKeys.value = Array.isArray(raw) ? raw.filter((k) => typeof k === 'string') : []
+  } catch {
+    blockedKeys.value = []
+  }
+}
+
+function saveBlocked() {
+  localStorage.setItem(BLOCK_STORAGE, JSON.stringify(blockedKeys.value))
+}
+
+function blockKey(name: string) {
+  if (!name || blockedKeys.value.includes(name)) return
+  blockedKeys.value.push(name)
+  saveBlocked()
+  toast(`已屏蔽「${name}」的调用记录；点击筛选区的标签可解除`)
+  load()
+}
+
+function unblockKey(name: string) {
+  blockedKeys.value = blockedKeys.value.filter((k) => k !== name)
+  saveBlocked()
+  load()
+}
+
+async function loadFilterOptions() {
+  try {
+    const [keys, models] = await Promise.all([api.listKeys(), api.listModels({ all: true })])
+    keyOptions.value = keys.map((k) => k.name).filter(Boolean).sort()
+    modelOptions.value = models.map((m) => m.name).filter(Boolean).sort()
+  } catch {
+    /* 选项拉不到不影响主列表 */
+  }
+}
+
 async function load() {
   loading.value = true
   try {
     if (!state.meta) state.meta = await api.getMeta()
-    const rows = await api.listLogs({ limit: PAGE, capability: capFilter.value, q: keyword.value.trim() })
+    const rows = await api.listLogs({
+      limit: PAGE,
+      capability: capFilter.value,
+      q: keyword.value.trim(),
+      key: keyFilter.value,
+      model: modelFilter.value,
+      exclude_keys: blockedKeys.value,
+    })
     list.value = rows
     hasMore.value = rows.length >= PAGE
   } catch (e: any) {
@@ -79,6 +133,9 @@ async function loadMore() {
       before,
       capability: capFilter.value,
       q: keyword.value.trim(),
+      key: keyFilter.value,
+      model: modelFilter.value,
+      exclude_keys: blockedKeys.value,
     })
     list.value.push(...rows)
     hasMore.value = rows.length >= PAGE
@@ -140,7 +197,11 @@ function exportCSV() {
   toast(`已导出 ${list.value.length} 条日志`)
 }
 
-onMounted(load)
+onMounted(() => {
+  loadBlocked()
+  loadFilterOptions()
+  load()
+})
 
 async function clearAll() {
   const ok = await confirmDialog({
@@ -238,10 +299,18 @@ async function openDetail(l: UsageLog) {
         <option value="">全部能力</option>
         <option v-for="c in capOptions" :key="c.value" :value="c.value">{{ c.label }}</option>
       </select>
+      <select v-model="keyFilter" class="select" style="width: 180px" @change="load">
+        <option value="">全部密钥</option>
+        <option v-for="k in keyOptions" :key="k" :value="k">{{ k }}</option>
+      </select>
+      <select v-model="modelFilter" class="select" style="width: 210px" @change="load">
+        <option value="">全部模型</option>
+        <option v-for="m in modelOptions" :key="m" :value="m">{{ m }}</option>
+      </select>
       <input
         v-model="keyword"
         class="input"
-        style="width: 250px"
+        style="width: 220px"
         placeholder="搜索模型 / 渠道 / 错误"
         @keydown.enter="load"
       />
@@ -249,11 +318,25 @@ async function openDetail(l: UsageLog) {
       <span v-if="list.length" class="muted" style="font-size: 12px">共 {{ list.length }} 条</span>
     </div>
 
+    <div v-if="blockedKeys.length" class="row" style="gap: 6px; margin-top: 8px; flex-wrap: wrap">
+      <span class="muted" style="font-size: 12px">已屏蔽密钥（点击解除）：</span>
+      <span
+        v-for="k in blockedKeys"
+        :key="k"
+        class="badge"
+        style="cursor: pointer"
+        :title="`解除屏蔽「${k}」`"
+        @click="unblockKey(k)"
+      >
+        {{ k }} ×
+      </span>
+    </div>
+
     <div v-if="loading" class="table-wrap">
       <table class="table">
         <tbody>
           <tr v-for="i in 6" :key="i">
-            <td v-for="j in 8" :key="j"><div class="skeleton" /></td>
+            <td v-for="j in 9" :key="j"><div class="skeleton" /></td>
           </tr>
         </tbody>
       </table>
@@ -267,6 +350,7 @@ async function openDetail(l: UsageLog) {
             <th>能力</th>
             <th>模型</th>
             <th>渠道 / 上游</th>
+            <th>调用方</th>
             <th>状态</th>
             <th class="num">耗时</th>
             <th class="num">Token（入/出）</th>
@@ -287,6 +371,20 @@ async function openDetail(l: UsageLog) {
               <div>{{ l.provider_name || '—' }}</div>
               <div v-if="l.upstream_name" class="muted" style="font-size: 11.5px; margin-top: 1px">
                 <span class="mono">{{ l.upstream_name }}</span>
+              </div>
+            </td>
+            <td class="dim">
+              <div class="row" style="gap: 5px; align-items: center; flex-wrap: nowrap">
+                <span class="clamp-1" :title="l.api_key_name">{{ l.api_key_name || '—' }}</span>
+                <button
+                  v-if="l.api_key_name"
+                  class="btn btn-sm btn-ghost"
+                  style="padding: 0 5px; font-size: 11px; line-height: 1.4; flex: none"
+                  :title="`屏蔽「${l.api_key_name}」的调用记录`"
+                  @click.stop="blockKey(l.api_key_name)"
+                >
+                  ⊘
+                </button>
               </div>
             </td>
             <td>
