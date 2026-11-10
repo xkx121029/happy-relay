@@ -181,9 +181,12 @@ SSE 注释行，把边缘的响应缓冲区撑满，逼它把已经收到的东�
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"stream_pad_kb":16}' \
+  -d '{"stream_pad_kb":"16"}' \
   http://<NAS>:8787/open/v1/settings
 ```
+
+注意：设置接口接收 `map[string]string`，值必须是字符串 `"16"`，传数字 `16` 会返回 400。
+带面板密码也可以走 `POST /api/settings`，请求头换成 `X-Admin-Password`。
 
 **为什么还标成实验性**：缓冲区大小已经实测出来（约 12.3 KB，见上），
 但还有一个未解的点——
