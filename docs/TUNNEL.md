@@ -56,6 +56,13 @@ relay 侧做了两件事防挂起：上游 1.2s 不出字就抢发一个 role �
 
 **这意味着：relay 侧对「流式挂起」已经没有优化空间了，瓶颈在隧道。**
 
+2026-11-10 加固：`runChat` 进入 `in.Stream` 分支后立刻调用 `sseWriter.start()`，
+不等首个增量、心跳或 1.2s 抢发，就写出 `200 + Content-Type: text/event-stream` 并 `Flush()`。
+所有前置校验（鉴权、模型解析、上下文、限速）仍在写头之前完成，后续上游错误走流内 error 事件。
+`TestStreamHeadersSentBeforeUpstreamResponds` 模拟上游连响应头都不发，实测客户端 **2.2ms** 拿到响应头。
+这只保证**源站**即时回头；不理会 Flush / `X-Accel-Buffering: no` 的缓冲型边缘仍会把响应头一并扣住，
+外网现象不变。判别外网问题时仍以「本机直连 vs 外网域名」的 `probe-wire.mjs` 对照为准。
+
 ### 2. 300s 硬顶
 
 上游首字节超过 300s，边缘直接返回 `504 Gateway Time-out`，客户端一个字节都收不到。

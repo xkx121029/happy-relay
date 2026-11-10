@@ -133,6 +133,8 @@ data: [DONE]
 
 无论上游是 OpenAI、Gemini 还是 Anthropic，出去的格式都统一成这样，客户端只需实现一套解析。
 
+**响应头时序**：`stream` 只接受 JSON 布尔值 `true`。前置校验通过后，源站立即写出 `200 + Content-Type: text/event-stream` 并 Flush，不依赖上游首个响应头或正文；上游长时间沉默时 1.2s 抢发首帧，错误通过流内 `data: {"error":...}` 事件返回。未传 `stream:true`（包括字符串 `"true"`）则走非流式，按 OpenAI 语义必须等完整 JSON 生成完才回包。若经第三方反代/内网穿透访问，边缘可能连响应头一起缓冲，需用直连 NAS 与外网域名做 `probe-wire.mjs` 对照，详见 `docs/TUNNEL.md`。
+
 工具调用（function calling）同样按 OpenAI 格式透传与回传；流式下 `tool_calls` 的 `arguments` 已做分片拼接。
 
 思考等级（可选）：请求体里带 `reasoning_effort` 即可，转运层会按渠道类型翻译成上游真正认识的参数。

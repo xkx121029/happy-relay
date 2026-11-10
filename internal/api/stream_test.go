@@ -189,6 +189,61 @@ func TestStreamPreludeBeatsSilentUpstream(t *testing.T) {
 	t.Logf("首发帧 %v（上游沉默 %v），role 帧 1 次，正文 %q，finish=%s", firstAt, silence, strings.Join(contents, ""), finish)
 }
 
+// TestStreamHeadersSentBeforeUpstreamResponds 回归「第三方要等整段生成完才拿到响应头」。
+// 上游连响应头都不发时，relay 仍应立刻给客户端 200 + SSE 头；后续上游错误走流内事件。
+// 旧实现把 WriteHeader+Flush 挂在首次输出，响应头要等首个增量、心跳或 1.2s 抢发。
+func TestStreamHeadersSentBeforeUpstreamResponds(t *testing.T) {
+	release := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release // 模拟上游排队/深度思考：迟迟连响应头都不发
+		w.Header().Set("Content-Type", "text/event-stream")
+		f := w.(http.Flusher)
+		_, _ = w.Write([]byte(`data: {"id":"u1","choices":[{"index":0,"delta":{"content":"迟到的内容"},"finish_reason":"stop"}]}` + "\n\n"))
+		f.Flush()
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		f.Flush()
+	}))
+	t.Cleanup(up.Close)
+
+	s := finishReasonServer(t)
+	key := setupWBRoute(t, s, up.URL)
+	srv := httptest.NewServer(s.Handler())
+	t.Cleanup(srv.Close)
+
+	req, err := http.NewRequest("POST", srv.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("构造请求失败：%v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+
+	t0 := time.Now()
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("请求失败：%v", err)
+	}
+	headerAt := time.Since(t0)
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	// 最后注册的 cleanup 最先执行：先放上游，再关响应、关测试服务器，避免 Close 卡住。
+	t.Cleanup(func() { close(release) })
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, "text/event-stream") {
+		t.Fatalf("期望 SSE Content-Type，实际 %q", got)
+	}
+	if got := resp.Header.Get("X-Accel-Buffering"); got != "no" {
+		t.Fatalf("期望关闭反代缓冲，实际 X-Accel-Buffering=%q", got)
+	}
+	// 1.2s 抢发前的响应头才算「与上游解耦」；留 800ms 容纳本机调度抖动。
+	if headerAt > 800*time.Millisecond {
+		t.Fatalf("响应头等了 %v，仍在等上游或首次输出", headerAt)
+	}
+	t.Logf("上游尚未返回时，客户端在 %v 收到 200 + SSE 响应头", headerAt)
+}
+
 func TestSSEPadFillsBufferAndStaysProtocolSafe(t *testing.T) {
 	rec := httptest.NewRecorder()
 	w := newSSEWriter(rec)

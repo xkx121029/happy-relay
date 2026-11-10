@@ -376,6 +376,10 @@ func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKe
 
 	if in.Stream {
 		sse := newSSEWriter(w)
+		// 流式请求的响应头必须和上游响应解耦：进入流式分支就写出 200 + SSE 头并 Flush，
+		// 不等首个增量、心跳或 1.2s 抢发。所有前置校验已在上面完成，后续上游错误
+		// 走流内 error 事件，不会夹在「已发头」和 HTTP 4xx/5xx 之间。
+		sse.start()
 		created := time.Now().Unix()
 		id := "chatcmpl-" + shortID()
 		var contentBuf, reasoningBuf strings.Builder
