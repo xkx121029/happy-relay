@@ -189,6 +189,11 @@ func (a *AccountAdapter) adapterFor(p store.Provider) (channel.Adapter, error) {
 // 上游一律按流式请求（客户端实现就是流式），下游要不要流由 emit 决定：
 // 非流式时把 SSE 聚合成完整响应再返回。
 func (a *AccountAdapter) Chat(ctx context.Context, up Upstream, m store.Model, in *ChatInput, emit StreamFunc) (*ChatOutput, error) {
+	// 上游只支持流式；emit 为 nil（客户端非流式请求）时换空 emit，
+	// consumeStream 的聚合逻辑照常收集完整响应，否则调用即 panic（2026-12-05 线上事故）。
+	if emit == nil {
+		emit = func(StreamDelta) error { return nil }
+	}
 	// 令牌临期/为空时先用 refresh_token 换一次并落库，再取凭据。
 	a.prepare(ctx, &up.Provider)
 	ad, err := a.adapterFor(up.Provider)
