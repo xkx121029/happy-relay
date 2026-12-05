@@ -12,7 +12,8 @@ export default defineConfig({
   },
   build: {
     outDir: '../internal/api/webdist',
-    emptyOutDir: true,
+    // 沙箱环境下 Vite 的目录清空会走 safe-delete 并超时；产物目录由部署脚本自行管理。
+    emptyOutDir: false,
     target: 'es2020',
     rollupOptions: {
       output: {

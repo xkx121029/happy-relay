@@ -289,6 +289,9 @@ func (s *Server) handleWBTrial(w http.ResponseWriter, r *http.Request) {
 			delete(m, relay.MetaRestrictedAt)
 			delete(m, relay.MetaRestrictedReason)
 			delete(m, relay.MetaLastProbe)
+			// 清除受限顺带解除 4028 自动锁定：用户手动判定可以提前入池。
+			delete(m, relay.MetaAutoLockUntil)
+			delete(m, relay.MetaAutoLockReason)
 		}); err != nil {
 			writeErr(w, http.StatusInternalServerError, "internal_error", err.Error())
 			return

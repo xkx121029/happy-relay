@@ -10,6 +10,24 @@ export function fmtTime(ts: string): string {
   )}:${pad(d.getSeconds())}`
 }
 
+/** 只取日期部分（YYYY-MM-DD），日志表窄屏拆分显示用 */
+export function fmtDate(ts: string): string {
+  if (!ts) return ''
+  const d = new Date(ts)
+  if (Number.isNaN(d.getTime())) return ''
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
+
+/** 只取时刻部分（HH:MM:SS），日志表窄屏拆分显示用 */
+export function fmtClock(ts: string): string {
+  if (!ts) return ''
+  const d = new Date(ts)
+  if (Number.isNaN(d.getTime())) return ts
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
 export function fmtDay(ts: string): string {
   if (!ts) return '—'
   return ts.slice(5, 10)

@@ -58,6 +58,11 @@ func (s *Server) registerOpenRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /open/v1/catalog/{id}", s.openCatalogSave)
 	mux.HandleFunc("DELETE /open/v1/catalog/{id}", s.openCatalogDelete)
 
+	// ---- 意图路由 ----
+	mux.HandleFunc("GET /open/v1/intent", s.handleIntentGet)
+	mux.HandleFunc("POST /open/v1/intent", s.handleIntentSave)
+	mux.HandleFunc("POST /open/v1/intent/resolve", s.handleIntentResolve)
+
 	// ---- 免费模型识别 ----
 	mux.HandleFunc("GET /open/v1/free", s.handleFreeModels)
 	mux.HandleFunc("GET /open/v1/models/blocked", s.handleModelsBlocked)

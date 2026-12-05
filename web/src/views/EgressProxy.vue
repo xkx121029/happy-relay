@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
 import Modal from '../components/Modal.vue'
+import NavIcon from '../components/NavIcon.vue'
 import { api, type WbProxyEntry, type WbProxyProbeResult } from '../api'
 import { confirmDialog, toast } from '../store'
 import { copyText } from '../utils'
@@ -189,7 +190,7 @@ function quarantineLeft(t?: string) {
           <tr v-for="p in list" :key="p.id">
             <td>
               <div style="font-weight: 600">{{ p.label || '—' }}</div>
-              <div class="muted" style="font-size: 11.5px">#{{ p.id }}</div>
+              <div class="muted" style="font-size: 11px">#{{ p.id }}</div>
             </td>
             <td>
               <div class="row" style="gap: 6px">
@@ -237,7 +238,7 @@ function quarantineLeft(t?: string) {
     </div>
 
     <div v-else class="card empty">
-      <div class="empty-icon">🌐</div>
+      <div class="empty-icon"><NavIcon name="globe" /></div>
       <div class="big">出口代理池是空的</div>
       <div>池子为空时，所有 WorkBuddy 账号<strong>保持直连</strong>。添加代理后，系统会自动给账号分配出口 IP。</div>
       <div class="empty-cta">
@@ -330,21 +331,21 @@ function quarantineLeft(t?: string) {
 .reject-list {
   max-height: 160px;
   overflow: auto;
-  background: var(--bg-soft, #f5f7fb);
-  border: 1px solid var(--border, #e5e8ef);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
   border-radius: 8px;
   padding: 8px 10px;
 }
 .reject-item {
   font-family: var(--mono, monospace);
-  font-size: 12px;
+  font-size: 13px;
   color: var(--danger, #d33);
   padding: 2px 0;
   word-break: break-all;
 }
 .result-box {
-  background: var(--bg-soft, #f5f7fb);
-  border: 1px solid var(--border, #e5e8ef);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
   border-radius: 10px;
   padding: 14px;
 }

@@ -2,36 +2,15 @@
 import { computed, nextTick, onMounted, onUpdated, ref } from 'vue'
 import { api } from '../api'
 import { renderMarkdown } from '../utils'
+import type { AgentMsg } from '../agent/types'
+import { stepName, summaryShort, toolView } from '../agent/toolView'
+import { clearChatStorage, restoreChat, saveChat, type SaveResult } from '../agent/storage'
 
-// ---------- 站内 Agent 聊天核心（悬浮球与独立 Agent 页共用） ----------
+// ---------- 站内 Agent 聊天核心 ----------
 // 主模型以与用户相同的管理权限跑工具循环：查配置、建模型、改设置、删秘钥……
-// 会话存 localStorage（两处入口共享同一份对话）；回答支持轻量 markdown；
-// 删除类操作由「同意执行」确认条驱动；支持中途停止。
-
-interface AgentStep {
-  action: string
-  ok: boolean
-  summary?: string
-  error?: string
-  detail?: string // 完整原始结果（后端未截断），可展开查看
-}
-// 交互引导卡：后端 reply 附带，前端渲染成秘钥输入框/选项卡
-interface AgentAsk {
-  kind: 'secret' | 'choice'
-  label?: string
-  options?: string[]
-  multi?: boolean
-  placeholder?: string
-}
-interface AgentMsg {
-  role: 'user' | 'assistant'
-  content: string
-  steps?: AgentStep[]
-  systemModel?: string
-  latencyMS?: number
-  ask?: AgentAsk
-  askDone?: boolean // 引导卡已被用户响应，之后只读展示
-}
+// 回答支持轻量 markdown；删除类操作由「同意执行」确认条驱动；支持中途停止。
+// 会话持久化在 localStorage（见 ../agent/storage.ts，含配额降级）；
+// 工具结果的富视图在 ../agent/toolView.ts，类型定义在 ../agent/types.ts。
 
 const busy = ref(false)
 const input = ref('')
@@ -84,36 +63,27 @@ function toggleStep(mi: number, si: number) {
   stepExp.value[k] = !stepExp.value[k]
 }
 
-const STORAGE_KEY = 'agent.chat.v1'
+// 会话持久化的分级降级逻辑在 ../agent/storage.ts：
+// 先保内容、再保详情、最后保最近几条；写不进去会如实回报，不再静默吞掉。
+const saveState = ref<SaveResult>('ok')
 
-// 本地留存的对话条数上限。
-// 原来只留 40 条：长对话超过 40 条后，刷新页面或重开 Agent 就会凭空少一大截上下文，
-// 表现为「agent 忘了 / 答不全」。localStorage 单条约 5MB，200 条足够放下。
-const MAX_SAVED_MESSAGES = 200
+function persist() {
+  saveState.value = saveChat(msgs.value)
+}
 
-function saveChat() {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(msgs.value.slice(-MAX_SAVED_MESSAGES)))
-  } catch {}
-}
-function restoreChat() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY)
-    if (raw) {
-      const arr = JSON.parse(raw)
-      if (Array.isArray(arr) && arr.length) msgs.value = arr
-    }
-  } catch {}
-}
 function clearChat() {
   stop()
   msgs.value = []
-  try {
-    localStorage.removeItem(STORAGE_KEY)
-  } catch {}
+  askInputs.value = {}
+  askSel.value = {}
+  stepExp.value = {}
+  saveState.value = 'ok'
+  clearChatStorage()
 }
 
-onMounted(restoreChat)
+onMounted(() => {
+  msgs.value = restoreChat()
+})
 
 // ---------- 轻量 markdown：与调试台共用 utils.renderMarkdown（转义在前，防 XSS） ----------
 // 给回复里的代码块注入「复制」按钮（v-html 内容无法直接绑事件，故 DOM 后处理）。
@@ -164,152 +134,6 @@ async function scrollBottom() {
   if (bodyEl.value) bodyEl.value.scrollTop = bodyEl.value.scrollHeight
 }
 
-// ---------- 工具名 → 中文标签 ----------
-const actionLabel: Record<string, string> = {
-  list_models: '查看模型',
-  save_model: '保存模型',
-  delete_model: '删除模型',
-  list_providers: '查看渠道',
-  save_provider: '保存渠道',
-  list_catalog: '查模型库',
-  get_settings: '读取设置',
-  save_settings: '修改设置',
-  list_keys: '查看秘钥',
-  save_key: '保存秘钥',
-  delete_key: '删除秘钥',
-  list_skills: '查看技能',
-  save_skill: '保存技能',
-  delete_skill: '删除技能',
-  auto_aggregate: '多模态聚合',
-  list_logs: '查看日志',
-  upstream_stats: '上游画像',
-  clear_logs: '清空日志',
-  list_tasks: '查看任务',
-  delete_task: '删除任务',
-  test_provider: '探测渠道',
-  probe_upstream: '探测上游',
-  failover: '自动恢复',
-  reset_provider: '复位熔断',
-  list_health: '巡检记录',
-  self_check: '配置自省',
-  test_notify: '测试通知',
-  feishu_status: '飞书状态',
-  export_backup: '导出备份',
-}
-
-function stepName(s: AgentStep): string {
-  return actionLabel[s.action] || s.action
-}
-
-// ---------- 工具结果富 UI：列表/设置类工具直接渲染成卡片，而不是裸 JSON ----------
-interface ToolCell {
-  t: string
-  cls?: string // ok=启用绿 off=停用灰 cap=类型徽标
-}
-interface ToolView {
-  cols: string[]
-  rows: ToolCell[][]
-  more: number // 未展示的剩余条数
-}
-const TOOL_MAX_ROWS = 12
-const toolViewCache = new WeakMap<object, ToolView | null>()
-
-// tt 取步骤对应富视图（WeakMap 缓存，避免流式重渲时反复 JSON.parse）。
-function tt(s: AgentStep): ToolView | null {
-  if (toolViewCache.has(s)) return toolViewCache.get(s) as ToolView | null
-  const v = buildToolView(s)
-  toolViewCache.set(s, v)
-  return v
-}
-
-function jarr(s: AgentStep): any[] | null {
-  if (!s.detail) return null
-  try {
-    const d = JSON.parse(s.detail)
-    return Array.isArray(d) ? d : null
-  } catch {
-    return null
-  }
-}
-function c(t: any, cls?: string): ToolCell {
-  return { t: String(t ?? ''), cls }
-}
-const capLabel = (v: any) =>
-  ({ chat: '对话', image: '绘图', video: '视频', embedding: '向量', speech: '语音', transcribe: '转写' }[String(v)] || String(v || '—'))
-const statusCell = (on: any) => c(on ? '启用' : '停用', on ? 'ok' : 'off')
-const trunc = (v: any, n: number) => {
-  const t = String(v ?? '')
-  return t.length > n ? t.slice(0, n) + '…' : t
-}
-const SENSITIVE = /(secret|pass|token|key|cipher)/i
-
-function buildToolView(s: AgentStep): ToolView | null {
-  const arr = jarr(s)
-  let cols: string[]
-  let rows: ToolCell[][]
-  switch (s.action) {
-    case 'list_models':
-      if (!arr) return null
-      cols = ['模型', '类型', '上游', '状态']
-      rows = arr.map((m) => [
-        c(m.name, 'name'),
-        c(capLabel(m.capability), 'cap'),
-        c((m.inputs?.length ?? 0) + ' 个'),
-        statusCell(m.enabled),
-      ])
-      break
-    case 'list_providers':
-      if (!arr) return null
-      cols = ['渠道', '平台', '密钥数', '状态']
-      rows = arr.map((p) => [c(p.name, 'name'), c(p.kind, 'cap'), c(p.api_key_count ?? 0), statusCell(p.enabled)])
-      break
-    case 'list_keys':
-      if (!arr) return null
-      cols = ['秘钥', '可用模型', '状态']
-      rows = arr.map((k) => [
-        c(k.name, 'name'),
-        c(Array.isArray(k.models) && k.models.length ? trunc(k.models.join('、'), 36) : '全部模型'),
-        statusCell(k.enabled),
-      ])
-      break
-    case 'list_skills':
-      if (!arr) return null
-      cols = ['技能', '类型', '说明', '状态']
-      rows = arr.map((k) => [c(k.name, 'name'), c(capLabel(k.capability), 'cap'), c(trunc(k.description, 40)), statusCell(k.enabled)])
-      break
-    case 'get_settings':
-    case 'feishu_status': {
-      if (!s.detail) return null
-      let obj: Record<string, string> | null = null
-      try {
-        obj = JSON.parse(s.detail)
-      } catch {}
-      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null
-      cols = ['配置项', '值']
-      rows = Object.keys(obj)
-        .sort()
-        .map((k) => [
-          c(k, 'name'),
-          SENSITIVE.test(k) && obj[k] ? c('••••••（已配置）', 'off') : c(trunc(obj[k], 60) || '—'),
-        ])
-      break
-    }
-    default:
-      return null
-  }
-  const cap = s.action === 'get_settings' ? 20 : TOOL_MAX_ROWS
-  const more = Math.max(0, rows.length - cap)
-  return { cols, rows: rows.slice(0, cap), more }
-}
-
-// summaryShort：富卡片已展示结构化结果时，把 summary 里的裸 JSON 尾巴剪掉。
-function summaryShort(s: AgentStep): string {
-  if (!tt(s) || !s.summary) return s.summary
-  const idx = s.summary.search(/：\s*[\[{]/)
-  if (idx >= 0) return s.summary.slice(0, idx)
-  if (/^[\[{]/.test(s.summary.trim())) return '读取成功，结果如下'
-  return s.summary
-}
 
 // 该消息是否正处于「流式执行中」：是最后一条 + busy + 尚无最终回复
 function isLive(i: number): boolean {
@@ -350,11 +174,19 @@ const WELCOME_CARDS = [
   { icon: '⌘', title: '管秘钥', desc: '分发 / 限速 / 过期管理', q: '看看现在有哪些秘钥' },
 ]
 
+// 停止本轮：必须同时解除 busy，否则输入框会永久停在「停止」按钮上。
+// 原实现只 abort 不管 busy，取消后界面就再也发不出消息。
 function stop() {
-  if (abortCtrl) {
-    abortCtrl.abort()
-    abortCtrl = null
+  const ctrl = abortCtrl
+  abortCtrl = null
+  if (ctrl) ctrl.abort()
+  if (!busy.value) return
+  busy.value = false
+  const last = msgs.value[msgs.value.length - 1]
+  if (last && last.role === 'assistant' && !last.content) {
+    last.content = '⚠ 已停止本轮执行（已完成的步骤见上方时间线）。'
   }
+  persist()
 }
 
 function runTurn(text: string) {
@@ -365,34 +197,58 @@ function runTurn(text: string) {
     .filter((m) => m.content && !m.content.startsWith('⚠'))
     .map((m) => ({ role: m.role, content: m.content }))
   busy.value = true
-  abortCtrl = new AbortController()
+  const ctrl = new AbortController()
+  abortCtrl = ctrl
   // 先放一个空的助手占位气泡，流式事件会逐步往里塞步骤与最终回复。
   const ai = msgs.value.push({ role: 'assistant', content: '', steps: [] }) - 1
   scrollBottom()
-  api.agentChatStream(history, {
-    onStep: (step) => {
-      msgs.value[ai].steps!.push(step)
+  api
+    .agentChatStream(
+      history,
+      {
+        onStep: (step) => {
+          msgs.value[ai].steps!.push(step)
+          scrollBottom()
+        },
+        onReply: (r) => {
+          msgs.value[ai].content = r.reply
+          msgs.value[ai].systemModel = r.system_model
+          msgs.value[ai].latencyMS = r.latency_ms
+          msgs.value[ai].ask = r.ask
+          scrollBottom()
+        },
+        onError: (msg) => {
+          const m = msgs.value[ai]
+          if (!m) return
+          if (!m.content) m.content = '⚠ ' + msg
+          else m.content += '\n⚠ ' + msg
+          scrollBottom()
+        },
+        onDone: () => {
+          // 正常收尾：只解除属于自己的忙碌态，避免误清新一轮的状态。
+          if (abortCtrl === ctrl) {
+            abortCtrl = null
+            busy.value = false
+          }
+        },
+      },
+      ctrl.signal,
+    )
+    .finally(() => {
+      // 兜底：无论正常结束、报错还是用户中途取消，都要回到「可再次输入」的状态。
+      // 取消发生在 fetch 阶段时不会触发 onDone（api.ts 里 AbortError 直接 return），
+      // 这正是之前「点了停止就再也发不出消息」的根因。
+      if (abortCtrl === ctrl) {
+        abortCtrl = null
+        busy.value = false
+      }
+      const m = msgs.value[ai]
+      if (m && !m.content && !m.steps?.length) {
+        m.content = '⚠ 本轮没有返回任何结果，请重试或检查「系统级 AI 模型」配置。'
+      }
+      persist()
       scrollBottom()
-    },
-    onReply: (r) => {
-      msgs.value[ai].content = r.reply
-      msgs.value[ai].systemModel = r.system_model
-      msgs.value[ai].latencyMS = r.latency_ms
-      msgs.value[ai].ask = r.ask
-      scrollBottom()
-    },
-    onError: (msg) => {
-      if (msgs.value[ai] && !msgs.value[ai].content) msgs.value[ai].content = '⚠ ' + msg
-      else if (msgs.value[ai]) msgs.value[ai].content += '\n⚠ ' + msg
-      scrollBottom()
-    },
-    onDone: () => {
-      busy.value = false
-      abortCtrl = null
-      saveChat()
-      scrollBottom()
-    },
-  }, abortCtrl.signal)
+    })
 }
 
 function send() {
@@ -467,18 +323,18 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
                     </div>
                     <span class="ai-step-txt">{{ s.error || summaryShort(s) }}</span>
                     <!-- 工具结果富 UI：列表/设置类渲染成卡片 -->
-                    <div v-if="tt(s)" class="toolcard">
+                    <div v-if="toolView(s)" class="toolcard">
                       <table>
                         <thead>
-                          <tr><th v-for="col in tt(s)!.cols" :key="col">{{ col }}</th></tr>
+                          <tr><th v-for="col in toolView(s)!.cols" :key="col">{{ col }}</th></tr>
                         </thead>
                         <tbody>
-                          <tr v-for="(r, ri) in tt(s)!.rows" :key="ri">
+                          <tr v-for="(r, ri) in toolView(s)!.rows" :key="ri">
                             <td v-for="(cell, ci) in r" :key="ci" :class="cell.cls">{{ cell.t }}</td>
                           </tr>
                         </tbody>
                       </table>
-                      <div v-if="tt(s)!.more > 0" class="toolcard-more">还有 {{ tt(s)!.more }} 条未展开，点「详情」看全部</div>
+                      <div v-if="toolView(s)!.more > 0" class="toolcard-more">还有 {{ toolView(s)!.more }} 条未展开，点「详情」看全部</div>
                     </div>
                     <pre v-if="s.detail && stepExpanded(i + '-' + j)" class="ai-step-detail">{{ s.detail }}</pre>
                   </div>
@@ -548,7 +404,7 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
       </template>
     </div>
 
-    <!-- 输入区：悬浮卡 -->
+    <!-- 输入区 -->
     <div class="ac-input-wrap">
       <div class="ac-input">
         <textarea
@@ -571,6 +427,8 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
       <div class="ac-input-hint">
         <span>Enter 发送 · Shift+Enter 换行</span>
         <span v-if="busy" class="ac-hint-busy">执行中，可点 ■ 停止</span>
+        <span v-else-if="saveState === 'degraded'" class="ac-hint-warn">会话已压缩保存，历史「详情」不再保留</span>
+        <span v-else-if="saveState === 'failed'" class="ac-hint-bad">会话未能保存：浏览器存储已满</span>
       </div>
     </div>
   </div>
@@ -607,7 +465,7 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
   margin: 0 auto 14px;
   display: grid;
   place-items: center;
-  font-size: 26px;
+  font-size: 28px;
   color: #fff;
   border-radius: 16px;
   background: linear-gradient(135deg, var(--accent), var(--accent-2));
@@ -615,12 +473,12 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
 }
 .ac-hero-title {
   margin: 0 0 6px;
-  font-size: 19px;
+  font-size: 20px;
 }
 .ac-hero-sub {
   margin: 0 auto 20px;
   max-width: 420px;
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.7;
   color: var(--text-mute);
 }
@@ -658,7 +516,7 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
   color: var(--text);
 }
 .ac-card-desc {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--text-mute);
 }
 .ac-chips {
@@ -669,7 +527,7 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
 }
 .ai-chip {
   padding: 6px 12px;
-  font-size: 12px;
+  font-size: 13px;
   background: transparent;
   border: 1px solid var(--border);
   border-radius: 999px;
@@ -705,7 +563,7 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
   border-radius: 9px;
   display: grid;
   place-items: center;
-  font-size: 12px;
+  font-size: 13px;
   margin-top: 2px;
 }
 .ai-avatar.user {
@@ -722,7 +580,7 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
   min-width: 0;
   padding: 10px 14px;
   border-radius: 14px;
-  font-size: 13.5px;
+  font-size: 13px;
   line-height: 1.7;
 }
 .ai-bubble.user {
@@ -783,7 +641,7 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
   border-radius: 50%;
   display: grid;
   place-items: center;
-  font-size: 10px;
+  font-size: 11px;
   z-index: 1;
   background: var(--bg-elev);
   border: 1px solid var(--ok);
@@ -816,7 +674,7 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
   gap: 8px;
 }
 .ai-step-name {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text);
 }
@@ -833,7 +691,7 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
 }
 .ai-step-txt {
   display: block;
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text-mute);
   margin-top: 1px;
   word-break: break-all;
@@ -864,12 +722,12 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
 .toolcard table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 11.5px;
+  font-size: 11px;
 }
 .toolcard th {
   text-align: left;
   padding: 6px 10px;
-  font-weight: 500;
+  font-weight: 400;
   color: var(--text-mute);
   border-bottom: 1px solid var(--border);
   background: var(--bg-hover);
@@ -912,7 +770,7 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
   align-items: center;
   gap: 8px;
   color: var(--text-mute);
-  font-size: 12.5px;
+  font-size: 13px;
   padding: 2px 0;
 }
 .typing {
@@ -949,7 +807,7 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
   display: flex;
   gap: 8px;
   margin-top: 8px;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-mute);
 }
 .ac-model {
@@ -998,7 +856,7 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
   opacity: 0.55;
 }
 .ai-ask-label {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text);
   margin-bottom: 8px;
@@ -1024,7 +882,7 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
   border-radius: 999px;
   background: var(--bg-elev);
   color: var(--text-dim);
-  font-size: 12px;
+  font-size: 13px;
   font-family: var(--mono);
   cursor: pointer;
   transition: transform 0.12s, border-color 0.12s, color 0.12s, background 0.12s;
@@ -1049,15 +907,15 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
   margin-top: 9px;
 }
 .ai-ask-tip {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--text-mute);
 }
 .ai-ask-muted {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text-mute);
 }
 .ai-confirm-tip {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--text-mute);
 }
 
@@ -1084,7 +942,7 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
   border: none;
   background: transparent;
   color: var(--text);
-  font-size: 13.5px;
+  font-size: 13px;
   line-height: 1.6;
   resize: none;
   outline: none;
@@ -1103,7 +961,7 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
   border: none;
   display: grid;
   place-items: center;
-  font-size: 16px;
+  font-size: 15px;
   cursor: pointer;
   transition: 0.15s;
 }
@@ -1131,11 +989,18 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
   display: flex;
   justify-content: space-between;
   padding: 6px 6px 0;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-mute);
 }
 .ac-hint-busy {
   color: var(--accent-text);
+}
+/* 会话持久化降级提示：需要用户知道「刷新后详情看不到了」 */
+.ac-hint-warn {
+  color: var(--warning, var(--text-mute));
+}
+.ac-hint-bad {
+  color: var(--danger);
 }
 
 /* ---------- 窄屏适配 ---------- */
@@ -1153,7 +1018,7 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
   }
   .ai-bubble {
     padding: 9px 12px;
-    font-size: 14px;
+    font-size: 15px;
   }
   /* 工具表格超宽时横向滑动，不撑破气泡 */
   .toolcard {
@@ -1171,7 +1036,7 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
   .ac-hero-logo {
     width: 48px;
     height: 48px;
-    font-size: 22px;
+    font-size: 28px;
   }
   .ac-input-wrap {
     padding: 8px 10px 10px;

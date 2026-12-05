@@ -3,6 +3,8 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -335,6 +337,86 @@ func TestAgentResultTextNonArrayFallback(t *testing.T) {
 	}
 }
 
+// TestExtractAgentTurnSplitObjects 复现线上 bug：模型把指令拆成两段并带尾随逗号，
+// 裸 {"think":…,} + {"action":…} 曾被当成最终答复展示给用户。必须合并解析成一条指令。
+func TestExtractAgentTurnSplitObjects(t *testing.T) {
+	raw := "{\"think\":\"工具结果尚未回灌，重新拉取对外模型清单以确认需要扩上游的模型及其现有 inputs\",}\n" +
+		`{"action":"list_models","params":{}}`
+	turn, text, ok := extractAgentTurn(raw)
+	if !ok {
+		t.Fatalf("拆成两段的指令应能被解析，raw=%s", raw)
+	}
+	if turn.Action != "list_models" {
+		t.Fatalf("action 应为 list_models，实际 %q（text=%s）", turn.Action, text)
+	}
+	if !strings.Contains(turn.Think, "工具结果尚未回灌") {
+		t.Fatalf("think 应被合并保留，实际 %q", turn.Think)
+	}
+	if !json.Valid([]byte(text)) {
+		t.Fatalf("回灌的 text 必须是合法 JSON：%s", text)
+	}
+	var round agentTurn
+	if err := json.Unmarshal([]byte(text), &round); err != nil || round.Action != "list_models" {
+		t.Fatalf("回灌 text 二次解析失败：err=%v text=%s", err, text)
+	}
+}
+
+// TestExtractAgentTurnTrailingComma 单个对象带尾随逗号仍可执行。
+func TestExtractAgentTurnTrailingComma(t *testing.T) {
+	raw := `{"think":"先看看","action":"list_models","params":{},}`
+	turn, _, ok := extractAgentTurn(raw)
+	if !ok || turn.Action != "list_models" {
+		t.Fatalf("尾随逗号对象应可解析，ok=%v turn=%+v", ok, turn)
+	}
+}
+
+// TestExtractAgentTurnNormal 标准单对象走快路径：字段齐全、text 原样返回。
+func TestExtractAgentTurnNormal(t *testing.T) {
+	raw := `{"think":"ok","reply":"已完成","settings":{"compact":"off"}}`
+	turn, text, ok := extractAgentTurn(raw)
+	if !ok || turn.Reply != "已完成" || len(turn.Settings) != 1 {
+		t.Fatalf("标准对象解析异常：ok=%v turn=%+v", ok, turn)
+	}
+	if text != raw {
+		t.Fatalf("快路径 text 应原样返回：got %q", text)
+	}
+}
+
+// TestExtractAgentTurnGarbage 非 JSON 输出不应被误判为指令。
+func TestExtractAgentTurnGarbage(t *testing.T) {
+	for _, raw := range []string{"", "你好，我来帮你", "[1,2,3]"} {
+		if _, _, ok := extractAgentTurn(raw); ok {
+			t.Fatalf("非指令内容不应解析成功：%q", raw)
+		}
+	}
+}
+
+// TestStripTrailingCommas 只删字符串外的结构逗号，字符串内的逗号原样保留。
+func TestStripTrailingCommas(t *testing.T) {
+	got := stripTrailingCommas(`{"think":"a,b,}","params":{"x":1,},}`)
+	var v map[string]any
+	if err := json.Unmarshal([]byte(got), &v); err != nil {
+		t.Fatalf("清洗后应是合法 JSON：%v, got=%s", err, got)
+	}
+	if v["think"] != "a,b,}" {
+		t.Fatalf("字符串内逗号不应被删：%v", v["think"])
+	}
+}
+
+// TestAgentJSONKeyRe 裸 JSON 骨架命中，普通中文回复不误伤。
+func TestAgentJSONKeyRe(t *testing.T) {
+	for _, s := range []string{`{"think":"…"}`, `{"action":"list_models","params":{}}`, `{"reply":"hi"}`} {
+		if !agentJSONKeyRe.MatchString(s) {
+			t.Fatalf("应命中裸 JSON 骨架：%s", s)
+		}
+	}
+	for _, s := range []string{"已为你创建模型", "请提供 API Key", "连接超时"} {
+		if agentJSONKeyRe.MatchString(s) {
+			t.Fatalf("普通回复不应命中：%s", s)
+		}
+	}
+}
+
 // TestParamsLimitCaps 上限封顶要生效，模型不能一次拖走几千条。
 func TestParamsLimitCaps(t *testing.T) {
 	if got := paramsLimit(map[string]any{}, 50); got != 50 {
@@ -348,5 +430,118 @@ func TestParamsLimitCaps(t *testing.T) {
 	}
 	if got := paramsLimit(map[string]any{"limit": float64(-5)}, 50); got != 50 {
 		t.Fatalf("负数应回落到缺省值，实际 %d", got)
+	}
+}
+
+// TestRedactParams 凭据字段必须脱敏后再下发，且不能改动原始参数（工具还要用）。
+func TestRedactParams(t *testing.T) {
+	in := map[string]any{
+		"base_url": "https://api.example.com/v1",
+		"api_key":  "sk-live-1234567890",
+		"api_keys": []any{"sk-a", "sk-b"},
+		"inputs":   []any{map[string]any{"provider_id": float64(3), "secret": "s3cr3t"}},
+	}
+	out := redactParams(in)
+
+	if out["api_key"] != redactedMarker {
+		t.Fatalf("api_key 应被脱敏，实际 %v", out["api_key"])
+	}
+	if out["api_keys"] != redactedMarker {
+		t.Fatalf("api_keys 应被脱敏，实际 %v", out["api_keys"])
+	}
+	// 非敏感字段原样保留
+	if out["base_url"] != "https://api.example.com/v1" {
+		t.Fatalf("base_url 不应被改，实际 %v", out["base_url"])
+	}
+	// 嵌套层同样脱敏
+	ins, _ := out["inputs"].([]any)
+	if len(ins) != 1 {
+		t.Fatalf("inputs 结构应保留，实际 %v", out["inputs"])
+	}
+	nested, _ := ins[0].(map[string]any)
+	if nested["secret"] != redactedMarker {
+		t.Fatalf("嵌套 secret 应被脱敏，实际 %v", nested["secret"])
+	}
+	if nested["provider_id"] != float64(3) {
+		t.Fatalf("嵌套非敏感字段不应被改，实际 %v", nested["provider_id"])
+	}
+	// 原始参数必须完好：agentExec 还在用它落库
+	if in["api_key"] != "sk-live-1234567890" {
+		t.Fatalf("原始参数被污染：%v", in["api_key"])
+	}
+	if origin, _ := in["inputs"].([]any)[0].(map[string]any); origin["secret"] != "s3cr3t" {
+		t.Fatalf("嵌套原始参数被污染：%v", origin["secret"])
+	}
+	// 空凭据不糊占位符，避免前端显示「已脱敏」但其实没填
+	empty := redactParams(map[string]any{"api_key": "", "api_keys": []any{}})
+	if empty["api_key"] != "" {
+		t.Fatalf("空秘钥应保持空，实际 %v", empty["api_key"])
+	}
+	if arr, ok := empty["api_keys"].([]any); !ok || len(arr) != 0 {
+		t.Fatalf("空列表应保持空，实际 %v", empty["api_keys"])
+	}
+}
+
+// TestAgentRoundBudgets 工具轮与纠偏轮必须分开计：纠偏不能挤占工具额度。
+func TestAgentRoundBudgets(t *testing.T) {
+	if agentMaxToolRounds < 8 {
+		t.Fatalf("工具轮预算不应低于原来的一刀切上限 8，实际 %d", agentMaxToolRounds)
+	}
+	if agentMaxNudgeRounds < 2 {
+		t.Fatalf("纠偏轮至少留 2 次（协议 + 流程各一次），实际 %d", agentMaxNudgeRounds)
+	}
+	// 硬上限 = 工具 + 纠偏 + 冗余轮，保证不会出现「预算算错导致少跑一轮」
+	if agentMaxRoundsHard < agentMaxToolRounds+agentMaxNudgeRounds+1 {
+		t.Fatalf("硬上限 %d 不足以覆盖工具轮 %d + 纠偏轮 %d", agentMaxRoundsHard, agentMaxToolRounds, agentMaxNudgeRounds)
+	}
+	if agentTotalBudget <= 0 {
+		t.Fatalf("总预算必须为正")
+	}
+}
+
+// TestAgentPromptCoversAllTools 保证「执行层实现了什么」与「提示词告诉了模型什么」不脱节。
+//
+// 这个漂移长期看几乎必然发生：新增工具时改 agent_tools.go 的 switch 是一步到位，
+// 但很容易忘了在 agent_prompt.go 的清单里补一行——结果是模型永远不知道这个工具存在，
+// 用户提需求时它只能回答「我做不到」。反过来，清单里还写着已经删掉的工具则会诱导
+// 模型反复调用一个不存在的动作。所以两边都必须对齐。
+func TestAgentPromptCoversAllTools(t *testing.T) {
+	toolsSrc, err := os.ReadFile("agent_tools.go")
+	if err != nil {
+		t.Fatalf("读取 agent_tools.go 失败：%v", err)
+	}
+	promptSrc, err := os.ReadFile("agent_prompt.go")
+	if err != nil {
+		t.Fatalf("读取 agent_prompt.go 失败：%v", err)
+	}
+	prompt := string(promptSrc)
+
+	// 只认 switch 顶层的 case "xxx": 分支，那才是真正能执行的动作。
+	re := regexp.MustCompile(`(?m)^\tcase "([a-z_]+)":`)
+	names := re.FindAllStringSubmatch(string(toolsSrc), -1)
+	if len(names) < 20 {
+		t.Fatalf("只解析出 %d 个工具，解析规则可能失效了", len(names))
+	}
+	for _, m := range names {
+		name := m[1]
+		// 提示词里的清单行格式是「- 工具名   {参数}」。
+		if !regexp.MustCompile(`(?m)^- ` + name + `\s`).MatchString(prompt) {
+			t.Errorf("工具 %q 已在 agentExec 实现，但提示词清单里没有它的签名", name)
+		}
+	}
+
+	// 标题里写死的数量也要跟实现对齐，否则模型会以为清单不全而漏用工具。
+	if m := regexp.MustCompile(`工具清单（共 (\d+) 个）`).FindStringSubmatch(prompt); m == nil {
+		t.Error("提示词里找不到「工具清单（共 N 个）」标题")
+	} else if fmt.Sprint(len(names)) != m[1] {
+		t.Errorf("提示词写共 %s 个工具，实际实现 %d 个", m[1], len(names))
+	}
+
+	// confirm 协议与 ask 卡是两条最容易被改坏的行为契约，顺带守住。
+	if !strings.Contains(prompt, "confirm:true") {
+		t.Error("提示词里丢了 confirm:true 的不可逆操作确认协议")
+	}
+	if !strings.Contains(prompt, "kind 只能是 secret 或 choice") {
+		t.Error("提示词里丢了 ask 卡 kind 的取值约束")
 	}
 }

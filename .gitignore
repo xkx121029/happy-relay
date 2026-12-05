@@ -137,3 +137,21 @@ relay.db
 /DELIVERY.md
 /docs/DELIVERY.md
 # <<< opensource-cleanup <<<
+
+# >>> workspace-tidy 2026-12-05 >>>
+# 预设生成器源数据（magpie catalog 快照）
+/lobehub_flat.json
+# scripts/ 归档的一次性验证与压测脚本
+/scripts/e2e-*
+/scripts/bench-*
+/scripts/probe-*
+/scripts/_ui_*.mjs
+/scripts/ui-reasoning-check.mjs
+/scripts/_live_*.mjs
+/scripts/latencybench.exe
+/scripts/fetch_fav6.py
+/scripts/fix-wbu-reasoning.mjs
+# 交叉编译产物
+/relay-linux-arm64
+/relay-arm64*
+# <<< workspace-tidy <<<

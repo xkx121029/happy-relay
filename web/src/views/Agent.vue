@@ -5,7 +5,7 @@ import { api } from '../api'
 
 // ---------- Agent 独立页（双栏工作台） ----------
 // 左栏：主模型状态 + 分组快捷指令（点即执行）；右栏：全高聊天区。
-// 与悬浮球共享同一份会话（localStorage agent.chat.v1），随时切换不丢上下文。
+// 会话持久化在 localStorage（agent.chat.v1），刷新或切换页面不丢上下文。
 
 const chatEl = ref<InstanceType<typeof AgentChat> | null>(null)
 const systemModel = ref('')
@@ -89,7 +89,7 @@ const sideOpen = ref(false)
 
       <div class="ag-side-foot">
         <button class="btn btn-ghost btn-sm btn-block" @click="chatEl?.clearChat()">清空会话</button>
-        <p class="ag-tip">与悬浮球共享对话 · Ctrl+⌫ 清空</p>
+        <p class="ag-tip">会话保存在本机浏览器 · Ctrl+⌫ 清空</p>
       </div>
     </aside>
     <!-- 移动端抽屉遮罩 -->
@@ -135,7 +135,7 @@ const sideOpen = ref(false)
   border-radius: 11px;
   display: grid;
   place-items: center;
-  font-size: 18px;
+  font-size: 20px;
   color: #fff;
   background: linear-gradient(135deg, var(--accent), var(--accent-2));
   box-shadow: var(--glow);
@@ -143,12 +143,12 @@ const sideOpen = ref(false)
 }
 .agent-title {
   margin: 0;
-  font-size: 16px;
+  font-size: 15px;
   line-height: 1.2;
 }
 .agent-sub {
   margin: 2px 0 0;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--text-mute);
 }
 .ag-back {
@@ -180,12 +180,12 @@ const sideOpen = ref(false)
   gap: 8px;
 }
 .ag-stat label {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--text-mute);
   flex: none;
 }
 .ag-badge {
-  font-size: 11.5px;
+  font-size: 11px;
   background: var(--accent-dim);
   color: var(--accent-text);
   padding: 2px 8px;
@@ -195,7 +195,7 @@ const sideOpen = ref(false)
   white-space: nowrap;
 }
 .agent-link {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--accent-text);
 }
 .ag-quick {
@@ -222,7 +222,7 @@ const sideOpen = ref(false)
   border: none;
   background: transparent;
   color: var(--text-dim);
-  font-size: 12.5px;
+  font-size: 13px;
   border-radius: var(--radius-sm);
   cursor: pointer;
   overflow: hidden;
@@ -240,7 +240,7 @@ const sideOpen = ref(false)
 }
 .ag-tip {
   margin: 8px 0 0;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-mute);
   text-align: center;
 }

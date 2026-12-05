@@ -1,5 +1,11 @@
 <template>
   <div class="trae-page">
+    <div class="page-head">
+      <div>
+        <h2>TRAE 签到</h2>
+        <p>官方授权登录一次即可自动续期，每日签到领积分（普通 100 / 会员 200）。</p>
+      </div>
+    </div>
     <!-- 官方授权向导：主推的添加方式。授权一次，token 临期自动续，
          不用再翻 DevTools 抄 token，也不会 14 天后突然失效。 -->
     <div class="card auth-card">
@@ -644,11 +650,16 @@ onMounted(() => {
   flex-direction: column;
   gap: 14px;
 }
+/* 卡片 / 统计块统一到全局「液态玻璃」语言，与渠道、模型等页保持一致 */
 .card {
-  border: 1px solid rgba(127, 127, 127, 0.18);
-  border-radius: 12px;
-  background: rgba(127, 127, 127, 0.05);
-  padding: 14px 16px;
+  position: relative;
+  border: 1px solid transparent;
+  border-radius: var(--r-lg);
+  background: var(--glass-fill) padding-box, var(--glass-stroke-soft) border-box, linear-gradient(var(--card-solid), var(--card-solid)) padding-box;
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  box-shadow: var(--glass-shadow), var(--glass-inset);
+  padding: 16px 18px;
 }
 /* 官方授权向导 */
 .auth-head {
@@ -660,10 +671,10 @@ onMounted(() => {
 }
 .auth-title {
   font-weight: 600;
-  font-size: 14px;
+  font-size: 15px;
 }
 .auth-sub {
-  font-size: 12px;
+  font-size: 13px;
   opacity: 0.6;
 }
 .auth-fields {
@@ -678,7 +689,7 @@ onMounted(() => {
 }
 .auth-note {
   margin-top: 10px;
-  font-size: 12px;
+  font-size: 13px;
   opacity: 0.65;
   line-height: 1.7;
 }
@@ -705,11 +716,11 @@ onMounted(() => {
 .auth-body textarea {
   padding: 7px 9px;
   border-radius: 8px;
-  border: 1px solid rgba(127, 127, 127, 0.3);
+  border: 1px solid var(--line-strong);
   background: transparent;
   color: inherit;
   font: inherit;
-  font-size: 12px;
+  font-size: 13px;
   width: 100%;
   resize: vertical;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -717,7 +728,7 @@ onMounted(() => {
 }
 .howto-note {
   margin-bottom: 12px;
-  font-size: 12px;
+  font-size: 13px;
   opacity: 0.7;
   line-height: 1.7;
 }
@@ -730,23 +741,27 @@ onMounted(() => {
 .stat {
   flex: 1;
   min-width: 100px;
-  border: 1px solid rgba(127, 127, 127, 0.18);
-  border-radius: 10px;
-  padding: 10px 14px;
+  border: 1px solid transparent;
+  border-radius: var(--r);
+  background: var(--glass-fill) padding-box, var(--glass-stroke-soft) border-box, linear-gradient(var(--card-solid), var(--card-solid)) padding-box;
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  box-shadow: var(--glass-shadow);
+  padding: 12px 14px;
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
 .stat b {
   font-size: 20px;
-  font-weight: 650;
+  font-weight: 600;
 }
 .stat span {
-  font-size: 12px;
+  font-size: 13px;
   opacity: 0.6;
 }
 .stat.warn b {
-  color: #e0a33e;
+  color: var(--state-wait);
 }
 /* 添加表单 */
 .add-head {
@@ -755,11 +770,11 @@ onMounted(() => {
   align-items: center;
   cursor: pointer;
   font-weight: 600;
-  font-size: 14px;
+  font-size: 15px;
   user-select: none;
 }
 .add-toggle {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 400;
   opacity: 0.6;
 }
@@ -786,18 +801,18 @@ onMounted(() => {
   min-width: 0;
 }
 .field label {
-  font-size: 12px;
+  font-size: 13px;
   opacity: 0.7;
 }
 .field label em {
-  color: #d05555;
+  color: var(--state-bad);
   font-style: normal;
 }
 .field input,
 .field select {
   padding: 7px 9px;
   border-radius: 8px;
-  border: 1px solid rgba(127, 127, 127, 0.3);
+  border: 1px solid var(--line-strong);
   background: transparent;
   color: inherit;
   font: inherit;
@@ -821,7 +836,7 @@ onMounted(() => {
   justify-content: space-between;
   align-items: center;
   font-weight: 600;
-  font-size: 14px;
+  font-size: 15px;
   margin-bottom: 8px;
 }
 .tbl {
@@ -831,15 +846,15 @@ onMounted(() => {
 }
 .tbl th {
   text-align: left;
-  font-weight: 500;
-  font-size: 12px;
+  font-weight: 400;
+  font-size: 13px;
   opacity: 0.6;
   padding: 6px 8px;
-  border-bottom: 1px solid rgba(127, 127, 127, 0.18);
+  border-bottom: 1px solid var(--line);
 }
 .tbl td {
   padding: 8px;
-  border-bottom: 1px solid rgba(127, 127, 127, 0.1);
+  border-bottom: 1px solid var(--line-soft);
   vertical-align: top;
 }
 .tbl tr:last-child td {
@@ -853,19 +868,19 @@ onMounted(() => {
   font-variant-numeric: tabular-nums;
 }
 .tbl .sm {
-  font-size: 12px;
+  font-size: 13px;
 }
 .cell-name {
-  font-weight: 550;
+  font-weight: 600;
 }
 .cell-sub {
-  font-size: 12px;
+  font-size: 13px;
   opacity: 0.6;
 }
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.92em;
-  background: rgba(127, 127, 127, 0.14);
+  background: var(--fill-quiet);
   border-radius: 4px;
   padding: 1px 5px;
 }
@@ -874,15 +889,15 @@ onMounted(() => {
   padding: 0 6px;
   border-radius: 99px;
   font-size: 11px;
-  border: 1px solid rgba(74, 158, 107, 0.45);
-  color: #4a9e6b;
-  background: rgba(74, 158, 107, 0.1);
+  border: 1px solid color-mix(in srgb,var(--state-good) 45%,transparent);
+  color: var(--state-good);
+  background: var(--state-good-dim);
   margin-right: 6px;
 }
 .mini-badge.warn {
-  border-color: rgba(192, 138, 62, 0.5);
-  color: #c08a3e;
-  background: rgba(192, 138, 62, 0.1);
+  border-color: color-mix(in srgb,var(--state-wait) 50%,transparent);
+  color: var(--state-wait);
+  background: var(--state-wait-dim);
 }
 .mini-sub {
   font-size: 11px;
@@ -899,26 +914,32 @@ onMounted(() => {
 }
 /* 徽标 */
 .badge {
-  display: inline-block;
-  padding: 2px 8px;
-  border-radius: 99px;
-  font-size: 12px;
-  border: 1px solid rgba(127, 127, 127, 0.3);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: var(--r-full);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.55;
+  border: 1px solid var(--line);
+  background: var(--fill-quiet);
+  color: var(--text-dim);
 }
 .badge.ok {
-  color: #4a9e6b;
-  border-color: rgba(74, 158, 107, 0.45);
-  background: rgba(74, 158, 107, 0.1);
+  color: var(--state-good);
+  border-color: color-mix(in srgb,var(--state-good) 45%,transparent);
+  background: var(--state-good-dim);
 }
 .badge.wait {
-  color: #c08a3e;
-  border-color: rgba(192, 138, 62, 0.45);
-  background: rgba(192, 138, 62, 0.1);
+  color: var(--state-wait);
+  border-color: color-mix(in srgb,var(--state-wait) 45%,transparent);
+  background: var(--state-wait-dim);
 }
 .badge.dead {
-  color: #c05a5a;
-  border-color: rgba(192, 90, 90, 0.45);
-  background: rgba(192, 90, 90, 0.1);
+  color: var(--state-bad);
+  border-color: color-mix(in srgb,var(--state-bad) 45%,transparent);
+  background: var(--state-bad-dim);
 }
 .badge.off {
   opacity: 0.6;
@@ -927,7 +948,9 @@ onMounted(() => {
 .modal-mask {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.45);
+  background: rgba(var(--veil-rgb), .6);
+  backdrop-filter: blur(18px) saturate(130%);
+  -webkit-backdrop-filter: blur(18px) saturate(130%);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -938,14 +961,11 @@ onMounted(() => {
   width: min(880px, 100%);
   max-height: 90vh;
   overflow-y: auto;
-  background: var(--panel, #fff);
-  border: 1px solid rgba(127, 127, 127, 0.25);
-  border-radius: 14px;
+  background: var(--glass-fill-strong) padding-box;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
   padding: 18px 20px;
-  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.25);
-}
-.dark .modal {
-  background: #1c1c22;
+  box-shadow: var(--e3);
 }
 .modal-head {
   display: flex;
@@ -959,7 +979,7 @@ onMounted(() => {
   border: none;
   background: transparent;
   color: inherit;
-  font-size: 22px;
+  font-size: 28px;
   line-height: 1;
   cursor: pointer;
   opacity: 0.6;
@@ -976,7 +996,7 @@ onMounted(() => {
 .recharge-tabs .tab {
   padding: 6px 14px;
   border-radius: 8px;
-  border: 1px solid rgba(127, 127, 127, 0.3);
+  border: 1px solid var(--line-strong);
   background: transparent;
   color: inherit;
   font: inherit;
@@ -984,18 +1004,18 @@ onMounted(() => {
   cursor: pointer;
 }
 .recharge-tabs .tab.on {
-  border-color: #4a9e6b;
-  color: #4a9e6b;
-  background: rgba(74, 158, 107, 0.12);
+  border-color: var(--state-good);
+  color: var(--state-good);
+  background: var(--state-good-dim);
 }
 .recharge-tip {
-  font-size: 12px;
+  font-size: 13px;
   opacity: 0.7;
   line-height: 1.7;
   margin: 0 0 14px;
 }
 .recharge-tip b {
-  color: #c08a3e;
+  color: var(--state-wait);
 }
 .plan-grid {
   display: grid;
@@ -1003,21 +1023,21 @@ onMounted(() => {
   gap: 12px;
 }
 .plan-card {
-  border: 1px solid rgba(127, 127, 127, 0.2);
+  border: 1px solid var(--line);
   border-radius: 12px;
   padding: 12px;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  background: rgba(127, 127, 127, 0.04);
+  background: var(--fill-quiet);
 }
 .plan-name {
   font-weight: 600;
-  font-size: 14px;
+  font-size: 15px;
 }
 .plan-price {
-  font-size: 18px;
-  font-weight: 650;
+  font-size: 20px;
+  font-weight: 600;
 }
 .plan-promo {
   font-size: 11px;
@@ -1026,18 +1046,18 @@ onMounted(() => {
   margin-left: 6px;
 }
 .plan-credits {
-  font-size: 12px;
+  font-size: 13px;
   opacity: 0.75;
 }
 .plan-perks {
   margin: 2px 0 6px;
   padding-left: 16px;
-  font-size: 12px;
+  font-size: 13px;
   opacity: 0.7;
   line-height: 1.6;
 }
 .recharge-note {
-  font-size: 12px;
+  font-size: 13px;
   opacity: 0.6;
   margin: 12px 0 0;
 }
@@ -1047,7 +1067,7 @@ onMounted(() => {
   opacity: 0.65;
   margin-left: 6px;
   padding: 1px 6px;
-  border: 1px solid rgba(127, 127, 127, 0.3);
+  border: 1px solid var(--line-strong);
   border-radius: 999px;
 }
 .poll-dot {
@@ -1056,7 +1076,7 @@ onMounted(() => {
   height: 7px;
   margin-left: 4px;
   border-radius: 50%;
-  background: #e8a13a;
+  background: var(--state-wait);
   animation: poll-blink 1.2s ease-in-out infinite;
   vertical-align: middle;
 }
@@ -1087,7 +1107,7 @@ onMounted(() => {
 }
 .qr-title {
   margin: 0;
-  font-size: 16px;
+  font-size: 15px;
   font-weight: 600;
 }
 .qr-box {
@@ -1105,7 +1125,7 @@ onMounted(() => {
   height: 100%;
 }
 .qr-hint {
-  font-size: 12.5px;
+  font-size: 13px;
   opacity: 0.72;
   line-height: 1.7;
   text-align: center;

@@ -104,13 +104,13 @@ function taskLabel(status: string) {
             <td class="mono dim clamp-1">{{ t.model }}</td>
             <td>
               <span class="badge" :class="taskBadge(t.status)">{{ taskLabel(t.status) }}</span>
-              <div v-if="t.error" class="muted clamp-1" style="font-size: 11.5px; max-width: 220px">
+              <div v-if="t.error" class="muted clamp-1" style="font-size: 11px; max-width: 220px">
                 {{ t.error.message }}
               </div>
             </td>
             <td>
               <div class="progress"><i :style="{ width: (t.progress || 0) + '%' }" /></div>
-              <div class="muted num" style="font-size: 11.5px; margin-top: 4px">{{ t.progress || 0 }}%</div>
+              <div class="muted num" style="font-size: 11px; margin-top: 4px">{{ t.progress || 0 }}%</div>
             </td>
             <td class="muted nowrap">{{ fmtTime(t.created_at) }}</td>
             <td class="muted nowrap">{{ fmtTime(t.updated_at) }}</td>

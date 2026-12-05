@@ -255,7 +255,9 @@ func (s *Server) wbHeartbeatRound(ctx context.Context) {
 		res, herr := s.wbSendHeartbeat(cctx, p)
 		cancel()
 		if herr != nil {
-			log.Printf("WARN: [heartbeat] 渠道「%s」心跳失败：%v", p.Name, herr)
+			if wbShouldLog(p) {
+				log.Printf("WARN: [heartbeat] 渠道「%s」心跳失败：%v", p.Name, herr)
+			}
 			continue
 		}
 		log.Printf("[heartbeat] 渠道「%s」已发送活跃消息（%s · %dms）：%s",

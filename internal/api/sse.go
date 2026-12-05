@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"sync"
+	"time"
 )
 
 // sseWriter 负责把结构化数据写成 OpenAI 风格的 SSE 事件流。
@@ -42,6 +43,12 @@ func (s *sseWriter) start() {
 var sseLinePool = sync.Pool{New: func() any { b := make([]byte, 0, 256); return &b }}
 
 func (s *sseWriter) send(v any) error {
+	return s.sendEvent("", v)
+}
+
+// sendEvent 与 send 相同，但支持 SSE 的 event 字段。
+// Anthropic Messages 的流式协议要求每个事件都带 event: 名称，OpenAI/Gemini 则只用 data:。
+func (s *sseWriter) sendEvent(event string, v any) error {
 	buf, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -49,10 +56,15 @@ func (s *sseWriter) send(v any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.start()
-	// 把 "data: " + json + "\n\n" 拼成一条连续字节一次写出，
+	// 把 "event: xxx\ndata: " + json + "\n\n" 拼成一条连续字节一次写出，
 	// 避免每 chunk 多两次 bufio 拷贝（高吞吐流式下累积可观）。
 	linep := sseLinePool.Get().(*[]byte)
 	line := (*linep)[:0]
+	if event != "" {
+		line = append(line, "event: "...)
+		line = append(line, event...)
+		line = append(line, '\n')
+	}
 	line = append(line, "data: "...)
 	line = append(line, buf...)
 	line = append(line, '\n', '\n')
@@ -81,6 +93,32 @@ func (s *sseWriter) ping() {
 	s.start()
 	_, _ = s.w.Write([]byte(": keep-alive\n\n"))
 	s.flush()
+}
+
+// startSSEHeartbeat 启动后台心跳，返回幂等的停止函数（可多次调用）。
+//
+// 为什么需要：Agent 一轮工具调用最长 90s，期间没有任何 SSE 事件写出，
+// 中间段反向代理与浏览器会按空闲超时主动断开，用户看到的是「转圈后突然空白」。
+// 心跳写的是注释行（`: keep-alive`），按规范客户端必须忽略，不影响协议语义。
+func startSSEHeartbeat(s *sseWriter, every time.Duration) func() {
+	if s == nil || every <= 0 {
+		return func() {}
+	}
+	done := make(chan struct{})
+	var once sync.Once
+	go func() {
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				s.ping()
+			}
+		}
+	}()
+	return func() { once.Do(func() { close(done) }) }
 }
 
 // pad 补写约 kb 千字节的 SSE 注释行，0 或负值直接返回。

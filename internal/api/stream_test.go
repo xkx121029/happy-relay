@@ -408,15 +408,18 @@ func TestStartQuietPad(t *testing.T) {
 	t.Run("内容还新鲜时抑制补写", func(t *testing.T) {
 		rec := httptest.NewRecorder()
 		var lastContent atomic.Int64
-		const interval = 40 * time.Millisecond
+		// 间隔取 100ms 而非 40ms：原值下「等 50ms 确认第一轮补过」只留 10ms 余量，
+		// 机器一忙 tick 还没来得及跑断言就先执行了，测试会随机红。
+		// 拉长到 2.5 倍间隔后各阶段余量都在 40ms 以上，仍能真实覆盖「新鲜内容抑制补写」。
+		const interval = 100 * time.Millisecond
 		stop := s.startQuietPad(newSSEWriter(rec), 8, interval, &lastContent)
-		time.Sleep(50 * time.Millisecond) // tick@40ms：从没出过字 → 补一次
+		time.Sleep(250 * time.Millisecond) // tick@100/200ms：从没出过字 → 补过至少一次
 		if rec.Body.Len() == 0 {
 			t.Fatal("第一轮没补写，测试场景不成立")
 		}
 		lastContent.Store(time.Now().UnixNano())
 		settled := rec.Body.Len()
-		time.Sleep(30 * time.Millisecond) // tick@80ms：内容年龄 30ms < 40ms → 应被跳过
+		time.Sleep(60 * time.Millisecond) // tick@300ms：内容年龄 50ms < 100ms → 应被跳过
 		stop()
 		if rec.Body.Len() != settled {
 			t.Fatalf("内容还新鲜就又补了 %d 字节", rec.Body.Len()-settled)

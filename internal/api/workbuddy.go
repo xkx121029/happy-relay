@@ -340,7 +340,9 @@ func (s *Server) wbCheckinAll() {
 			if relay.WBCheckinUnavailable(err) {
 				continue
 			}
-			log.Printf("WARN: [workbuddy] 渠道「%s」每日签到失败（下轮重试）：%v", p.Name, err)
+			if wbShouldLog(p) {
+				log.Printf("WARN: [workbuddy] 渠道「%s」每日签到失败（下轮重试）：%v", p.Name, err)
+			}
 		case status == "already":
 			log.Printf("[workbuddy] 渠道「%s」今日已签到", p.Name)
 		default:
@@ -424,7 +426,9 @@ func (s *Server) wbFetchCredits() map[int64]wbCreditEntry {
 				entry.Realm = relay.WBResolveRealm(p.Meta["realm"], p.Meta["domain"])
 			}
 			entry.Error = err.Error()
-			log.Printf("WARN: [workbuddy] 渠道「%s」查询积分失败：%v", p.Name, err)
+			if wbShouldLog(p) {
+				log.Printf("WARN: [workbuddy] 渠道「%s」查询积分失败：%v", p.Name, err)
+			}
 		} else {
 			entry.OK = true
 		}

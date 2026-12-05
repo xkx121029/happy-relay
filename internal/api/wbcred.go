@@ -439,7 +439,7 @@ func (s *Server) importWBCredential(ctx context.Context, req wbCredImportRequest
 	//    少数账号模型目录接口受限，但令牌本身可用，那就只记警告不拦。
 	infos, fetchErr := wbFetchModels(ctx, cred.Realm, cred.UID, cred.AccessToken, cred.Proxy)
 	if fetchErr != nil {
-		if _, _, _, _, cerr := wbCredProbeCredits(ctx, cred); cerr != nil {
+		if _, _, _, _, cerr := wbCredProbeCredits(ctx, &cred); cerr != nil {
 			return res, fmt.Errorf("令牌校验失败（%s）：%v", cred.Realm, fetchErr)
 		}
 	}
@@ -563,7 +563,19 @@ func (s *Server) importWBCredential(ctx context.Context, req wbCredImportRequest
 	}
 
 	// 4) 积分摘要（拿不到不影响结果，只做展示）。
-	if remain, used, size, packs, cerr := wbCredProbeCredits(ctx, cred); cerr == nil {
+	//    这次探测若触发了令牌刷新，新令牌必须立刻落库：渠道已经建好了，
+	//    库里留着已作废的 refresh token 的话，下一次续期就直接 invalid_grant。
+	if remain, used, size, packs, cerr := wbCredProbeCredits(ctx, &cred); cerr == nil {
+		if cur, gerr := s.st.GetProvider(saved.ID); gerr == nil && cur.Meta["access_token"] != cred.AccessToken {
+			patch := map[string]string{"access_token": cred.AccessToken}
+			if cred.RefreshToken != "" {
+				patch["refresh_token"] = cred.RefreshToken
+			}
+			if cred.ExpiresAt > 0 {
+				patch["expires_at"] = strconv.FormatInt(cred.ExpiresAt, 10)
+			}
+			s.wbSetTokenMeta(cur, patch)
+		}
 		res.Credits = &struct {
 			Remain int64 `json:"remain"`
 			Used   int64 `json:"used"`
@@ -627,8 +639,15 @@ func (s *Server) wbFindCredentialTarget(req wbCredImportRequest, cred wbCredenti
 }
 
 // wbCredProbeCredits 用凭据算一次积分余额：既做令牌复核，也给面板展示。
-// st 传 nil —— 只在内存里构造账号快照，不落库、不触发令牌刷新后的回写。
-func wbCredProbeCredits(ctx context.Context, cred wbCredential) (remain, used, size int64, packs int, err error) {
+//
+// st 传 nil：只在内存里构造账号快照，不落库。但**刷新结果必须回填到 cred**：
+// 上游刷新是轮换式的，这里换了新令牌却丢掉，调用方随后把 cred 里那份已作废的
+// 旧 refresh token 写进渠道，号从导入那一刻起就是死的——只靠新的 access token
+// 撑一段，下一次续期必然 invalid_grant。调用方拿到回填后的 cred 负责落库。
+func wbCredProbeCredits(ctx context.Context, cred *wbCredential) (remain, used, size int64, packs int, err error) {
+	if cred == nil {
+		return 0, 0, 0, 0, fmt.Errorf("凭据为空")
+	}
 	p := store.Provider{
 		Kind: store.KindWorkBuddy,
 		Meta: map[string]string{
@@ -643,6 +662,16 @@ func wbCredProbeCredits(ctx context.Context, cred wbCredential) (remain, used, s
 	acc, err := relay.WBEnsureToken(ctx, nil, p, false)
 	if err != nil {
 		return 0, 0, 0, 0, err
+	}
+	// 回填刷新结果，绝不丢弃（否则 rotate 后的新 refresh token 只活在这份快照里）。
+	if acc.AccessToken != "" && acc.AccessToken != cred.AccessToken {
+		cred.AccessToken = acc.AccessToken
+	}
+	if acc.RefreshToken != "" && acc.RefreshToken != cred.RefreshToken {
+		cred.RefreshToken = acc.RefreshToken
+	}
+	if acc.ExpiresAt > 0 {
+		cred.ExpiresAt = acc.ExpiresAt
 	}
 	return relay.WBResource(ctx, acc)
 }

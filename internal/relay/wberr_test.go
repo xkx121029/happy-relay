@@ -11,6 +11,7 @@ const (
 	bodyRestricted = `{"code":11140,"msg":"request illegal","displayMsg":{"en":"Your account has been restricted due to unusual activity","zh":"账号存在异常行为，已被限制使用"}}`
 	bodyIllegal    = `{"code":11128,"msg":"request illegal"}`
 	bodyNotFound   = `{"msg":"model [deepseek-r1-0528] service info not found"}`
+	bodyUnapproved = `{"code":4028,"msg":"Illegal API invocation from an unapproved channel"}`
 )
 
 func upErr(status int, body string) error {
@@ -73,6 +74,38 @@ func TestWBChannelConfigError(t *testing.T) {
 	}
 	if WBChannelConfigError(errors.New("eof")) {
 		t.Fatalf("网络错误不是渠道配置问题")
+	}
+}
+
+// TestWBChannelUnapproved：4028 渠道风控的判定。线上真实形态是嵌套信封
+// （{"error":{"data":{"code":4028,...}}}），顶层解析拿不到 code，必须靠文案兜底。
+func TestWBChannelUnapproved(t *testing.T) {
+	if !WBChannelUnapproved(upErr(http.StatusBadRequest, bodyUnapproved)) {
+		t.Fatal("4028 应判为渠道风控")
+	}
+	// 嵌套信封：顶层解析不出 code，靠 err.Error() 里的文案兜底。
+	nested := &UpstreamError{
+		StatusCode: http.StatusBadRequest,
+		Body:       `{"error":{"data":{"code":4028,"msg":"Illegal API invocation from an unapproved channel"},"requestId":"x"}}`,
+		Message:    "上游返回 400：Illegal API invocation from an unapproved channel",
+	}
+	if !WBChannelUnapproved(nested) {
+		t.Fatal("嵌套信封也应按文案兜底命中")
+	}
+	// 只有纯文案、没有 body 的形态（客户端转述）也要认。
+	if !WBChannelUnapproved(errors.New("上游返回 400：Illegal API invocation from an unapproved channel (4028)")) {
+		t.Fatal("纯文案也应命中")
+	}
+	for _, e := range []error{
+		upErr(http.StatusForbidden, bodyRestricted),
+		upErr(http.StatusBadRequest, bodyIllegal),
+		upErr(http.StatusBadRequest, bodyNotFound),
+		errors.New("dial tcp: connection refused"),
+		nil,
+	} {
+		if WBChannelUnapproved(e) {
+			t.Errorf("%v 不该被判为 4028 渠道风控", e)
+		}
 	}
 }
 

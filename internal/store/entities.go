@@ -29,6 +29,13 @@ const (
 	// 只负责每日自动签到领积分（token/device_id 由用户手动粘贴，
 	// 中转站跑在 NAS 上读不到桌面 app 的本地登录态）。
 	KindTrae = "trae"
+	// KindAutoClaw 是智谱 AutoGLM 客户端的账号型反代渠道：手机号 + 短信验证码登录，
+	// 令牌（access/refresh）存渠道 Meta，由本站代管续期后直连客户端反代端点。
+	// 协议与 OpenAI 兼容，签名头由 relay.AutoClawAdapter 注入。
+	KindAutoClaw = "autoclaw"
+	// KindAccount 是「账号类办公客户端 12 家上游」的统一入口，具体走哪家由
+	// Meta["account_channel"] 决定（autoclaw / dumate / raccoon / codearts / qoder …）。
+	KindAccount = "account"
 )
 
 // Provider 是一个上游服务商，可挂多个入口地址与多个密钥。
@@ -45,6 +52,14 @@ type Provider struct {
 	Enabled       bool              `json:"enabled"`
 	Remark        string            `json:"remark"`
 	NoVersionPath bool              `json:"no_version_path"`
+	// ModelsPath 是模型目录的相对路径（如 /api/web/llm/v2/model_catalog）。
+	// 留空表示按协议默认（<base>/models）。很多逆向出来的上游目录不在 /v1/models，
+	// 靠这个字段指过去，探测才能拉到真实模型列表。
+	// 实现上存进 Meta["models_path"]，不单独建列（改表要迁移，这里没必要）。
+	ModelsPath string `json:"models_path,omitempty"`
+	// AccountChannel 是 kind=account 时走哪家上游（autoclaw / dumate / qoder …）。
+	// 与 ModelsPath 一样存进 Meta["account_channel"]，不单独建列。
+	AccountChannel string `json:"account_channel,omitempty"`
 	// ForwardProxyID 把本渠道绑定到一条「中继自托管前向代理」（proxies 表）。
 	// 绑定后引擎自动把出口改写成 https://<中继>/p/<slug> 并注入 X-Proxy-Key，
 	// 密钥留服务端、不暴露给前端。0 表示不绑定。
@@ -82,6 +97,12 @@ type WBAccountInfo struct {
 	RestrictedReason string `json:"restricted_reason,omitempty"`
 	// VerifiedAt 是最近一次上线探测通过的时间。
 	VerifiedAt string `json:"verified_at,omitempty"`
+	// AuthInvalid 表示上游已判定 refresh token 作废（invalid_grant: revoked）：
+	// 本地凭据再怎么刷也救不回来，只能重新走网页 CLI 授权。面板必须显著标出来，
+	// 否则号会一直挂在路由里静默失败。
+	AuthInvalid       bool   `json:"auth_invalid,omitempty"`
+	AuthInvalidAt     string `json:"auth_invalid_at,omitempty"`
+	AuthInvalidReason string `json:"auth_invalid_reason,omitempty"`
 	// Proxy 是该渠道的出口代理（脱敏展示，只回显主机与端口之外的部分不暴露口令）。
 	Proxy string `json:"proxy,omitempty"`
 }
@@ -229,6 +250,11 @@ func scanProvider(sc scanner) (Provider, error) {
 	if meta != "" {
 		p.Meta = unmarshal(meta, map[string]string{})
 	}
+	// 模型目录路径存在 Meta 里（见 Provider.ModelsPath 注释）。
+	if p.Meta != nil {
+		p.ModelsPath = p.Meta["models_path"]
+		p.AccountChannel = p.Meta["account_channel"]
+	}
 	p.WBAuth = deriveWBAuth(p.Meta)
 	return p, nil
 }
@@ -254,6 +280,9 @@ func deriveWBAuth(meta map[string]string) *WBAccountInfo {
 	info.RestrictedAt = meta["restricted_at"]
 	info.RestrictedReason = meta["restricted_reason"]
 	info.VerifiedAt = meta["verified_at"]
+	info.AuthInvalid = meta["auth_invalid"] == "1"
+	info.AuthInvalidAt = meta["auth_invalid_at"]
+	info.AuthInvalidReason = meta["auth_invalid_reason"]
 	info.Proxy = maskProxy(meta["proxy"])
 	if until := strings.TrimSpace(meta["trial_until"]); until != "" {
 		if t, err := time.Parse(time.RFC3339, until); err == nil {
@@ -320,6 +349,13 @@ func (s *Store) SaveProvider(p Provider) (Provider, error) {
 		if p.Meta == nil {
 			p.Meta = map[string]string{}
 		}
+		// 模型目录路径落进 Meta（前端只认顶层 models_path 字段）。
+		if strings.TrimSpace(p.ModelsPath) != "" {
+			p.Meta["models_path"] = strings.TrimSpace(p.ModelsPath)
+		}
+		if strings.TrimSpace(p.AccountChannel) != "" {
+			p.Meta["account_channel"] = strings.TrimSpace(p.AccountChannel)
+		}
 		res, err := s.db.Exec(`INSERT INTO providers
 			(name,kind,base_urls,api_keys,headers,strategy,timeout_sec,weight,enabled,remark,no_version_path,forward_proxy_id,meta,created_at,updated_at)
 			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -344,6 +380,17 @@ func (s *Store) SaveProvider(p Provider) (Provider, error) {
 	}
 	if p.Meta == nil {
 		p.Meta = map[string]string{}
+	}
+	// 模型目录路径：空串表示清掉，回退到协议默认。
+	if v := strings.TrimSpace(p.ModelsPath); v != "" {
+		p.Meta["models_path"] = v
+	} else {
+		delete(p.Meta, "models_path")
+	}
+	if v := strings.TrimSpace(p.AccountChannel); v != "" {
+		p.Meta["account_channel"] = v
+	} else if p.Kind != KindAccount {
+		delete(p.Meta, "account_channel")
 	}
 	_, err := s.db.Exec(`UPDATE providers SET name=?,kind=?,base_urls=?,api_keys=?,headers=?,
 		strategy=?,timeout_sec=?,weight=?,enabled=?,remark=?,no_version_path=?,forward_proxy_id=?,meta=?,updated_at=? WHERE id=?`,

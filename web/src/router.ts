@@ -1,24 +1,56 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import { ALL_NAV_ITEMS } from './nav'
 
-// 懒加载各页面，减小首屏体积。
+// ============================================================================
+// 路由表：主路由从 nav.ts 的导航配置派生（单一配置源），
+// 工具页、旧路径重定向、兜底在此集中声明。
+// ============================================================================
+
+// 主路由的视图加载器：key 必须覆盖 nav.ts 里全部 path。
+const VIEWS: Record<string, () => Promise<unknown>> = {
+  '/': () => import('./views/Home.vue'),
+  '/overview': () => import('./views/Overview.vue'),
+  '/agent': () => import('./views/Agent.vue'),
+  '/playground': () => import('./views/Playground.vue'),
+  '/connect': () => import('./views/Connect.vue'),
+  '/providers': () => import('./views/Providers.vue'),
+  '/models': () => import('./views/Models.vue'),
+  '/keys': () => import('./views/Keys.vue'),
+  '/automation': () => import('./views/Automation.vue'),
+  '/network': () => import('./views/Network.vue'),
+  '/logs': () => import('./views/Logs.vue'),
+  '/settings': () => import('./views/Settings.vue'),
+  '/user': () => import('./views/User.vue'),
+  // 工具页：不占侧栏，从入口卡进入
+  '/tasks': () => import('./views/Tasks.vue'),
+  '/connector': () => import('./views/Connector.vue'),
+  '/catalog': () => import('./views/Catalog.vue'),
+}
+
+function nameOf(path: string): string {
+  return path === '/' ? 'home' : path.slice(1)
+}
+
 const routes = [
-  { path: '/', name: 'overview', component: () => import('./views/Overview.vue') },
-  { path: '/agent', name: 'agent', component: () => import('./views/Agent.vue') },
-  { path: '/playground', name: 'playground', component: () => import('./views/Playground.vue') },
-  { path: '/workbuddy', name: 'workbuddy', component: () => import('./views/WorkBuddy.vue') },
-  { path: '/trae', name: 'trae', component: () => import('./views/Trae.vue') },
-  { path: '/providers', name: 'providers', component: () => import('./views/Providers.vue') },
-  { path: '/catalog', name: 'catalog', component: () => import('./views/Catalog.vue') },
-  { path: '/models', name: 'models', component: () => import('./views/Models.vue') },
-  { path: '/proxies', name: 'proxies', component: () => import('./views/Proxies.vue') },
-  { path: '/egress-proxies', name: 'egress-proxies', component: () => import('./views/EgressProxy.vue') },
-  { path: '/builtin', name: 'builtin', component: () => import('./views/Builtin.vue') },
-  { path: '/keys', name: 'keys', component: () => import('./views/Keys.vue') },
-  { path: '/tasks', name: 'tasks', component: () => import('./views/Tasks.vue') },
-  { path: '/connector', name: 'connector', component: () => import('./views/Connector.vue') },
-  { path: '/logs', name: 'logs', component: () => import('./views/Logs.vue') },
-  { path: '/settings', name: 'settings', component: () => import('./views/Settings.vue') },
-  { path: '/user', name: 'user', component: () => import('./views/User.vue') },
+  // 主路由 + 工具页，全部由配置派生
+  ...ALL_NAV_ITEMS.map((i) => ({
+    path: i.path,
+    name: nameOf(i.path),
+    component: VIEWS[i.path],
+  })),
+
+  // ---- 账号渠道详情子页（12 家共用一个组件，按 preset id 区分）----
+  { path: '/automation/channel/:id', name: 'account-channel', component: () => import('./views/AccountChannel.vue') },
+
+  // ---- 旧路径重定向（历史链接 / 书签兼容）----
+  { path: '/workbuddy', redirect: '/automation?tab=workbuddy' },
+  { path: '/trae', redirect: '/automation?tab=trae' },
+  { path: '/proxies', redirect: '/network' },
+  { path: '/egress-proxies', redirect: '/network?tab=egress' },
+  { path: '/accounts', redirect: '/connect' },
+  { path: '/builtin', redirect: '/connect?tab=free' },
+
+  // 兜底
   { path: '/:pathMatch(.*)*', redirect: '/' },
 ]
 
@@ -26,4 +58,10 @@ export const router = createRouter({
   history: createWebHistory(),
   routes,
   scrollBehavior: () => ({ top: 0 }),
+})
+
+// 文档标题跟随当前页
+router.afterEach((to) => {
+  const label = ALL_NAV_ITEMS.find((i) => i.path === to.path)?.label
+  document.title = label ? `${label} · Happy Relay` : 'Happy Relay'
 })

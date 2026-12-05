@@ -1,8 +1,8 @@
 <script setup lang="ts">
-// 厂商徽标：一个圆角小方块 + 品牌渐变 + 简笔标记。
-// 全部是内联 SVG —— 不依赖外链图片、不受网络影响、也不会被 Cloudflare 拦；
-// 认不出的厂商回退成首字母标记，配色中性，不会误导。
-import { computed } from 'vue'
+// 厂商徽标：优先用本地打包的官方品牌 SVG（@lobehub/icons-static-svg，随 go:embed 离线可用）；
+// 没有官方 logo 的厂商回退到内联简笔标记，再不行用首字母。
+// 不依赖外链图片、不受网络影响、也不会被 Cloudflare 拦。
+import { computed, ref, watch } from 'vue'
 import { detectVendor, monogramOf, vendorByKey } from '../vendor'
 
 const props = withDefaults(
@@ -23,6 +23,34 @@ const props = withDefaults(
 )
 
 const v = computed(() => (props.vendor ? vendorByKey(props.vendor) : detectVendor(props.name, props.provider, props.kind)))
+
+// 厂商 key → /logos/ 下的官方 SVG 文件名（不含 .svg）；不在表里的保留简笔标记。
+const OFFICIAL: Record<string, string> = {
+  openai: 'openai',
+  anthropic: 'claude-color',
+  google: 'gemini-color',
+  deepseek: 'deepseek-color',
+  qwen: 'qwen-color',
+  zhipu: 'zhipu-color',
+  moonshot: 'kimi',
+  bytedance: 'volcengine-color',
+  tencent: 'hunyuan',
+  baidu: 'baiducloud-color',
+  mistral: 'mistral-color',
+  xai: 'xai',
+  nvidia: 'nvidia-color',
+  iflytek: 'spark',
+  minimax: 'minimax-color',
+  stepfun: 'stepfun',
+  meta: 'meta-color',
+  cohere: 'cohere-color',
+  perplexity: 'perplexity-color',
+  baichuan: 'baichuan-color',
+  workbuddy: 'workbuddy-color',
+}
+const officialSrc = computed(() => OFFICIAL[v.value.key] ? `/logos/${OFFICIAL[v.value.key]}.svg` : '')
+const broken = ref(false)
+watch(officialSrc, () => { broken.value = false })
 
 // 简笔标记：都以 24×24 为画布、用 currentColor，方便统一涂色。
 const GLYPHS: Record<string, string> = {
@@ -76,16 +104,42 @@ const GLYPHS: Record<string, string> = {
 
 const glyph = computed(() => GLYPHS[v.value.key] || '')
 const mono = computed(() => monogramOf(props.name || props.provider || v.value.label))
-const style = computed(() => ({
-  background: `linear-gradient(145deg, ${v.value.from}, ${v.value.to})`,
-  color: v.value.ink,
-}))
+const style = computed(() =>
+  officialSrc.value && !broken.value
+    ? { background: '#eef1f5', color: '#1f2430' }
+    : { background: `linear-gradient(145deg, ${v.value.from}, ${v.value.to})`, color: v.value.ink },
+)
 </script>
 
 <template>
-  <span class="vlogo" :class="`vlogo-${props.size}`" :style="style" :title="v.label">
-    <svg v-if="glyph" viewBox="0 0 24 24" aria-hidden="true"><g v-html="glyph" /></svg>
+  <span
+    class="vlogo"
+    :class="[`vlogo-${props.size}`, { 'is-official': officialSrc && !broken }]"
+    :style="style"
+    :title="v.label"
+  >
+    <img
+      v-if="officialSrc && !broken"
+      :src="officialSrc"
+      :alt="v.label"
+      loading="lazy"
+      @error="broken = true"
+    />
+    <svg v-else-if="glyph" viewBox="0 0 24 24" aria-hidden="true"><g v-html="glyph" /></svg>
     <span v-else class="vlogo-mono">{{ mono }}</span>
   </span>
   <span v-if="props.label" class="vlogo-label">{{ v.label }}</span>
 </template>
+
+<style>
+/* 官方 logo 的浅色瓷片底：黑白单色 SVG 在深浅主题下都清晰 */
+.vlogo.is-official {
+  box-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.vlogo.is-official img {
+  width: 78%;
+  height: 78%;
+  object-fit: contain;
+  display: block;
+}
+</style>

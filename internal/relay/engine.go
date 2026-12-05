@@ -116,6 +116,11 @@ func NewEngine(st *store.Store, breakerFails, breakerCoolSec, timeoutSec int) *E
 		// WorkBuddy 官方渠道：网页 CLI 授权拿令牌后直连官方 /v2/chat/completions，
 		// 请求体翻译与官方指纹头都在 WorkBuddyAdapter 里；令牌刷新后经 st 回写渠道 Meta。
 		store.KindWorkBuddy: &WorkBuddyAdapter{st: st},
+		// 账号类办公客户端的 12 家上游：签名 / Cookie / AK-SK 各异的实现统一在
+		// internal/account 里（移植自 网关实现），这里只做协议桥接。
+		store.KindAccount: &AccountAdapter{st: st, reg: newAccountRegistry()},
+		// 老的 autoclaw 渠道也走同一套实现（account 的 autoclaw 与其等价且更完整）。
+		store.KindAutoClaw: &AccountAdapter{st: st, reg: newAccountRegistry()},
 	}
 	return e
 }
@@ -258,6 +263,12 @@ func DefaultBaseURL(kind string) string {
 		// 登录成功后由 api 层写入渠道 BaseURLs；此处不给默认值，
 		// 避免未授权渠道拿默认地址空打一趟 401。
 		return ""
+	case store.KindAutoClaw:
+		return AutoClawDefaultBase
+	case store.KindAccount:
+		// 占位地址：账号类上游各自有默认 host，由 internal/账号渠道的实现决定，
+		// 这里只要给候选生成器一个非空值即可（真实 host 见 channel 内部与 Meta）。
+		return "https://account.internal"
 	}
 	return ""
 }
@@ -283,6 +294,11 @@ func normalizeBase(raw string, kind string, noVersionPath bool) string {
 	// workbuddy 不补 /v1：官方 base 无版本段，chat 路径自带 /v2 前缀，
 	// 补了反而拼成 /v1/v2/chat/completions。
 	if kind == store.KindOpenAI && !known {
+		base += "/v1"
+	}
+	// AutoGLM 的 base 已经带反代前缀（/autoclaw-proxy/proxy/autoclaw），
+	// 但模型路径还要 /v1/chat/completions，所以同样补一段。
+	if kind == store.KindAutoClaw && !known {
 		base += "/v1"
 	}
 	// 智谱的接口挂在 /api/paas/v4 下，只填域名时补全。
@@ -523,6 +539,11 @@ func (e *Engine) providersFor(m store.Model) ([]store.Provider, error) {
 		// 已被判定账号受限（上游 11140）：重试无意义，直接摘出路由。
 		if WBIsRestricted(p) {
 			restricted = append(restricted, p.Name)
+			continue
+		}
+		// 4028 渠道风控自动锁定：锁定期内不接流量（到期惰性恢复，渠道保持启用、令牌照常续期）。
+		if WBAutoLocked(p) {
+			restricted = append(restricted, p.Name+"（4028 风控锁定中）")
 			continue
 		}
 		// 同源连坐隔离：账号本身没被封，但同源出口有兄弟被封，先隔离观察，

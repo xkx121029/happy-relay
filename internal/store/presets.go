@@ -101,6 +101,312 @@ func SignupURL(kind string) string {
 	return ""
 }
 
+// ---------- 上游平台模板 ----------
+
+// ProviderPreset 描述一个「非标准公开 API」的上游平台：入口地址、必需请求头、
+// 凭据形态与建议模型名。面板的「新建渠道」可以直接套用，免去手抄 base_url 与
+// 一堆 UA / 客户端标识头。
+//
+// 这些平台多数来自桌面客户端的公开端点（逆向得到），请求头里的客户端标识是
+// 服务端用来判定「这是不是官方客户端」的依据，缺了会被直接拒。令牌写在渠道
+// 密钥里，请求头用 {{key}} 引用，轮换密钥时不用改头。
+type ProviderPreset struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// Kind 对应渠道类型；协议与 OpenAI 一致时用 openai。
+	Kind string `json:"kind"`
+	// BaseURL 是平台入口；openai 类型会自动补 /v1（除非 NoVersionPath）。
+	BaseURL       string            `json:"base_url"`
+	Headers       map[string]string `json:"headers,omitempty"`
+	NoVersionPath bool              `json:"no_version_path,omitempty"`
+	// Credential 说明该平台要填什么凭据（通常不是公开 API Key）。
+	Credential string `json:"credential"`
+	// ModelsPath 是模型目录的相对路径；留空按协议默认。
+	ModelsPath string `json:"models_path,omitempty"`
+	// AccountChannel 是 kind=account 时对应的上游标识（internal/account 的渠道 ID）。
+	AccountChannel string `json:"account_channel,omitempty"`
+	// Models 是建议的模型名示例（真实列表以探测结果为准）。
+	Models []string `json:"models,omitempty"`
+	// Note 是补充说明与已知限制。
+	Note string `json:"note,omitempty"`
+	// SignupURL 是获取凭据的入口（网页版 / 开放平台控制台）。
+	SignupURL string `json:"signup_url,omitempty"`
+	// Unsupported 表示当前还接不了（需要请求签名或自定义协议）。
+	Unsupported bool `json:"unsupported,omitempty"`
+	// UnsupportedReason 说明为什么接不了，面板灰显时展示。
+	UnsupportedReason string `json:"unsupported_reason,omitempty"`
+
+	// LoginMode 是站内登录方式：
+	//   sms    —— 手机号 + 短信验证码（loomy）
+	//   device —— 设备码扫码授权（minimax / qoder）
+	//   manual —— 只能在官方客户端获取凭据后粘贴（含 oauth/cookie 类）
+	// 空值等价于 manual。
+	LoginMode string `json:"login_mode,omitempty"`
+	// CredentialFields 是 manual 模式下要粘贴的凭据字段，前端据此渲染表单。
+	CredentialFields []PresetCredentialField `json:"credential_fields,omitempty"`
+
+	// ---------- magpie 导入的厂商预设专用（2026-12） ----------
+	//
+	// 以下字段用于承载从 magpie 搬运过来的 71 个标准化上游厂商预设。
+	// 它们与上面的「办公客户端逆向」预设（KindAccount）共用 ProviderPreset，
+	// 靠 VendorKind 区分来源与分类，前端据此分组展示。
+
+	// VendorKind 是厂商来源分类，仅用于前端分组：
+	//   vendor —— 模型官方厂商（Anthropic / OpenAI / DeepSeek …）
+	//   relay  —— 聚合中转平台（OpenRouter / Together / SiliconFlow …）
+	//   local  —— 本机服务（Ollama / LM Studio …）
+	//   remote —— 另一台机器的 magpie
+	// 办公客户端类（KindAccount）留空。
+	VendorKind string `json:"vendor_kind,omitempty"`
+	// Icon 是图标标识（如 claude-color / openai / gemini-color），前端据此渲染厂商标识；
+	// 留空时前端回退到名称首字母。
+	Icon string `json:"icon,omitempty"`
+	// Short 是添加面板用的短名（Name 过长时展示）。
+	Short string `json:"short,omitempty"`
+	// AnthropicURL 是原生的 Anthropic Messages 端点（该厂商同时支持 Claude 协议时提供）。
+	// 面板可据此提示用户「同一 Key 也能走 Claude 协议」。
+	AnthropicURL string `json:"anthropic_url,omitempty"`
+	// ResponsesURL 是 OpenAI Responses API 端点（若上游支持）。
+	ResponsesURL string `json:"responses_url,omitempty"`
+	// Website 是厂商官网，区别于 SignupURL（取 Key 页）。
+	Website string `json:"website,omitempty"`
+	// NoKey 为真表示该上游（通常是本地服务）无需密钥，密钥可选。
+	NoKey bool `json:"no_key,omitempty"`
+}
+
+// PresetCredentialField 是手动粘贴型渠道的一个凭据输入项。
+type PresetCredentialField struct {
+	Key         string `json:"key"`                   // Meta 键名（小写别名，如 token / cookie / ak）
+	Label       string `json:"label"`                 // 表单标签
+	Placeholder string `json:"placeholder,omitempty"` // 输入提示
+	Secret      bool   `json:"secret,omitempty"`      // 是否掩码显示
+	Required    bool   `json:"required,omitempty"`    // 是否必填
+}
+
+// autoClawPresetBase 是 AutoGLM 渠道的默认入口（与 relay.AutoClawDefaultBase 一致；
+// store 不依赖 relay，所以这里单独声明一份）。
+const autoClawPresetBase = "https://autoglm-acceleration-api.zhipuai.cn/autoclaw-proxy/proxy/autoclaw"
+
+// AutoClawDefaultBaseForPreset 供预设引用 AutoGLM 入口。
+func AutoClawDefaultBaseForPreset() string { return autoClawPresetBase }
+
+// ProviderPresets 返回内置的上游平台模板。
+//
+// 数据来源：对 账号类办公客户端的解包分析（E:\account_office_decompiled），
+// 其 provider 配置表里记录了各上游的 host / epChat / 必需请求头。
+// 提取于 2026-11。上游随时可能改端点或加签名，连不通时以抓包为准。
+func ProviderPresets() []ProviderPreset {
+	const chromeUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+	presets := []ProviderPreset{
+		{
+			ID:         "autoclaw",
+			Name:       "智谱 AutoGLM",
+			Kind:       KindAutoClaw,
+			BaseURL:    AutoClawDefaultBaseForPreset(),
+			Credential: "手机号 + 短信验证码（在渠道详情里登录，无需填密钥）",
+			LoginMode:  "sms",
+			Models:     []string{"zai_auto", "zaicoding_glm-5.3", "zai_glm-5.3-flash"},
+			Note:       "已内置专属渠道类型：建好后在渠道详情用手机号登录，令牌自动续期，模型点「探测」即可拉取。",
+			SignupURL:  "https://autoglm.zhipuai.cn",
+		},
+		{
+			ID:   "dumate",
+			Name: "百度 Dumate",
+			Kind: KindAccount, AccountChannel: "dumate",
+			BaseURL: "https://dumate-svc.baidu.com/gateway/apis",
+			Headers: map[string]string{
+				"X-Dumate-Client-Type": "web",
+				"User-Agent":           chromeUA,
+			},
+			Credential: "Dumate 网页 Cookie（登录后从浏览器抓取，站点自动换 token）",
+			ModelsPath: "https://dumate-svc.baidu.com/gateway/apis/v1/models",
+			Models:     []string{"deepseek-v41-flash", "dm-auto-model/text.L0", "dm-auto-model/text.L1"},
+			Note:       "登录 dumate.baidu.com 后抓 Cookie 粘贴；站点用 /api/dumate/app/token/get 自动换 token 并续期。",
+			SignupURL:  "https://dumate.baidu.com",
+			LoginMode:  "browser",
+			CredentialFields: []PresetCredentialField{
+				{Key: "cookie", Label: "百度 Cookie", Placeholder: "含 BDUSS / STOKEN / hmaccount 的完整 Cookie", Secret: true, Required: true},
+			},
+		},
+		{
+			ID:   "raccoon",
+			Name: "小浣熊 Raccoon",
+			Kind: KindAccount, AccountChannel: "raccoon",
+			BaseURL:       "https://xiaohuanxiong.com/api/web/llm/v2",
+			NoVersionPath: true,
+			Headers: map[string]string{
+				"Authorization":      "Bearer {{key}}",
+				"X-Client-Platform":  "desktop-windows",
+				"X-Raccoon-Language": "zh",
+				"User-Agent":         "Raccoon Work/1.0.35 (Windows)",
+			},
+			Credential: "小浣熊 token + 组织码（客户端登录后抓取）",
+			ModelsPath: "https://xiaohuanxiong.com/api/web/llm/v2/model_catalog",
+			Models:     []string{"sensenova-6.0-flash"},
+			Note:       "登录 xiaohuanxiong.com 后抓 access_token 与 X-Org-Code；站点自动续期。",
+			SignupURL:  "https://xiaohuanxiong.com",
+			LoginMode:  "browser",
+			CredentialFields: []PresetCredentialField{
+				{Key: "token", Label: "access_token", Placeholder: "Bearer 后面的 token", Secret: true, Required: true},
+				{Key: "org_code", Label: "组织码 X-Org-Code", Placeholder: "客户端请求头里的 X-Org-Code", Required: true},
+				{Key: "cookie", Label: "Cookie（可选）", Placeholder: "含 raccoon_refresh_token 的 Cookie，用于自动续期", Secret: true},
+			},
+		},
+		{
+			ID:   "minimax",
+			Name: "MiniMax Agent",
+			Kind: KindAccount, AccountChannel: "minimax",
+			BaseURL: "https://agent.minimax.cn/mavis/api/v1/llm/v1",
+			Headers: map[string]string{
+				"Authorization":     "Bearer {{key}}",
+				"anthropic-version": "2023-06-01",
+			},
+			Credential: "MiniMax 账号授权（设备码扫码，站内一键登录）",
+			ModelsPath: "https://agent.minimax.cn/mavis/api/v1/models",
+			Models:     []string{"MiniMax-M3", "MiniMax-M3.1-Flash-Preview"},
+			Note:       "站内点「一键登录」生成设备码，浏览器授权后自动拿 token 并续期。Anthropic Messages 协议。",
+			SignupURL:  "https://account.minimax.cn",
+			LoginMode:  "device",
+		},
+		{
+			ID:   "loomy",
+			Name: "Loomy 讯飞",
+			Kind: KindAccount, AccountChannel: "loomy",
+			BaseURL:       "https://loomyad.xunfei.cn/api/v1",
+			NoVersionPath: true,
+			Headers: map[string]string{
+				"token":      "{{key}}",
+				"User-Agent": "Loomy|Desktop|Electron|macOS",
+			},
+			Credential: "讯飞账号手机号 + 短信验证码（站内一键登录）",
+			ModelsPath: "https://loomyad.xunfei.cn/api/v1/models",
+			Note:       "站内点「一键登录」收短信验证码，自动换取 session 令牌。OpenAI 兼容；鉴权走自定义 token 头。",
+			SignupURL:  "https://loomyad.xunfei.cn",
+			LoginMode:  "sms",
+		},
+		{
+			ID:   "xfyun",
+			Name: "讯飞星辰 AStudio",
+			Kind: KindAccount, AccountChannel: "xfyun",
+			BaseURL: "https://agent.xfyun.cn/xingchen-studio",
+			Headers: map[string]string{
+				"Authorization": "Bearer {{key}}",
+			},
+			Credential: "讯飞星辰 Cookie（手机号登录后抓取）",
+			ModelsPath: "https://agent.xfyun.cn/xingchen-studio/bot/models/configs",
+			Note:       "登录 agent.xfyun.cn 后抓 Cookie；站点自动从 /bot/models/configs 取 api_key。",
+			SignupURL:  "https://agent.xfyun.cn",
+			LoginMode:  "browser",
+			CredentialFields: []PresetCredentialField{
+				{Key: "cookie", Label: "星辰 Cookie", Placeholder: "含 ssoSessionId / account_id 的完整 Cookie", Secret: true, Required: true},
+			},
+		},
+		{
+			ID:   "officeace",
+			Name: "果办 OfficeAce",
+			Kind: KindAccount, AccountChannel: "officeace",
+			BaseURL:       "https://agentarts.cn-southwest-2.myhuaweicloud.com",
+			NoVersionPath: true,
+			Headers: map[string]string{
+				// Basic base64(appKey:appSecret)，把整串 base64 填进渠道密钥即可
+				"Authorization": "Basic {{key}}",
+			},
+			Credential: "果办账号授权（内嵌官方页登录，服务端自动换凭据）",
+			ModelsPath: "https://agentarts.cn-southwest-2.myhuaweicloud.com/v2/models",
+			Note:       "站内点「一键接入」打开华为云授权页，登录后服务端轮询拿 code、用 DPoP 自动换 ak/sk/st 并拉取模型。",
+			SignupURL:  "https://www.officeace.com",
+			LoginMode:  "device",
+			CredentialFields: []PresetCredentialField{
+				{Key: "app_key", Label: "AppKey", Required: true},
+				{Key: "app_secret", Label: "AppSecret", Secret: true, Required: true},
+				{Key: "refresh_token", Label: "refresh_token", Secret: true},
+				{Key: "jwk", Label: "DPoP 私钥 JWK（JSON）", Placeholder: `{"kty":"EC","crv":"P-256","x":"...","y":"...","d":"..."}`, Secret: true},
+				{Key: "client_id", Label: "client_id（可选）", Placeholder: "默认 pdp5_for_agentarts"},
+			},
+		},
+		{
+			ID:   "codearts",
+			Name: "华为 CodeArts",
+			Kind: KindAccount, AccountChannel: "codearts",
+			BaseURL:    "https://snap-access.cn-north-4.myhuaweicloud.com",
+			Credential: "华为云 CodeArts 账号授权（内嵌官方页登录，服务端自动换凭据）",
+			Note:       "站内点「一键接入」打开华为云授权页，登录后服务端轮询 ticket 自动换 ak/sk/st 并拉取模型。",
+			SignupURL:  "https://codearts.huaweicloud.com",
+			LoginMode:  "device",
+			CredentialFields: []PresetCredentialField{
+				{Key: "ak", Label: "AccessKeyId", Required: true},
+				{Key: "sk", Label: "SecretAccessKey", Secret: true, Required: true},
+				{Key: "st", Label: "SecurityToken", Secret: true},
+				{Key: "refresh_token", Label: "refresh_token（用于自动续期）", Secret: true},
+				{Key: "jwk", Label: "DPoP 私钥 JWK（JSON）", Placeholder: `{"kty":"EC","crv":"P-256",...}`, Secret: true},
+				{Key: "client_id", Label: "client_id（可选）", Placeholder: "默认 codearts-agent"},
+			},
+		},
+		{
+			ID:   "qwen_office",
+			Name: "千问办公 QwenWork",
+			Kind: KindAccount, AccountChannel: "qwen_office",
+			BaseURL:    "https://gateway.qwenwork.cn",
+			Credential: "千问办公登录态（JWT + Cookie，网页登录后抓取）",
+			Note:       "登录 qwenwork.cn 后抓 JWT 与 Cookie；站点用 /user/info 自动续 JWT。COSY 签名由适配器处理。",
+			SignupURL:  "https://qwenwork.cn",
+			LoginMode:  "browser",
+			CredentialFields: []PresetCredentialField{
+				{Key: "token", Label: "access_token（JWT）", Placeholder: "eyJ... 三段式 JWT", Secret: true, Required: true},
+				{Key: "cookie", Label: "Cookie", Placeholder: "qwenwork.cn 登录后的 Cookie", Secret: true, Required: true},
+				{Key: "user_id", Label: "用户 ID（可选）"},
+			},
+		},
+		{
+			ID:   "qoder",
+			Name: "Qoder 阿里云",
+			Kind: KindAccount, AccountChannel: "qoder",
+			BaseURL:    "https://gateway.qoder.com.cn",
+			Credential: "Qoder 账号授权（设备码扫码，站内一键登录）",
+			Note:       "站内点「一键登录」打开授权页，扫码确认后自动拿 token 并续期。COSY 签名由适配器处理。",
+			SignupURL:  "https://qoder.cn",
+			LoginMode:  "device",
+		},
+		{
+			ID:   "meoo",
+			Name: "秒悟 Meoo",
+			Kind: KindAccount, AccountChannel: "meoo",
+			BaseURL:    "https://meoo.com",
+			Credential: "秒悟 Meoo Cookie（网页登录后抓取）",
+			Note:       "登录 meoo.com 后抓 Cookie 粘贴；对话走 /api/assistant/start，适配器翻译协议。",
+			SignupURL:  "https://meoo.com",
+			LoginMode:  "browser",
+			CredentialFields: []PresetCredentialField{
+				{Key: "cookie", Label: "meoo Cookie", Placeholder: "meoo.com 登录后的完整 Cookie", Secret: true, Required: true},
+			},
+		},
+		{
+			ID:   "trae",
+			Name: "TRAE 字节",
+			Kind: KindAccount, AccountChannel: "trae",
+			BaseURL:    "https://trae-api-cn.mchost.guru",
+			Credential: "TRAE 账号授权（内嵌官方页登录，服务端自动换凭据）",
+			Note:       "站内点「一键接入」打开 TRAE 授权页，同意后回调中转站，服务端自动换 JWT 并拉取模型。若官方拒绝回调地址，可退回粘贴凭据。",
+			SignupURL:  "https://www.trae.cn",
+			LoginMode:  "device",
+			CredentialFields: []PresetCredentialField{
+				{Key: "token", Label: "access_token（Cloud-IDE-JWT）", Secret: true, Required: true},
+				{Key: "refresh_token", Label: "refresh_token", Secret: true, Required: true},
+				{Key: "user_id", Label: "用户 ID (uid)", Required: true},
+				{Key: "enterprise_id", Label: "企业 ID（可选）"},
+			},
+		},
+	}
+	// 合并从 magpie 搬运的标准化上游厂商模板（见 presets_magpie.go），
+	// 让「新建渠道」除了办公客户端逆向模板外，也能直接选官方 / 中转 / 本地厂商；
+	// 再合并 magpie 社区插件里的订阅账号模板（见 presets_subs.go），
+	// 以及 catalog 里的增量上游（见 presets_catalog.go）。
+	presets = append(presets, magpiePresets()...)
+	presets = append(presets, catalogPresets()...)
+	return append(presets, subscriptionPresets()...)
+}
+
 // joinModalities 按顺序合并多组模态并去重，避免在字面量里嵌套 append。
 func joinModalities(groups ...[]string) []string {
 	out := []string{}

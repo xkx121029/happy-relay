@@ -1255,7 +1255,7 @@ async function runBenchAll() {
           </button>
         </div>
       </div>
-      <span class="muted" style="font-size: 12px">
+      <span class="muted" style="font-size: 13px">
         不可用 = 绑定渠道都没配密钥、连通测试也没通过过；配好渠道后会自动恢复可用。
       </span>
     </div>
@@ -1392,15 +1392,15 @@ async function runBenchAll() {
               </div>
               <div class="mc-actions">
                 <button
-                  class="btn btn-sm btn-ghost"
+                  class="btn btn-sm btn-text"
                   :disabled="testResults[m.name]?.state === 'running'"
                   :title="testTip(m)"
                   @click="testModel(m)"
                 >
                   {{ testResults[m.name]?.state === 'running' ? '测试中…' : '测试' }}
                 </button>
-                <button class="btn btn-sm btn-ghost" @click="openEdit(m)">编辑</button>
-                <button class="btn btn-sm btn-ghost danger" @click="remove(m)">删除</button>
+                <button class="btn btn-sm btn-text" @click="openEdit(m)">编辑</button>
+                <button class="btn btn-sm btn-text danger" @click="remove(m)">删除</button>
               </div>
             </div>
           </div>
@@ -1456,11 +1456,11 @@ async function runBenchAll() {
             <span v-else class="badge ok"><span class="dot" />可用</span>
           </div>
           <div class="mr-actions">
-            <button class="btn btn-sm btn-ghost" :disabled="testResults[m.name]?.state === 'running'" :title="testTip(m)" @click="testModel(m)">
+            <button class="btn btn-sm btn-text" :disabled="testResults[m.name]?.state === 'running'" :title="testTip(m)" @click="testModel(m)">
               {{ testResults[m.name]?.state === 'running' ? '测…' : '测试' }}
             </button>
-            <button class="btn btn-sm btn-ghost" @click="openEdit(m)">编辑</button>
-            <button class="btn btn-sm btn-ghost danger" @click="remove(m)">删除</button>
+            <button class="btn btn-sm btn-text" @click="openEdit(m)">编辑</button>
+            <button class="btn btn-sm btn-text danger" @click="remove(m)">删除</button>
           </div>
         </div>
       </div>
@@ -1801,7 +1801,7 @@ async function runBenchAll() {
         >
           {{ benchBusy === '__all__' ? '测评中…' : `全部测评（${benchModels.length} 个）` }}
         </button>
-        <span class="muted" style="font-size: 12.5px">逐个串行执行，耗时取决于各模型的响应速度</span>
+        <span class="muted" style="font-size: 13px">逐个串行执行，耗时取决于各模型的响应速度</span>
       </div>
       <div
         v-for="m in benchModels"
@@ -1828,7 +1828,7 @@ async function runBenchAll() {
         </button>
       </div>
       <template #footer>
-        <span class="muted" style="font-size: 12.5px">
+        <span class="muted" style="font-size: 13px">
           测评会真实调用：每个模型作答 3 次 + 主模型评分 3 次，注意免费额度消耗。
         </span>
         <button class="btn" @click="benchOpen = false">关闭</button>
@@ -1869,10 +1869,10 @@ async function runBenchAll() {
                 <span>
                   <span class="mono" style="font-weight: 600">{{ c.name }}</span>
                   <span class="badge warn" style="margin-left: 6px">视觉主上游</span>
-                  <div class="muted" style="font-size: 12px; margin-top: 2px">
+                  <div class="muted" style="font-size: 13px; margin-top: 2px">
                     {{ c.provider_name }} · <span class="mono">{{ c.upstream_name }}</span>（{{ modalityText(c.modalities) }}）
                   </div>
-                  <div v-if="c.failovers.length" class="muted" style="font-size: 12px">
+                  <div v-if="c.failovers.length" class="muted" style="font-size: 13px">
                     纯文本故障转移：<span class="mono">{{ c.failovers.join(', ') }}</span>
                   </div>
                 </span>
@@ -1882,7 +1882,7 @@ async function runBenchAll() {
         </template>
       </template>
       <template #footer>
-        <span class="muted" style="font-size: 12.5px">
+        <span class="muted" style="font-size: 13px">
           已选 {{ aggSelCount }} 项 · 只改这里列出的内容，不动其它配置
         </span>
         <button class="btn" @click="aggOpen = false">取消</button>
@@ -1927,7 +1927,7 @@ async function runBenchAll() {
                   <span class="mono clamp-1">{{ s.upstream_name }}</span>
                   <span v-if="s.provider_kind === 'workbuddy'" class="badge brand" style="font-weight: 400">WorkBuddy</span>
                 </div>
-                <div class="muted" style="font-size: 11.5px">{{ s.provider_name || '渠道 #' + s.provider_id }}</div>
+                <div class="muted" style="font-size: 11px">{{ s.provider_name || '渠道 #' + s.provider_id }}</div>
               </td>
               <td><span class="badge" :class="healthClass(s)"><span class="dot" />{{ healthLabel(s) }}</span></td>
               <td class="num nowrap">
@@ -1947,7 +1947,7 @@ async function runBenchAll() {
         </table>
       </div>
       <template #footer>
-        <span class="muted" style="font-size: 12.5px">共 {{ profileList.length }} 个上游 · 数据随调用实时累计</span>
+        <span class="muted" style="font-size: 13px">共 {{ profileList.length }} 个上游 · 数据随调用实时累计</span>
         <button class="btn btn-sm" :disabled="profileLoading" @click="openProfile">刷新</button>
         <button class="btn" @click="profileOpen = false">关闭</button>
       </template>
@@ -2002,7 +2002,7 @@ async function runBenchAll() {
         </div>
 
         <div class="row" style="justify-content: space-between; margin-bottom: 8px">
-          <span class="muted" style="font-size: 12px">
+          <span class="muted" style="font-size: 13px">
             {{ quickShown.length }} 组建议 · 已选 {{ quickModel.total }}（新建 {{ quickModel.creates }} / 补齐 {{ quickModel.updates }}）
           </span>
           <div class="row" style="gap: 6px">
@@ -2051,7 +2051,7 @@ async function runBenchAll() {
       </div>
 
       <template #footer>
-        <span class="muted" style="font-size: 12.5px">
+        <span class="muted" style="font-size: 13px">
           对外模型名取该组里最干净的写法，上游名一律保留原始 id（调用要原样传给上游）
         </span>
         <button class="btn" @click="quickOpen = false">关闭</button>
@@ -2075,7 +2075,7 @@ async function runBenchAll() {
         <div class="card" style="padding: 12px; margin-bottom: 12px">
           <div class="field-label">对外模型名</div>
           <input v-model="wbAggName" class="input code" placeholder="例如 HY4" @change="previewWBAgg" />
-          <div class="muted" style="font-size: 12px; margin-top: 6px">
+          <div class="muted" style="font-size: 13px; margin-top: 6px">
             同名模型已存在时只追加缺失的上游，原有模型、渠道、配置全部保留。
           </div>
         </div>
@@ -2105,7 +2105,7 @@ async function runBenchAll() {
                 <span class="badge" :class="p.authorized ? 'ok' : ''">{{ p.authorized ? '已授权' : '未授权' }}</span>
                 <span v-if="!p.enabled" class="badge">停用</span>
               </label>
-              <div v-if="!wbAggOptions.providers.length" class="muted" style="font-size: 12px">还没有 WorkBuddy 渠道</div>
+              <div v-if="!wbAggOptions.providers.length" class="muted" style="font-size: 13px">还没有 WorkBuddy 渠道</div>
             </div>
           </div>
 
@@ -2132,7 +2132,7 @@ async function runBenchAll() {
                 <span class="mono" style="flex: 1">{{ mo.model_id }}</span>
                 <span class="badge">{{ mo.providers }} 渠道</span>
               </label>
-              <div v-if="!wbAggOptions.models.length" class="muted" style="font-size: 12px">
+              <div v-if="!wbAggOptions.models.length" class="muted" style="font-size: 13px">
                 模型库为空：先给 WorkBuddy 渠道完成授权并拉取模型
               </div>
             </div>
@@ -2155,7 +2155,7 @@ async function runBenchAll() {
       </template>
 
       <template #footer>
-        <span class="muted" style="font-size: 12.5px">组合上限 1000 条；上游模型名按原样传给上游</span>
+        <span class="muted" style="font-size: 13px">组合上限 1000 条；上游模型名按原样传给上游</span>
         <button
           class="btn btn-sm"
           :disabled="wbCatalogRefreshing || wbAggLoading || wbAggApplying"

@@ -13,6 +13,14 @@ import { applyPrefs, panelTitle, prefs, state } from './store'
 
 const route = useRoute()
 const router = useRouter()
+// 转场按页面性格分三档：
+//   全流程接入 = 从右侧推入（流程感）；密集数据页 = 纯淡入（安静）；其余 = 轻微上浮。
+const DENSE_PATHS = ['/logs', '/models', '/providers', '/settings', '/keys', '/catalog', '/user', '/overview', '/tasks']
+const pageTransition = computed(() => {
+  if (route.path === '/connect') return 'slide-in'
+  if (DENSE_PATHS.includes(route.path)) return 'fade'
+  return 'page'
+})
 
 // 管理面板上锁时不渲染后台外壳；用户门户（/user）走秘钥认证，始终公开。
 const locked = computed(() => adminProtected.value && (!adminUnlocked.value || adminLockedNow.value))
@@ -46,7 +54,7 @@ onMounted(async () => {
   <AdminLock v-else-if="locked" />
   <AppShell v-else>
     <router-view v-slot="{ Component }">
-      <transition name="page" mode="out-in">
+      <transition :name="pageTransition" mode="out-in">
         <component :is="Component" :key="route.path" />
       </transition>
     </router-view>

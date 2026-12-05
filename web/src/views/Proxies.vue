@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import Modal from '../components/Modal.vue'
+import NavIcon from '../components/NavIcon.vue'
 import { api, type RelayProxy } from '../api'
 import { confirmDialog, toast } from '../store'
 import { copyText } from '../utils'
@@ -186,7 +187,7 @@ async function copy(v: string, msg = '已复制') {
           <tr v-for="p in list" :key="p.id">
             <td>
               <div style="font-weight: 600">{{ p.name }}</div>
-              <div v-if="p.remark" class="muted" style="font-size: 11.5px">{{ p.remark }}</div>
+              <div v-if="p.remark" class="muted" style="font-size: 11px">{{ p.remark }}</div>
             </td>
             <td>
               <div class="row" style="gap: 6px">
@@ -220,7 +221,7 @@ async function copy(v: string, msg = '已复制') {
     </div>
 
     <div v-else class="card empty">
-      <div class="empty-icon">🔗</div>
+      <div class="empty-icon"><NavIcon name="link" /></div>
       <div class="big">还没有代理</div>
       <div>新建一条后，把生成的代理 URL 填进渠道的 base_url，并在渠道 Headers 里带上 X-Proxy-Key 即可。</div>
       <div class="empty-cta">
@@ -319,8 +320,8 @@ async function copy(v: string, msg = '已复制') {
 
 <style scoped>
 .result-box {
-  background: var(--bg-soft, #f5f7fb);
-  border: 1px solid var(--border, #e5e8ef);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
   border-radius: 10px;
   padding: 14px;
 }

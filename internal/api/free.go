@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -145,4 +146,120 @@ func (s *Server) detectFreeForProvider(ctx context.Context, p store.Provider) fr
 		}
 	}
 	return res
+}
+
+// handleFreeImport 实时识别并导入上游最新免费模型。
+//
+// 与预设不同：这里不查任何内置目录，而是实时探测上游 /v1/models，
+// 按 detectFreeModel 规则（:free 后缀 / pricing=0）挑出当前全部免费模型，
+// 逐个创建为对外模型并绑定到该渠道——上游上新免费模型后，点一次就能跟上。
+//
+// 入参（JSON）：
+//   - provider_id  指定渠道；不传则按名称/入口地址自动匹配 OpenRouter 渠道。
+//
+// 返回：{ provider, free_count, created_count, existed_count, created, existed, failed }
+func (s *Server) handleFreeImport(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ProviderID int64 `json:"provider_id"`
+	}
+	if err := decodeBody(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request_error", "参数解析失败："+err.Error())
+		return
+	}
+
+	var p store.Provider
+	if req.ProviderID > 0 {
+		got, err := s.st.GetProvider(req.ProviderID)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		p = got
+	} else {
+		// 自动匹配：渠道名或入口地址包含 openrouter。
+		list, err := s.st.ListProviders()
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		for _, cand := range list {
+			if strings.Contains(strings.ToLower(cand.Name), "openrouter") {
+				p = cand
+				break
+			}
+			for _, u := range cand.BaseURLs {
+				if strings.Contains(strings.ToLower(u), "openrouter.ai") {
+					p = cand
+					break
+				}
+			}
+			if p.ID > 0 {
+				break
+			}
+		}
+		if p.ID == 0 {
+			writeErr(w, http.StatusBadRequest, "invalid_request_error",
+				"没有找到 OpenRouter 渠道：请先在「渠道」页创建一个入口为 https://openrouter.ai/api/v1 的渠道，或在请求里显式传 provider_id")
+			return
+		}
+	}
+
+	// 实时探测上游模型列表并挑免费模型。
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	res := s.detectFreeForProvider(ctx, p)
+	if !res.OK {
+		writeErr(w, http.StatusBadGateway, "upstream_error",
+			"探测上游失败："+res.Error)
+		return
+	}
+	if len(res.Models) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"provider": map[string]any{"id": p.ID, "name": p.Name},
+			"free_count": 0, "created_count": 0, "existed_count": 0,
+			"created": []string{}, "existed": []string{}, "failed": []string{},
+		})
+		return
+	}
+
+	// 逐个入库：对外名与上游名都用上游原始 ID（如 deepseek/deepseek-r1:free），
+	// 用户直接拿这个名字调 /v1/chat/completions 即可。已存在则跳过。
+	created := make([]string, 0, len(res.Models))
+	existed := make([]string, 0)
+	failed := make([]string, 0)
+	for _, m := range res.Models {
+		if _, err := s.st.GetModelByName(m.ModelID); err == nil {
+			existed = append(existed, m.ModelID)
+			continue
+		}
+		cap := m.Capability
+		if cap == "" {
+			cap = "chat"
+		}
+		model := store.Model{
+			Name:         m.ModelID,
+			UpstreamName: m.ModelID,
+			Capability:   cap,
+			Inputs: []store.ModelInput{{
+				ProviderID:   p.ID,
+				UpstreamName: m.ModelID,
+			}},
+			Config: store.ModelConfig{ContextLength: m.ContextLength},
+			Remark: fmt.Sprintf("免费模型（自动识别）：%s", m.FreeReason),
+		}
+		if _, err := s.st.SaveModel(model); err != nil {
+			failed = append(failed, fmt.Sprintf("%s: %s", m.ModelID, err.Error()))
+		} else {
+			created = append(created, m.ModelID)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"provider":      map[string]any{"id": p.ID, "name": p.Name},
+		"free_count":    len(res.Models),
+		"created_count": len(created),
+		"existed_count": len(existed),
+		"created":       created,
+		"existed":       existed,
+		"failed":        failed,
+	})
 }

@@ -42,6 +42,10 @@ type wbAccountStage struct {
 	RestrictedAt     string `json:"restricted_at,omitempty"`
 	RestrictedReason string `json:"restricted_reason,omitempty"`
 
+	// 4028 渠道风控自动锁定（到期自动恢复，渠道保持启用、令牌照常续期）
+	AutoLockUntil  string `json:"auto_lock_until,omitempty"`
+	AutoLockReason string `json:"auto_lock_reason,omitempty"`
+
 	// 签到
 	LastCheckin  string `json:"last_checkin,omitempty"`
 	CheckinToday bool   `json:"checkin_today"`
@@ -198,6 +202,10 @@ func (s *Server) wbStageOf(
 		a.Stage = "restricted"
 		a.RestrictedAt = p.Meta[relay.MetaRestrictedAt]
 		a.RestrictedReason = p.Meta[relay.MetaRestrictedReason]
+	case relay.WBAutoLocked(p):
+		a.Stage = "autolock"
+		a.AutoLockUntil = p.Meta[relay.MetaAutoLockUntil]
+		a.AutoLockReason = p.Meta[relay.MetaAutoLockReason]
 	case !p.Enabled:
 		a.Stage = "disabled"
 	case relay.WBInTrial(p):

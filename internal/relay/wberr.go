@@ -24,10 +24,11 @@ import (
 // 识别出来之后，路由层才能做到「可修的继续试、被封的直接退场」，
 // 而不是像以前那样把 11140 和网络抖动一起计入渠道健康度。
 const (
-	WBErrParamInvalid      = 11101 // 参数/协议不符（可修）
-	WBErrRequestIllegal    = 11128 // 请求构造非法（可修）
-	WBErrAccountRestricted = 11140 // 账号被限制使用（不可修）
+	WBErrParamInvalid       = 11101 // 参数/协议不符（可修）
+	WBErrRequestIllegal     = 11128 // 请求构造非法（可修）
+	WBErrAccountRestricted  = 11140 // 账号被限制使用（不可修）
 	WBErrCheckinUnavailable = 10001 // 签到活动未开启/已过期（该地区没有这个活动，不可修）
+	WBErrChannelUnapproved  = 4028  // 渠道调用被风控拒绝（间歇性窗口，锁几天自动恢复）
 )
 
 // wbErrPayload 是上游错误信封里我们关心的字段。
@@ -108,6 +109,25 @@ func WBChannelConfigError(err error) bool {
 		return true
 	}
 	return false
+}
+
+// WBChannelUnapproved 判断这次失败是否「渠道调用被上游风控拒绝」（4028，
+// Illegal API invocation from an unapproved channel）。
+//
+// 实测（2026-11-26）：这是按账号滚动触发的间歇性窗口风控——同一个号 19:47
+// 被拒、21:52 前后自动解除；停手几个小时窗口就过去。所以它和 11140 完全不同：
+// 不该永久标记账号受限，而应把渠道锁定几天让风控窗口过去，到期自动恢复。
+func WBChannelUnapproved(err error) bool {
+	if err == nil {
+		return false
+	}
+	if WBUpstreamCode(err) == WBErrChannelUnapproved {
+		return true
+	}
+	// 兜底按文案识别：body 可能是嵌套信封，顶层解析拿不到 code。
+	s := strings.ToLower(WBErrReadable(err) + " " + err.Error())
+	return strings.Contains(s, "illegal api invocation") ||
+		strings.Contains(s, "unapproved channel")
 }
 
 // WBCheckinUnavailable 判断这次签到失败是否「该账号所在地区本来就没有签到活动」。

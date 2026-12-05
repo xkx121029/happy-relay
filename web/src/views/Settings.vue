@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
-import type { RuntimeOptions, SelfCheck } from '../api'
+import type { IntentConfig, IntentOption, RuntimeOptions, SelfCheck } from '../api'
 import { api } from '../api'
 import { BG_MODES, applyPrefs, models, panelTitle, state, toast } from '../store'
 import { renderMarkdown } from '../utils'
@@ -11,6 +11,15 @@ const backupBusy = ref(false)
 // emailPassSet 表示库里已经存了 SMTP 密码；密码不回传明文，
 // 输入框留空 + 这个标记就足以告诉用户「已配置」。
 const emailPassSet = ref(false)
+
+// 意图路由单独保存（不在通用 settings 表单里），避免和面板偏好混在一次提交里。
+const intent = reactive<IntentConfig>({
+  enabled: false, judge_model: 'auto', default_model: 'auto',
+  rules: [], prompt: '', max_chars: 1200,
+})
+const intentModels = ref<IntentOption[]>([])
+const intentSaving = ref(false)
+const intentTestResult = ref('')
 
 const notifying = ref(false)
 const checking = ref(false)
@@ -271,7 +280,9 @@ async function load() {
     const meta = state.meta || (await api.getMeta())
     state.meta = meta
     // 系统级模型选择用全量列表：已选中的模型即使暂时不可用也要能显示出来。
-    const [settings, ms] = await Promise.all([api.getSettings(), api.listModels({ all: true })])
+    const [settings, ms, intentData] = await Promise.all([
+      api.getSettings(), api.listModels({ all: true }), api.getIntent(),
+    ])
     models.value = ms
     const s = { ...meta.settings, ...settings }
     // 记录哪些 key 是库里显式存过的，用于「默认」标记判定。
@@ -381,6 +392,11 @@ async function load() {
     emailPassSet.value = effective.value?.has_email_pass ?? false
     form.email_pass = ''
     adminPasswordSet.value = s.admin_password_set === '1'
+
+    // ---- 意图路由 ----
+    intentModels.value = intentData.models || []
+    Object.assign(intent, intentData.config || {})
+    if (!intent.rules) intent.rules = []
 
     panelTitle.value = form.panel_title || '模型中转站'
     document.title = panelTitle.value
@@ -659,6 +675,45 @@ async function save() {
     toast(e.message || '保存失败', 'error')
   } finally {
     saving.value = false
+  }
+}
+
+async function saveIntentConfig() {
+  intentSaving.value = true
+  try {
+    const saved = await api.saveIntent({
+      ...intent,
+      rules: intent.rules.map((r) => ({
+        name: r.name.trim(), description: r.description.trim(),
+        model: r.model.trim(), tier: r.tier || '',
+      })),
+    })
+    Object.assign(intent, saved)
+    toast('意图路由已保存')
+  } catch (e: any) {
+    toast(e.message || '意图路由保存失败', 'error')
+  } finally {
+    intentSaving.value = false
+  }
+}
+
+function addIntentRule() {
+  intent.rules.push({ name: '', description: '', model: 'auto', tier: '' })
+}
+
+function removeIntentRule(index: number) {
+  intent.rules.splice(index, 1)
+}
+
+async function testIntent() {
+  try {
+    const res = await api.resolveIntent({
+      model: 'intent',
+      messages: [{ role: 'user', content: intentTestResult.value || '帮我写一段快速排序代码' }],
+    })
+    intentTestResult.value = `${res.decision.rule} → ${res.decision.model}（${res.decision.reason}）`
+  } catch (e: any) {
+    toast(e.message || '测试失败', 'error')
   }
 }
 
@@ -1108,6 +1163,81 @@ const checkSummary = computed(() => {
           </div>
         </section>
 
+        <!-- 意图路由 -->
+        <section v-if="activeSection === 'general'" class="card" style="margin-top: 16px">
+          <h3 class="card-title">意图路由</h3>
+          <p class="muted" style="margin-top: 0">
+            用一个小模型读每轮新消息，按「这句话想干什么」自动选模型。客户端把模型名填成
+            <code>intent</code> 即可启用；判定失败会安全回退到默认模型。
+          </p>
+          <div class="field">
+            <label class="switch">
+              <input v-model="intent.enabled" type="checkbox" />
+              <span class="track" />
+              <span>{{ intent.enabled ? '已启用（对外暴露 intent 模型）' : '已关闭' }}</span>
+            </label>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label>判定模型（建议用小快模型）</label>
+              <select v-model="intent.judge_model" class="select">
+                <option v-for="m in intentModels" :key="'j-' + m.name" :value="m.name">{{ m.name }}</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>默认模型（未命中任何规则时）</label>
+              <select v-model="intent.default_model" class="select">
+                <option v-for="m in intentModels" :key="'d-' + m.name" :value="m.name">{{ m.name }}</option>
+              </select>
+            </div>
+          </div>
+          <div class="subhead">路由规则</div>
+          <div v-for="(rule, i) in intent.rules" :key="'r-' + i" class="grid-2" style="margin-bottom: 8px">
+            <div class="field" style="margin-bottom: 0">
+              <input v-model="rule.name" class="input" placeholder="规则名，如：写代码" />
+            </div>
+            <div class="field" style="margin-bottom: 0">
+              <input v-model="rule.description" class="input" placeholder="用途描述，如：代码重构、调试、算法题" />
+            </div>
+            <div class="field" style="margin-bottom: 0">
+              <select v-model="rule.model" class="select">
+                <option value="">按档位选择（走 auto）</option>
+                <option v-for="m in intentModels" :key="'rm-' + i + '-' + m.name" :value="m.name">{{ m.name }}</option>
+              </select>
+            </div>
+            <div class="field" style="margin-bottom: 0; display: flex; gap: 8px; align-items: center">
+              <select v-if="!rule.model" v-model="rule.tier" class="select" style="flex: 1">
+                <option value="">auto 自选</option>
+                <option value="light">light</option>
+                <option value="standard">standard</option>
+                <option value="pro">pro</option>
+              </select>
+              <button class="btn btn-sm" style="color: var(--danger)" @click="removeIntentRule(i)">删除</button>
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn btn-sm" @click="addIntentRule">+ 加一条规则</button>
+            <span class="muted" style="font-size: 13px">判定模型只需输出规则名；规则名写简单点，命中更稳。</span>
+          </div>
+          <div class="field" style="margin-top: 12px">
+            <label>判定提示词（一般不用改）</label>
+            <textarea v-model="intent.prompt" class="input" rows="3" />
+            <div class="hint">只让模型输出规则名，不要解释；留空则恢复内置提示词。</div>
+          </div>
+          <div class="field">
+            <label>新消息截取长度（字符）</label>
+            <input v-model.number="intent.max_chars" class="input" type="number" min="100" max="8000" />
+            <div class="hint">判定只读最后一条用户消息，避免把整段历史送给判定模型浪费 token。</div>
+          </div>
+          <div class="row">
+            <button class="btn btn-primary" :disabled="intentSaving" @click="saveIntentConfig">
+              {{ intentSaving ? '保存中…' : '保存意图路由' }}
+            </button>
+            <input v-model="intentTestResult" class="input" style="flex: 1" placeholder="输入一句话测试，如：帮我写个快速排序" />
+            <button class="btn btn-sm" @click="testIntent">测试判定</button>
+          </div>
+        </section>
+
         <!-- 管理员密码（管理面板锁） -->
         <section v-if="activeSection === 'general'" class="card" style="margin-top: 16px">
           <h3 class="card-title">管理员密码</h3>
@@ -1185,9 +1315,9 @@ const checkSummary = computed(() => {
               class="row"
               style="justify-content: space-between; padding: 6px 0; border-bottom: 1px solid var(--border)"
             >
-              <code style="font-size: 12px">{{ t.preview || t.short_hash }}</code>
+              <code style="font-size: 13px">{{ t.preview || t.short_hash }}</code>
               <div class="row" style="gap: 8px">
-                <span class="muted" style="font-size: 12px">
+                <span class="muted" style="font-size: 13px">
                   {{ t.source === 'env' ? '环境变量' : '本面板生成' }}
                 </span>
                 <button
@@ -1683,7 +1813,7 @@ const checkSummary = computed(() => {
               />
             </div>
           </div>
-          <div class="hint" style="margin-bottom: 18px">
+          <div class="hint" style="margin-bottom: 16px">
             失败率与秘钥两项填 0 表示关闭对应提醒；预警线只对当天调用超过 20 次的渠道生效，
             避免小样本误报。
           </div>
@@ -1769,9 +1899,9 @@ const checkSummary = computed(() => {
               :disabled="checkAiBusy"
               @click="interpretCheck"
             >
-              {{ checkAiBusy ? '主模型解读中…' : checkText ? '↻ 重新解读' : '🤖 AI 解读' }}
+              {{ checkAiBusy ? '主模型解读中…' : checkText ? '重新解读' : 'AI 解读' }}
             </button>
-            <span v-if="selfCheck" class="muted" style="font-size: 12.5px">{{ checkSummary }}</span>
+            <span v-if="selfCheck" class="muted" style="font-size: 13px">{{ checkSummary }}</span>
           </div>
           <div v-if="checkText" class="diag-md" style="margin-top: 12px" v-html="renderMarkdown(checkText)"></div>
           <div v-else-if="checkAiBusy" class="muted" style="font-size: 13px; margin-top: 10px">
@@ -1857,7 +1987,7 @@ const checkSummary = computed(() => {
           <div class="feishu-wizard" v-if="feishuStatus">
             <div class="fw-head">
               <span class="fw-title">配置向导</span>
-              <span class="muted" style="font-size: 12px">链路状态实时来自服务端（已保存的配置）</span>
+              <span class="muted" style="font-size: 13px">链路状态实时来自服务端（已保存的配置）</span>
               <div class="spacer" />
               <button class="btn btn-ghost btn-sm" :disabled="feishuStatusLoading" @click="loadFeishuStatus">
                 <span v-if="feishuStatusLoading" class="spinner" />刷新
@@ -2121,7 +2251,7 @@ const checkSummary = computed(() => {
             <button class="btn" :class="{ 'is-loading': notifying }" :disabled="notifying || loading" @click="testNotify">
               {{ notifying ? '发送中…' : '发送测试通知' }}
             </button>
-            <span class="muted" style="font-size: 12.5px">用已保存的配置真实推送一条</span>
+            <span class="muted" style="font-size: 13px">用已保存的配置真实推送一条</span>
           </div>
           <div class="hint notice-inline">
             收不到？先保存设置再点测试；仍失败就看服务端日志里的 <code>[notify]</code> 行，
@@ -2205,7 +2335,7 @@ const checkSummary = computed(() => {
 
     <!-- 底部固定保存条：滚到哪都能保存，不用回到顶部 -->
     <div class="settings-savebar" :class="{ dirty }">
-      <span class="muted" style="font-size: 12.5px">
+      <span class="muted" style="font-size: 13px">
         <template v-if="dirty">有未保存的改动<template v-if="dirtySections.length">（{{ dirtySections.join('、') }}）</template></template>
         <template v-else>所有改动均已保存</template>
       </span>

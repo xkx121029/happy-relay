@@ -51,6 +51,10 @@ type Server struct {
 	wbCheckin func(p store.Provider) (string, error)
 	// traeCheckin 同理：TRAE 签到的可注入实现，nil 时走真实上游。
 	traeCheckin func(p store.Provider) (string, error)
+	// accountLogin 保存 账号类渠道进行中的登录会话（短信 msgid / 设备码 verifier）。
+	accountLogin *relay.AccountLoginStore
+	// browserLogin 保存网页内授权会话（代理官方登录页 + 捕获 Cookie）。
+	browserLogin *BrowserLoginStore
 	// wbRename 同理：单测注入假改名，验证排期与失败重试逻辑。
 	wbRename func(ctx context.Context, p store.Provider, name string) error
 
@@ -70,14 +74,16 @@ type Server struct {
 
 func New(cfg *config.Config, st *store.Store, eng *relay.Engine, static fs.FS) *Server {
 	s := &Server{
-		cfg:      cfg,
-		st:       st,
-		eng:      eng,
-		static:   static,
-		limiter:  newKeyLimiter(),
-		cache:    newResponseCache(),
-		mlimiter: newModelLimiter(),
-		ag:       newAlertGate(),
+		cfg:          cfg,
+		st:           st,
+		eng:          eng,
+		static:       static,
+		limiter:      newKeyLimiter(),
+		cache:        newResponseCache(),
+		mlimiter:     newModelLimiter(),
+		ag:           newAlertGate(),
+		accountLogin: relay.NewAccountLoginStore(),
+		browserLogin: NewBrowserLoginStore(),
 	}
 	// 引擎选路时跳过「不可能调通」的渠道：没配密钥、连通巡检也没通过过的
 	// 内置渠道。这让 Chat/auto 的故障转移不再把尝试浪费在注定 401 的渠道上。
@@ -120,6 +126,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/reasoning", s.withKey(s.handleReasoningCatalog))
 	mux.HandleFunc("GET /v1/skills", s.withKey(s.handleSkillCatalog))
 	mux.HandleFunc("POST /v1/chat/completions", s.withKey(s.handleChat))
+	// 多协议输出：Anthropic Messages 与 Gemini generateContent。
+	// 两者共用同一套引擎/鉴权/限流/日志，只是请求响应形状不同。
+	mux.HandleFunc("POST /v1/messages", s.withKey(s.handleAnthropicMessages))
+	mux.HandleFunc("POST /v1beta/messages", s.withKey(s.handleAnthropicMessages))
+	// Go 1.22 的 ServeMux 不允许通配符段后接字面后缀（{model}:generateContent），
+	// 所以用 {rest...} 捕获整段，再由 handler 去掉 :generateContent 后缀取模型名。
+	mux.HandleFunc("POST /v1beta/models/{rest...}", s.withKey(s.handleGeminiGenerate))
+	mux.HandleFunc("POST /v1/models/{rest...}", s.withKey(s.handleGeminiGenerate))
 	mux.HandleFunc("POST /v1/completions", s.withKey(s.handleLegacyCompletion))
 	mux.HandleFunc("POST /v1/embeddings", s.withKey(s.handleEmbeddings))
 	mux.HandleFunc("POST /v1/audio/speech", s.withKey(s.handleSpeech))
@@ -213,6 +227,26 @@ func (s *Server) Handler() http.Handler {
 	// TRAE 官方授权登录：授权页链接 → 粘回回调 → 建号；授权账号可手动续期。
 	mux.HandleFunc("POST /api/trae/authorize/start", s.handleTraeAuthorizeStart)
 	mux.HandleFunc("POST /api/trae/authorize/finish", s.handleTraeAuthorizeFinish)
+	// AutoGLM 账号渠道：手机号 + 短信验证码登录，令牌存 Meta、由本站代管续期。
+	mux.HandleFunc("GET /api/autoclaw/accounts", s.handleAutoClawAccounts)
+	mux.HandleFunc("POST /api/providers/{id}/autoclaw/send-code", s.handleAutoClawSendCode)
+	mux.HandleFunc("POST /api/providers/{id}/autoclaw/login", s.handleAutoClawLogin)
+	mux.HandleFunc("POST /api/providers/{id}/autoclaw/refresh", s.handleAutoClawRefresh)
+	mux.HandleFunc("POST /api/providers/{id}/autoclaw/logout", s.handleAutoClawLogout)
+	mux.HandleFunc("POST /api/providers/{id}/autoclaw/diagnose", s.handleAutoClawDiagnose)
+
+	// 账号类渠道通用管理 + 站内一键登录（Loomy 短信 / MiniMax + Qoder 设备码）
+	mux.HandleFunc("GET /api/account/accounts", s.handleAccountAccounts)
+	mux.HandleFunc("POST /api/providers/{id}/account/connect", s.handleAccountConnect)
+	mux.HandleFunc("POST /api/providers/{id}/account/refresh", s.handleAccountRefresh)
+	mux.HandleFunc("POST /api/providers/{id}/account/logout", s.handleAccountLogout)
+	mux.HandleFunc("POST /api/providers/{id}/account/checkin", s.handleAccountCheckin)
+	mux.HandleFunc("POST /api/providers/{id}/account/login/start", s.handleAccountLoginStart)
+	mux.HandleFunc("POST /api/providers/{id}/account/login/poll", s.handleAccountLoginPoll)
+	mux.HandleFunc("GET /api/account/oauth/callback", s.handleAccountOAuthCallback)
+	// 网页内授权：代理官方登录页（WebView 抓 Cookie 的 5 家用），同源 iframe 内嵌。
+	mux.HandleFunc("POST /api/providers/{id}/account/browser/start", s.handleAccountBrowserStart)
+	mux.HandleFunc("POST /api/providers/{id}/account/browser/poll", s.handleAccountBrowserPoll)
 	mux.HandleFunc("POST /api/providers/{id}/trae-renew", s.handleTraeRenew)
 
 	// TRAE 官方实时充值：套餐列表 / 下单 / 支付状态（令牌服务端持有，不下发）。
@@ -236,6 +270,7 @@ func (s *Server) Handler() http.Handler {
 
 	// 免费模型自动识别：实时探测上游 /v1/models，挑出每日限量免费模型。
 	mux.HandleFunc("GET /api/free", s.handleFreeModels)
+	mux.HandleFunc("POST /api/free/import", s.handleFreeImport)
 
 	mux.HandleFunc("GET /api/models", s.handleModelList)
 	mux.HandleFunc("POST /api/models", s.handleModelSave)
@@ -252,6 +287,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/models/{id}", s.handleModelSave)
 	mux.HandleFunc("DELETE /api/models/{id}", s.handleModelDelete)
 	mux.HandleFunc("POST /api/models/batch", func(w http.ResponseWriter, r *http.Request) { handleModelsBatch(s, w, r) })
+
+	// 意图路由配置与调试（对外用模型 intent 触发）。
+	mux.HandleFunc("GET /api/intent", s.handleIntentGet)
+	mux.HandleFunc("POST /api/intent", s.handleIntentSave)
+	mux.HandleFunc("POST /api/intent/resolve", s.handleIntentResolve)
 
 	mux.HandleFunc("GET /api/keys", s.handleKeyList)
 	mux.HandleFunc("POST /api/keys", s.handleKeySave)
@@ -338,7 +378,7 @@ func (s *Server) Handler() http.Handler {
 	// withAdminGate 包在最外层：裸路由与 /v1/* 不受影响，只锁管理类 /api/*。
 	//
 	// 顺序说明（挂 Cloudflare Tunnel 时每个字节都要走隧道，顺序很关键）：
-	//   withAdminGate → gzip → apiETag → logRequests → mux
+	//   withAdminGate → gzip → apiETag → logRequests → withRequestID → mux
 	// ETag 放在 gzip 内层，这样它算哈希时拿到的是**解压后的**完整 JSON，
 	// 与客户端 If-None-Match 里的值一致；若放在 gzip 外面，
 	// 同一份资源会被算出两个不同哈希（压缩字节不同），304 永远不命中。
@@ -346,7 +386,9 @@ func (s *Server) Handler() http.Handler {
 	// /p/ 前向代理必须挂在管理面板的 gzip/etag 包裹之外：它是流式转发，
 	// 那两层中间件会缓冲响应、破坏 SSE，还会对大响应算 ETag 白白耗 CPU；
 	// 同时它也不该被 withAdminGate 拦截（只锁 /api/*），否则中继自己调自己会被挡。
-	panel := s.withAdminGate(gzipMiddleware(s.apiETagMiddleware(logRequests(mux))))
+	// withRequestID 紧贴 mux：handler 拿到的 writer 才是带 ID 的那一层，
+	// writeErr 才能零改动地把 request_id 回填进错误体。
+	panel := s.withAdminGate(gzipMiddleware(s.apiETagMiddleware(logRequests(withRequestID(mux)))))
 
 	// /p/ 前向代理必须挂在管理面板的 gzip/etag/admin-gate 包裹之外（见上）。
 	//
@@ -359,6 +401,16 @@ func (s *Server) Handler() http.Handler {
 			s.handleForwardProxy(w, r)
 			return
 		}
+		// 账号网页授权代理同样带 https:// 的 raw 路径，必须绕开 ServeMux 的
+		// cleanPath（否则 // 被折叠成 /，目标 URL 就废了）。
+		if strings.HasPrefix(r.URL.Path, "/api/account/browser/capture/") {
+			s.handleAccountBrowserCapture(w, r)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/account/browser/p/") {
+			s.handleAccountBrowserProxy(w, r)
+			return
+		}
 		panel.ServeHTTP(w, r)
 	})
 	return root
@@ -369,12 +421,38 @@ func (s *Server) Handler() http.Handler {
 func logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		next.ServeHTTP(w, r)
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
 		if strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/api/") ||
 			strings.HasPrefix(r.URL.Path, "/open/") {
-			log.Printf("%s %s %s", r.Method, r.URL.Path, time.Since(start).Round(time.Millisecond))
+			// 带上 request_id 与状态码：客户端报错时凭 ID 就能一眼找到这一行，
+			// 状态码决定「有没有打进来」（比如 404 说明路径错、502 说明上游挂）。
+			log.Printf("%s %s %s %d %s", w.Header().Get(headerRequestID), r.Method, r.URL.Path,
+				rec.status, time.Since(start).Round(time.Millisecond))
 		}
 	})
+}
+
+// statusRecorder 记录响应状态码，供访问日志使用。
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (s *statusRecorder) WriteHeader(code int) {
+	if code > 0 {
+		s.status = code
+	}
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
+// Flush 转发到底层：SSE 靠它逐帧推送，漏了就会攒缓冲。
+func (s *statusRecorder) Flush() {
+	if f, ok := s.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 // withKey 校验 Bearer 秘钥，并把秘钥信息传给业务处理函数。
@@ -477,10 +555,25 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = enc.Encode(v)
 }
 
-func writeErr(w http.ResponseWriter, status int, kind, msg string) {
-	writeJSON(w, status, map[string]any{
-		"error": map[string]any{"message": msg, "type": kind, "code": status},
-	})
+// writeErr 写标准 OpenAI 形状的错误。
+//
+// 每个错误都会带上当前请求的 request_id（见 reqid.go）：客户端把界面上的这串 ID
+// 发给维护者，就能在中继日志里精确定位这一次调用。
+// 可选的 extra 用来附加结构化细节（上游状态码、上游业务码、原始 body 等）。
+func writeErr(w http.ResponseWriter, status int, kind, msg string, extra ...map[string]any) {
+	e := map[string]any{"message": msg, "type": kind, "code": status}
+	if id := requestIDOf(w); id != "" {
+		e["request_id"] = id
+	}
+	mergeExtra(e, extra)
+	writeJSON(w, status, map[string]any{"error": e})
+}
+
+// writeUpstreamErr 是「上游失败」的统一出口：把上游那套错误形状加工成人话 +
+// 结构化细节，再按统一信封写回。业务代码只需要传 err。
+func writeUpstreamErr(w http.ResponseWriter, err error) {
+	msg, extra := upstreamErrFields(err)
+	writeErr(w, http.StatusBadGateway, "upstream_error", msg, extra)
 }
 
 func writeStoreErr(w http.ResponseWriter, err error) {

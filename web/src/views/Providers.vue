@@ -3,17 +3,175 @@ import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import BatchBar from '../components/BatchBar.vue'
 import { useBatch } from '../batch'
 import Modal from '../components/Modal.vue'
-import { api, type ProbeModel, type ProbeResult, type Provider, type ProviderHealth, type RelayProxy, type WBCredImportResult } from '../api'
+import AddProvider from '../components/AddProvider.vue'
+import PresetLogo from '../components/PresetLogo.vue'
+import { logoForName, logoForKind } from '../logo'
+import { api, type AutoClawState, type ProbeModel, type ProbeResult, type Provider, type ProviderHealth, type ProviderPreset, type RelayProxy, type WBCredImportResult } from '../api'
 import WbCreditsCard from '../components/WbCreditsCard.vue'
 import { confirmDialog, providers, state, toast } from '../store'
 import { capLabel, copyText, kindLabel, proxyHost, proxyScheme, strategyLabel } from '../utils'
 
 const loading = ref(true)
 const editing = ref(false)
+const showAdd = ref(false)
 const saving = ref(false)
 const testing = ref(false)
 const importing = ref(false)
 const health = ref<Record<number, ProviderHealth>>({})
+
+// ---------- AutoGLM 账号授权 ----------
+// 与 WorkBuddy 同形态：手机号 + 验证码登录，令牌存服务端 Meta 并由它续期，
+// 之后这个渠道就能直接反代模型，不需要用户手填任何密钥。
+const acState = ref<AutoClawState | null>(null)
+const acPhone = ref('')
+const acCode = ref('')
+const acBusy = ref(false)
+const acCountdown = ref(0)
+let acTimer: ReturnType<typeof setInterval> | undefined
+
+async function loadAutoClaw(id: number) {
+  try {
+    const r = await api.autoclawAccounts()
+    const st = (r.accounts || []).find((a) => a.provider_id === id) || null
+    acState.value = st
+    if (st?.phone) acPhone.value = st.phone
+  } catch {
+    acState.value = null
+  }
+}
+
+function startCountdown() {
+  acCountdown.value = 60
+  if (acTimer) clearInterval(acTimer)
+  acTimer = setInterval(() => {
+    acCountdown.value--
+    if (acCountdown.value <= 0 && acTimer) {
+      clearInterval(acTimer)
+      acTimer = undefined
+    }
+  }, 1000)
+}
+
+async function acSendCode() {
+  if (!form.id) return
+  if (!acPhone.value.trim()) {
+    toast('请先填写手机号', 'error')
+    return
+  }
+  acBusy.value = true
+  try {
+    await api.autoclawSendCode(form.id, acPhone.value.trim())
+    toast('验证码已发送，请查收短信')
+    startCountdown()
+  } catch (e: any) {
+    toast(e.message || '发送验证码失败', 'error')
+  } finally {
+    acBusy.value = false
+  }
+}
+
+async function acLogin() {
+  if (!form.id) return
+  if (!acCode.value.trim()) {
+    toast('请填写验证码', 'error')
+    return
+  }
+  acBusy.value = true
+  try {
+    acState.value = await api.autoclawLogin(form.id, acPhone.value.trim(), acCode.value.trim())
+    acCode.value = ''
+    toast('登录成功，令牌已保存并开始自动续期')
+  } catch (e: any) {
+    toast(e.message || '登录失败', 'error')
+  } finally {
+    acBusy.value = false
+  }
+}
+
+async function acRefreshToken() {
+  if (!form.id) return
+  acBusy.value = true
+  try {
+    acState.value = await api.autoclawRefresh(form.id)
+    toast('令牌已续期')
+  } catch (e: any) {
+    toast(e.message || '续期失败', 'error')
+  } finally {
+    acBusy.value = false
+  }
+}
+
+async function acLogout() {
+  if (!form.id) return
+  if (!(await confirmDialog('退出登录会删除已保存的令牌，之后需要重新收验证码。确定退出？'))) return
+  acBusy.value = true
+  try {
+    acState.value = await api.autoclawLogout(form.id)
+    toast('已退出登录')
+  } catch (e: any) {
+    toast(e.message || '退出失败', 'error')
+  } finally {
+    acBusy.value = false
+  }
+}
+// 逆向 / 聚合类上游（百度 Dumate、小浣熊、MiniMax Agent、AutoGLM）的入口地址与
+// 客户端标识头都由客户端写死，手填容易漏；这里一键把整组配置填进表单。
+const presetList = computed<ProviderPreset[]>(() => state.meta?.provider_presets || [])
+const appliedPreset = ref<ProviderPreset | null>(null)
+
+// 预设来自三个来源：办公客户端逆向模板（vendor_kind 空）+ magpie 搬运的标准化厂商
+// （vendor/relay/local/remote）+ magpie 社区插件的订阅账号（subscription）。
+// 90+ 条平铺无法用，按来源分组并支持搜索。
+const presetQuery = ref('')
+const PRESET_GROUP_LABEL: Record<string, string> = {
+  office: '办公客户端（逆向接入，需登录令牌）',
+  subscription: '订阅账号（买的是会员，凭据来自官方客户端）',
+  vendor: '官方厂商（填 API Key 即用）',
+  relay: '聚合中转平台（一个 Key 接多个厂商）',
+  local: '本地模型服务（本机运行，无需密钥）',
+  remote: '远程 magpie 节点',
+}
+const PRESET_GROUP_ORDER = ['office', 'subscription', 'vendor', 'relay', 'local', 'remote']
+
+const presetGroups = computed(() => {
+  const q = presetQuery.value.trim().toLowerCase()
+  const buckets: Record<string, ProviderPreset[]> = {}
+  for (const p of presetList.value) {
+    if (q && ![p.name, p.short, p.id, p.vendor_kind].some((x) => (x || '').toLowerCase().includes(q))) {
+      continue
+    }
+    const key = p.vendor_kind || 'office'
+    ;(buckets[key] ||= []).push(p)
+  }
+  return PRESET_GROUP_ORDER.filter((k) => buckets[k]?.length).map((k) => ({
+    key: k,
+    label: PRESET_GROUP_LABEL[k] || k,
+    items: buckets[k],
+  }))
+})
+
+function applyPreset(p: ProviderPreset) {
+  if (p.unsupported) {
+    // 接不了的平台只提示原因，不改表单，避免用户以为配置好了。
+    toast(`${p.name} 暂不支持自动接入：${p.unsupported_reason || '需要请求签名'}`, 'error')
+    appliedPreset.value = p
+    return
+  }
+  appliedPreset.value = p
+  form.name = p.name
+  form.kind = p.kind
+  form.base_urls = [p.base_url]
+  form.no_version_path = !!p.no_version_path
+  form.models_path = p.models_path || ''
+  form.account_channel = p.account_channel || ''
+  form.headers = Object.entries(p.headers || {}).map(([k, v]) => ({ k, v }))
+  // 落到备注里，日后在列表页也能看出这个渠道吃的是哪种凭据。
+  const bits = [p.credential]
+  if (p.models?.length) bits.push(`建议模型：${p.models.join('、')}`)
+  if (p.note) bits.push(p.note)
+  if (p.signup_url) bits.push(`凭据入口：${p.signup_url}`)
+  form.remark = bits.filter(Boolean).join(' · ')
+}
 
 // 全部前向代理条目（proxies 表），用于「渠道 → 前向代理」下拉绑定。
 const proxies = ref<RelayProxy[]>([])
@@ -76,6 +234,8 @@ function blank() {
     timeout_sec: 600,
     enabled: true,
     no_version_path: false,
+    models_path: '',
+    account_channel: '',
     // 绑定的前向代理 id（proxies 表）；0 表示不绑定，渠道走自己的 base_urls。
     // 绑定后整渠道出口经中继 /p/<slug>，访问密钥由服务端注入，前端不感知。
     forward_proxy_id: 0,
@@ -158,12 +318,33 @@ onMounted(() => {
 })
 
 function openCreate() {
+  // 「新建渠道」走生产级三选一向导（预设模板 / 反代模板 / 自己填 API）；
+  // 多入口×多密钥等高级组合由向导内「高级表单」链接转跳到本页旧表单。
+  showAdd.value = true
+}
+
+function openAdvancedForm() {
   Object.assign(form, blank())
   form.headers = []
+  appliedPreset.value = null
   editing.value = true
 }
 
+// 渠道 → 官方 logo 文件名：先按名称识别，认不出按渠道类型兜底
+// （workbuddy 系账号全是自定义昵称：wb奶/爷7168/大开心…），最后才走字母头像。
+function logoFile(p: { name: string; kind?: string }): string {
+  const hit = logoForName(p.name).src || logoForKind(p.kind)?.src || ''
+  return hit.replace('/logos/', '').replace(/\.svg$/, '')
+}
+
+// 三选一向导里建好渠道后：刷新列表 + 提示。
+async function onAddCreated(p: Provider) {
+  await load()
+  toast(`渠道「${p.name}」已创建`)
+}
+
 function openEdit(p: Provider) {
+  appliedPreset.value = null
   Object.assign(form, {
     id: p.id,
     name: p.name,
@@ -175,6 +356,8 @@ function openEdit(p: Provider) {
     timeout_sec: p.timeout_sec,
     enabled: p.enabled,
     no_version_path: p.no_version_path,
+    models_path: p.models_path || '',
+    account_channel: p.account_channel || '',
     forward_proxy_id: p.forward_proxy_id || 0,
     remark: p.remark,
     // wb_auth.proxy 是打码值（口令变 ****），不能直接回填到可编辑框，
@@ -182,6 +365,10 @@ function openEdit(p: Provider) {
     proxy: '',
   })
   editing.value = true
+  // AutoGLM 渠道额外拉一次登录态（令牌本身不下发，只有登录信息）。
+  acState.value = null
+  acCode.value = ''
+  if (p.kind === 'autoclaw') loadAutoClaw(p.id)
 }
 
 function addRow(list: string[]) {
@@ -212,6 +399,8 @@ function buildPayload() {
     timeout_sec: Number(form.timeout_sec) || 600,
     enabled: form.enabled,
     no_version_path: form.no_version_path,
+    models_path: form.models_path.trim(),
+    account_channel: form.account_channel || '',
     forward_proxy_id: form.forward_proxy_id || 0,
     remark: form.remark.trim(),
     // 空串不发：后端用「字段是否存在」区分「不改」与「清空」。
@@ -704,6 +893,33 @@ function wbCheckedToday(p: Provider) {
   return p.wb_auth?.last_checkin === wbToday()
 }
 
+/** 授权状态三态：已授权 / 授权失效（上游作废 refresh token）/ 未授权 */
+function wbAuthBadgeText(p: Provider) {
+  if (p.wb_auth?.auth_invalid) return '授权失效 · 需重新授权'
+  if (p.wb_auth?.authorized) {
+    const who = p.wb_auth?.nickname || (p.wb_auth?.realm === 'global' ? '国际版' : '国内版')
+    return `已授权 · ${who}`
+  }
+  return '未授权'
+}
+
+function wbAuthBadgeClass(p: Provider) {
+  if (p.wb_auth?.auth_invalid) return 'danger'
+  return p.wb_auth?.authorized ? 'ok' : 'warn'
+}
+
+function wbAuthBadgeTitle(p: Provider) {
+  if (p.wb_auth?.auth_invalid) {
+    const when = p.wb_auth?.auth_invalid_at ? `（${p.wb_auth.auth_invalid_at}）` : ''
+    const why = p.wb_auth?.auth_invalid_reason ? `原因：${p.wb_auth.auth_invalid_reason}` : ''
+    return `上游已作废 refresh token，自动续期已停止${when}。${why} 请在渠道面板重新完成网页 CLI 授权，成功后自动续期会自动恢复。`
+  }
+  if (p.wb_auth?.authorized) {
+    return `账号 ${p.wb_auth?.nickname || p.wb_auth?.uid || ''} · ${p.wb_auth?.realm === 'global' ? '国际版' : '国内版'}`
+  }
+  return '尚未完成官方网页 CLI 授权'
+}
+
 async function wbLogout(p: Provider) {
   const ok = await confirmDialog({
     title: '解除授权',
@@ -739,9 +955,7 @@ onUnmounted(wbStopPoll)
       </div>
     </div>
 
-    <!-- WorkBuddy 积分总览 + 每日签到（统一卡片，与首页共用同一组件） -->
-    <WbCreditsCard ref="wbCard" @changed="load" />
-
+    <!-- 渠道表格优先：运营页首屏就是渠道本体；积分卡放表格之后 -->
     <div v-if="loading" class="table-wrap">
       <table class="table">
         <tbody>
@@ -759,12 +973,12 @@ onUnmounted(wbStopPoll)
           <tr>
             <th style="width: 34px"><input type="checkbox" class="row-check" :checked="bat.allSelected.value" :indeterminate="bat.someSelected.value" @change="bat.toggleAll" /></th>
             <th>名称</th>
-            <th>类型</th>
-            <th>入口 / 密钥</th>
-            <th>策略</th>
-            <th class="num">模型</th>
+            <th class="hide-sm">类型</th>
+            <th class="hide-sm">入口 / 密钥</th>
+            <th class="hide-sm">策略</th>
+            <th class="num hide-sm">模型</th>
             <th>健康</th>
-            <th>状态</th>
+            <th class="hide-sm">状态</th>
             <th style="text-align: right">操作</th>
           </tr>
         </thead>
@@ -773,15 +987,16 @@ onUnmounted(wbStopPoll)
             <td><input type="checkbox" class="row-check" :checked="bat.sel.value.has(p.id)" @change="bat.toggleSel(p.id)" /></td>
             <td>
               <div class="row" style="font-weight: 600; gap: 6px">
+                <PresetLogo :id="p.name" :icon="logoFile(p)" :size="18" />
                 <span>{{ p.name }}</span>
                 <span
                   v-if="p.kind === 'workbuddy'"
                   class="badge"
-                  :class="p.wb_auth?.authorized ? 'ok' : 'warn'"
-                  :title="p.wb_auth?.authorized ? `账号 ${p.wb_auth?.nickname || p.wb_auth?.uid || ''} · ${p.wb_auth?.realm === 'global' ? '国际版' : '国内版'}` : '尚未完成官方网页 CLI 授权'"
+                  :class="wbAuthBadgeClass(p)"
+                  :title="wbAuthBadgeTitle(p)"
                 >
-                  <span v-if="p.wb_auth?.authorized" class="dot" />
-                  {{ p.wb_auth?.authorized ? `已授权 · ${p.wb_auth?.nickname || (p.wb_auth?.realm === 'global' ? '国际版' : '国内版')}` : '未授权' }}
+                  <span v-if="p.wb_auth?.authorized && !p.wb_auth?.auth_invalid" class="dot" />
+                  {{ wbAuthBadgeText(p) }}
                 </span>
                 <!-- 账号生命周期状态：受限 > 观察期。两者都不参与生产路由，必须一眼可见 -->
                 <span
@@ -823,14 +1038,14 @@ onUnmounted(wbStopPoll)
                   前向代理 {{ forwardProxyTag(p) }}
                 </span>
               </div>
-              <div v-if="p.remark" class="muted clamp-1" style="font-size: 11.5px; max-width: 220px">
+              <div v-if="p.remark" class="muted clamp-1 pr-remark" style="font-size: 11px">
                 {{ p.remark }}
               </div>
             </td>
-            <td><span class="badge">{{ kindLabel(p.kind) }}</span></td>
-            <td class="muted nowrap">{{ p.base_urls.length }} 入口 / {{ p.api_keys.length }} 密钥</td>
-            <td class="dim nowrap">{{ strategyLabel(p.strategy) }}</td>
-            <td class="num dim">{{ p.model_count ?? 0 }}</td>
+            <td class="hide-sm"><span class="badge">{{ kindLabel(p.kind) }}</span></td>
+            <td class="muted nowrap hide-sm">{{ p.base_urls.length }} 入口 / {{ p.api_keys.length }} 密钥</td>
+            <td class="dim nowrap hide-sm">{{ strategyLabel(p.strategy) }}</td>
+            <td class="num dim hide-sm">{{ p.model_count ?? 0 }}</td>
             <td>
               <span v-if="health[p.id]?.open" class="badge danger" :title="health[p.id]?.last_error">
                 熔断 {{ health[p.id]?.remain_sec }}s
@@ -840,7 +1055,7 @@ onUnmounted(wbStopPoll)
               </span>
               <span v-else class="badge ok"><span class="dot" />正常</span>
             </td>
-            <td>
+            <td class="hide-sm">
               <span class="badge" :class="p.enabled ? 'ok' : ''">
                 <span class="dot" />{{ p.enabled ? '启用' : '停用' }}
               </span>
@@ -853,7 +1068,7 @@ onUnmounted(wbStopPoll)
                   </span>
                   <button
                     v-else-if="p.wb_auth?.authorized"
-                    class="btn btn-sm btn-ghost"
+                    class="btn btn-sm btn-text"
                     :disabled="wbCheckinId === p.id"
                     :title="p.wb_auth?.last_checkin ? `上次签到：${p.wb_auth.last_checkin}（北京时区）` : '从未签到'"
                     @click="wbCheckin(p)"
@@ -862,7 +1077,7 @@ onUnmounted(wbStopPoll)
                   </button>
                   <button
                     v-if="p.wb_auth?.authorized"
-                    class="btn btn-sm btn-ghost"
+                    class="btn btn-sm btn-text"
                     :disabled="wbImportingId === p.id"
                     @click="wbImport(p)"
                   >
@@ -870,7 +1085,7 @@ onUnmounted(wbStopPoll)
                   </button>
                   <button
                     v-if="p.wb_auth?.restricted_at"
-                    class="btn btn-sm btn-ghost"
+                    class="btn btn-sm btn-text"
                     :disabled="wbTrialId === p.id"
                     title="清除受限标记并让它重新参与路由。确认账号已恢复再点。"
                     @click="wbTrialDo(p, 'clear')"
@@ -879,26 +1094,26 @@ onUnmounted(wbStopPoll)
                   </button>
                   <button
                     v-else-if="p.wb_auth?.authorized && p.wb_auth?.in_trial"
-                    class="btn btn-sm btn-ghost"
+                    class="btn btn-sm btn-text"
                     :disabled="wbTrialId === p.id"
                     title="立刻做一次上线探测：通过就提前结束观察期入池，返回「账号受限」则标记摘出"
                     @click="wbTrialDo(p, 'verify')"
                   >
                     {{ wbTrialId === p.id ? '探测中…' : '立即验证' }}
                   </button>
-                  <button class="btn btn-sm btn-ghost" @click="openWBAuth(p)">
+                  <button class="btn btn-sm btn-text" @click="openWBAuth(p)">
                     {{ p.wb_auth?.authorized ? '重新授权' : '官方授权' }}
                   </button>
-                  <button v-if="p.wb_auth?.authorized" class="btn btn-sm btn-ghost" @click="wbLogout(p)">
+                  <button v-if="p.wb_auth?.authorized" class="btn btn-sm btn-text" @click="wbLogout(p)">
                     解除授权
                   </button>
                 </template>
-                <button v-else class="btn btn-sm btn-ghost" @click="testSaved(p)">获取模型</button>
-                <button v-if="health[p.id]?.open" class="btn btn-sm btn-ghost" @click="resetHealth(p)">
+                <button v-else class="btn btn-sm btn-text" @click="testSaved(p)">获取模型</button>
+                <button v-if="health[p.id]?.open" class="btn btn-sm btn-text" @click="resetHealth(p)">
                   恢复
                 </button>
-                <button class="btn btn-sm btn-ghost" @click="openEdit(p)">编辑</button>
-                <button class="btn btn-sm btn-ghost" style="color: var(--danger)" @click="remove(p)">
+                <button class="btn btn-sm btn-text" @click="openEdit(p)">编辑</button>
+                <button class="btn btn-sm btn-text" style="color: var(--danger)" @click="remove(p)">
                   删除
                 </button>
               </div>
@@ -928,6 +1143,10 @@ onUnmounted(wbStopPoll)
       @submit="save"
       @close="editing = false"
     >
+      <div v-if="!form.id" class="hint" style="margin-bottom: 16px">
+        <strong>推荐：</strong>常用平台请从<RouterLink to="/connect" style="color: var(--accent-text)">「接入上游」</RouterLink>开始——填 Key 或授权后自动建渠道、拉模型入库，全程一步到位。本表单仅供高级自定义场景（多入口 × 多密钥、调度策略、自定义头）。
+      </div>
+
       <div class="grid cols-2" style="gap: 0 18px">
         <div class="field">
           <label>渠道名称</label>
@@ -959,6 +1178,60 @@ onUnmounted(wbStopPoll)
         <span class="track" />
         <span>上游接口无 /v1 版本前缀（如 GitHub Models：<span class="mono">models.inference.ai.azure.com</span>）</span>
       </label>
+
+      <div v-if="form.kind === 'account'" class="field">
+        <label>上游实现（account_channel）</label>
+        <input v-model="form.account_channel" class="input code" placeholder="autoclaw / dumate / raccoon / qoder …" />
+        <div class="hint">对应内置的 12 家上游实现，由「账号渠道」页的上游模板自动填入。</div>
+      </div>
+
+      <div class="field">
+        <label>模型目录路径（可选）</label>
+        <input v-model="form.models_path" class="input code" placeholder="留空按协议默认；如 /api/web/llm/v2/model_catalog" />
+        <div class="hint">逆向类上游的模型列表常不在 /v1/models，填这里后「探测」才能拉到真实模型。</div>
+      </div>
+
+      <!-- AutoGLM 账号授权：手机号 + 验证码登录，令牌由服务端保存并自动续期 -->
+      <div v-if="form.kind === 'autoclaw'" class="ac-box">
+        <div class="ac-head">
+          <span>账号授权</span>
+          <span v-if="acState?.logged_in" class="ac-badge ok">已登录{{ acState.user_name ? ' · ' + acState.user_name : '' }}</span>
+          <span v-else-if="acState?.need_relogin" class="ac-badge warn">未登录</span>
+          <span v-else class="ac-badge">未登录</span>
+        </div>
+
+        <div v-if="!form.id" class="hint">先保存渠道，再回到这里用手机号登录。</div>
+
+        <template v-else>
+          <div v-if="acState?.logged_in" class="ac-row">
+            <div class="ac-info">
+              <div>手机号：<span class="mono">{{ acState.phone || '—' }}</span></div>
+              <div v-if="acState.expires_at">
+                令牌到期：<span class="mono">{{ acState.expires_at.replace('T', ' ').slice(0, 19) }}</span>
+                <span v-if="acState.expiring_soon" class="ac-badge warn" style="margin-left: 6px">即将到期</span>
+              </div>
+              <div class="hint">服务端每 12 小时自动换发令牌，无需手动维护。</div>
+            </div>
+            <div class="ac-actions">
+              <button class="btn btn-sm" :disabled="acBusy" @click="acRefreshToken">续期</button>
+              <button class="btn btn-sm btn-ghost" :disabled="acBusy" @click="acLogout">退出登录</button>
+            </div>
+          </div>
+
+          <div v-else class="ac-row">
+            <div class="ac-form">
+              <input v-model="acPhone" class="input" placeholder="手机号" autocomplete="tel" />
+              <input v-model="acCode" class="input" placeholder="短信验证码" autocomplete="one-time-code" />
+            </div>
+            <div class="ac-actions">
+              <button class="btn btn-sm btn-ghost" :disabled="acBusy || acCountdown > 0" @click="acSendCode">
+                {{ acCountdown > 0 ? `${acCountdown}s 后重发` : '发送验证码' }}
+              </button>
+              <button class="btn btn-sm btn-primary" :disabled="acBusy" @click="acLogin">登录</button>
+            </div>
+          </div>
+        </template>
+      </div>
 
       <div class="field">
         <label>密钥</label>
@@ -1009,7 +1282,7 @@ onUnmounted(wbStopPoll)
           class="input code"
           placeholder="留空 = 本机直连；http://host:port 或 socks5://user:pass@host:port"
         />
-        <div class="dim" style="font-size: 11.5px; margin-top: 4px; line-height: 1.5">
+        <div class="dim" style="font-size: 11px; margin-top: 4px; line-height: 1.5">
           给这个渠道单独指定出口网络。同一台机器上挂多个账号时，
           每个账号走不同出口能避免「同一 IP 短时间登多个号」这种最明显的批量特征。
           <template v-if="editing && currentProxyMask">
@@ -1034,7 +1307,7 @@ onUnmounted(wbStopPoll)
             {{ px.name }}（/p/{{ px.slug }} → {{ px.target_base }}）{{ px.enabled ? '' : '（已禁用）' }}
           </option>
         </select>
-        <div class="dim" style="font-size: 11.5px; margin-top: 4px; line-height: 1.5">
+        <div class="dim" style="font-size: 11px; margin-top: 4px; line-height: 1.5">
           绑定后整渠道出口自动改写为
           <code>https://&lt;中继&gt;/p/{{ proxies.find((x) => x.id === form.forward_proxy_id)?.slug || 'slug' }}</code>，
           访问密钥由服务端注入（前端不感知，也不用在渠道里填 X-Proxy-Key）。
@@ -1078,7 +1351,7 @@ onUnmounted(wbStopPoll)
       <div v-if="testing" class="row"><span class="spinner" /> <span class="muted">正在探测…</span></div>
 
       <template v-else>
-        <div v-if="allProbeModels.length" class="row" style="margin-bottom: 14px">
+        <div v-if="allProbeModels.length" class="row" style="margin-bottom: 16px">
           <span class="muted">已选 {{ selected.length }} / {{ allProbeModels.length }}</span>
           <button class="btn btn-sm btn-ghost" @click="selectAll">全选</button>
           <button class="btn btn-sm btn-ghost" @click="clearAll">清空</button>
@@ -1094,7 +1367,7 @@ onUnmounted(wbStopPoll)
               <span class="mono clamp-1" style="max-width: 60%">{{ r.url }}</span>
               <span class="badge" :class="r.ok ? 'ok' : 'danger'">{{ r.ok ? '正常' : '失败' }}</span>
             </div>
-            <div class="muted" style="font-size: 12.5px; margin-top: 6px">
+            <div class="muted" style="font-size: 13px; margin-top: 6px">
               {{ r.detail }}
               <span v-if="r.status">· HTTP {{ r.status }}</span>
               <span> · {{ r.latency_ms }} ms</span>
@@ -1107,7 +1380,7 @@ onUnmounted(wbStopPoll)
                 :title="m.hint || '未识别到能力特征'"
               >
                 <input type="checkbox" :checked="selected.includes(m.id)" @change="toggleModel(m.id)" />
-                <span class="mono clamp-1" style="flex: 1; font-size: 12px">{{ m.id }}</span>
+                <span class="mono clamp-1" style="flex: 1; font-size: 13px">{{ m.id }}</span>
                 <span class="badge" :class="capBadge(m.capability)">
                   {{ m.capability ? capLabel(m.capability) : '未识别' }}
                 </span>
@@ -1143,7 +1416,7 @@ onUnmounted(wbStopPoll)
                 @change="onCredFiles"
               />
             </label>
-            <span class="muted" style="font-size: 12.5px">
+            <span class="muted" style="font-size: 13px">
               {{ credItems.length ? `已选 ${credItems.length} 个` : '支持多选，一次导入一批' }}
             </span>
             <button v-if="credItems.length && !credBusy" class="btn btn-sm btn-ghost" @click="credItems = []">
@@ -1161,17 +1434,17 @@ onUnmounted(wbStopPoll)
           <div v-for="it in credItems" :key="it.key" class="cred-row">
             <div style="min-width: 0; flex: 1">
               <div class="row" style="gap: 6px; flex-wrap: wrap">
-                <b class="clamp-1" style="max-width: 260px; font-size: 12.5px">{{ it.file }}</b>
+                <b class="clamp-1" style="max-width: 260px; font-size: 13px">{{ it.file }}</b>
                 <span class="badge" :class="credStateLabel(it).cls">
                   <span v-if="credStateLabel(it).cls === 'ok'" class="dot" />
                   {{ credStateLabel(it).text }}
                 </span>
               </div>
-              <div class="muted" style="font-size: 11.5px; margin-top: 3px">{{ it.account }}</div>
+              <div class="muted" style="font-size: 11px; margin-top: 3px">{{ it.account }}</div>
               <div v-if="it.expiry" class="dim" style="font-size: 11px; margin-top: 2px">
                 令牌到期：{{ it.expiry }}
               </div>
-              <div v-if="it.error" style="color: var(--danger); font-size: 11.5px; margin-top: 3px">
+              <div v-if="it.error" style="color: var(--danger); font-size: 11px; margin-top: 3px">
                 {{ it.error }}
               </div>
             </div>
@@ -1186,7 +1459,7 @@ onUnmounted(wbStopPoll)
           </div>
         </div>
 
-        <div v-if="credErr" class="card" style="padding: 10px 12px; color: var(--danger); font-size: 12.5px">
+        <div v-if="credErr" class="card" style="padding: 10px 12px; color: var(--danger); font-size: 13px">
           {{ credErr }}
         </div>
       </template>
@@ -1197,7 +1470,7 @@ onUnmounted(wbStopPoll)
           <div v-for="it in credItems" :key="it.key" class="cred-row">
             <div style="min-width: 0; flex: 1">
               <div class="row" style="gap: 6px; flex-wrap: wrap">
-                <b class="clamp-1" style="max-width: 230px; font-size: 12.5px">
+                <b class="clamp-1" style="max-width: 230px; font-size: 13px">
                   {{ it.result?.name || it.file }}
                 </b>
                 <span class="badge" :class="credStateLabel(it).cls">
@@ -1208,7 +1481,7 @@ onUnmounted(wbStopPoll)
                   {{ it.result.schedule.rename_in_min }} 分钟后改名
                 </span>
               </div>
-              <div v-if="it.result" class="muted" style="font-size: 11.5px; margin-top: 4px">
+              <div v-if="it.result" class="muted" style="font-size: 11px; margin-top: 4px">
                 账号 {{ it.result.account.nickname || '—' }}
                 （{{ it.result.account.realm === 'global' ? '国际版' : '国内版' }}）
                 · <b>{{ it.result.imported }}</b> 个模型已进模型库
@@ -1219,10 +1492,10 @@ onUnmounted(wbStopPoll)
                 {{ it.result.schedule.active_in_min }} 分钟后首次活跃 ·
                 观察期约 {{ it.result.schedule.trial_in_hour }} 小时
               </div>
-              <div v-if="it.result?.warning" style="color: var(--warn); font-size: 11.5px; margin-top: 3px">
+              <div v-if="it.result?.warning" style="color: var(--warn); font-size: 11px; margin-top: 3px">
                 {{ it.result.warning }}
               </div>
-              <div v-if="it.error" style="color: var(--danger); font-size: 11.5px; margin-top: 3px">
+              <div v-if="it.error" style="color: var(--danger); font-size: 11px; margin-top: 3px">
                 {{ it.error }}
               </div>
             </div>
@@ -1252,9 +1525,9 @@ onUnmounted(wbStopPoll)
       subtitle="浏览器完成官方登录后，自动拿到令牌并拉取模型、注释与倍率。"
       @close="closeWB"
     >
-      <div v-if="wbProvider?.wb_auth?.authorized && wbStep === 'idle'" class="card" style="padding: 12px; margin-bottom: 14px">
+      <div v-if="wbProvider?.wb_auth?.authorized && wbStep === 'idle'" class="card" style="padding: 12px; margin-bottom: 16px">
         <span class="badge ok"><span class="dot" />当前已授权</span>
-        <span class="muted" style="margin-left: 8px; font-size: 12.5px">
+        <span class="muted" style="margin-left: 8px; font-size: 13px">
           账号 {{ wbProvider?.wb_auth?.nickname || wbProvider?.wb_auth?.uid || '—' }} ·
           {{ wbProvider?.wb_auth?.realm === 'global' ? '国际版' : '国内版' }}
         </span>
@@ -1305,7 +1578,7 @@ onUnmounted(wbStopPoll)
         <div class="card" style="padding: 14px">
           <div class="row"><span class="badge ok"><span class="dot" />授权完成</span></div>
           <div style="margin-top: 8px">{{ wbMsg }}</div>
-          <div class="muted" style="font-size: 12.5px; margin-top: 4px">
+          <div class="muted" style="font-size: 13px; margin-top: 4px">
             <b>{{ wbImported }}</b> 个官方模型已进「模型库」（含中文注释与倍率）。<br />
             需要对外提供时，去「模型」页点「快速建模」一键把同族上游聚合成对外模型；点渠道上的「拉取模型」可随时刷新目录。
           </div>
@@ -1317,6 +1590,17 @@ onUnmounted(wbStopPoll)
         <button class="btn" @click="closeWB">{{ wbStep === 'done' ? '完成' : '关闭' }}</button>
       </template>
     </Modal>
+
+    <!-- WorkBuddy 积分总览：放在渠道列表之后，不打抢首屏 -->
+    <WbCreditsCard ref="wbCard" @changed="load" />
+
+    <!-- 新增渠道 · 三选一向导（预设模板 / 反代模板 / 自己填 API） -->
+    <AddProvider
+      v-if="showAdd"
+      @close="showAdd = false"
+      @advanced="showAdd = false; openAdvancedForm()"
+      @created="onAddCreated"
+    />
   </div>
 </template>
 
@@ -1335,7 +1619,114 @@ onUnmounted(wbStopPoll)
   align-items: flex-start;
   gap: 10px;
   padding: 9px 11px;
-  border: 1px solid rgba(127, 127, 127, 0.18);
+  border: 1px solid var(--line);
   border-radius: 9px;
+}
+
+/* 上游平台模板选择区 */
+.preset-pick {
+  margin-bottom: 16px;
+  padding: 10px 12px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 10px;
+  background: var(--fill-quiet);
+}
+.preset-pick-head {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.preset-search {
+  width: 100%;
+  margin-bottom: 10px;
+}
+.preset-group + .preset-group {
+  margin-top: 10px;
+}
+.preset-group-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted, #8a8f98);
+  margin-bottom: 6px;
+  letter-spacing: 0.2px;
+}
+.preset-pick-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.preset-note {
+  margin-top: 9px;
+  line-height: 1.6;
+}
+
+/* AutoGLM 账号授权区 */
+.ac-box {
+  margin: 4px 0 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--fill-quiet);
+}
+.ac-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.ac-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  color: var(--text-mute);
+}
+.ac-badge.ok {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
+}
+.ac-badge.warn {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+}
+.ac-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.ac-info {
+  flex: 1;
+  min-width: 220px;
+  font-size: 13px;
+  line-height: 1.8;
+}
+.ac-form {
+  flex: 1;
+  min-width: 220px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.ac-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.preset-off {
+  opacity: 0.5;
+}
+.preset-off-tag {
+  margin-left: 5px;
+  font-size: 11px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid currentColor;
+  opacity: 0.75;
 }
 </style>

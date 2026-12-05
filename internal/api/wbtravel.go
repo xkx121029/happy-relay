@@ -77,7 +77,9 @@ func (s *Server) wbTravelRound(p store.Provider) {
 	defer cancel()
 	acc, err := relay.WBEnsureToken(ctx, s.st, p, false)
 	if err != nil {
-		log.Printf("WARN: [workbuddy] 渠道「%s」猫猫旅行令牌不可用：%v", p.Name, err)
+		if wbShouldLog(p) {
+			log.Printf("WARN: [workbuddy] 渠道「%s」猫猫旅行令牌不可用：%v", p.Name, err)
+		}
 		s.wbTravelMarkState(p, "error", err.Error())
 		return
 	}

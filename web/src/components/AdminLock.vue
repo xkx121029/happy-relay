@@ -12,12 +12,12 @@ import {
 import { panelTitle } from '../store'
 
 const NEED_CLICKS = 10
-const WINDOW_MS = 2500 // 超过这个间隔就重新计数，别让人慢慢点十个
+const WINDOW_MS = 2500
 
 const clicks = ref(0)
-const armed = ref(false) // 是否已唤出密码框
+const armed = ref(false)
 const password = ref('')
-const remember = ref(true) // 默认勾选：勾了才写 localStorage 长期保留
+const remember = ref(true)
 const busy = ref(false)
 const errorMsg = ref('')
 const lastClick = ref(0)
@@ -59,14 +59,16 @@ async function submit() {
 }
 
 onMounted(() => {
-  // 已经解锁过（记住本浏览器）就不该看到锁屏，这里兜底纠正状态。
   adminLockedNow.value = adminProtected.value && !adminUnlocked.value
 })
 </script>
 
 <template>
   <div class="lock">
+    <div class="lock-glow lock-glow-a" />
+    <div class="lock-glow lock-glow-b" />
     <div class="lock-card">
+      <div class="lock-badge">HAPPY RELAY</div>
       <!-- sk- 图标：连点 10 次唤出密码 -->
       <button
         class="lock-logo"
@@ -74,17 +76,24 @@ onMounted(() => {
         title="管理面板入口"
         @click="onLogoClick"
       >
-        sk-
+        <span>sk-</span>
       </button>
 
       <h1>{{ panelTitle }}</h1>
       <p class="muted">管理面板已锁定</p>
 
       <template v-if="!armed">
-        <p class="hint">
-          连点上方图标 10 次，输入管理员密码即可进入。
-        </p>
-        <p v-if="clicks > 0" class="hint">还差 {{ 10 - clicks }} 下…</p>
+        <p class="hint">连点上方图标 10 次，输入管理员密码即可进入</p>
+        <div class="click-track" v-if="clicks > 0">
+          <span
+            v-for="i in 10"
+            :key="i"
+            class="click-dot"
+            :class="{ on: i <= clicks }"
+          />
+          <span class="click-count">还差 {{ 10 - clicks }} 下</span>
+        </div>
+        <p v-else class="hint subtle">出于安全考虑，入口不直接暴露</p>
       </template>
 
       <form v-else class="lock-form" @submit.prevent="submit">
@@ -97,16 +106,15 @@ onMounted(() => {
           autofocus
         />
         <label class="lock-remember">
-          <input v-model="remember" type="checkbox" />
-          <span>记住本浏览器（勾选后长期保留，免重复输入）</span>
+          <span class="rbox" :class="{ checked: remember }" />
+          <input v-model="remember" type="checkbox" hidden />
+          <span>记住本浏览器（长期保留，免重复输入）</span>
         </label>
         <div v-if="errorMsg" class="lock-error">{{ errorMsg }}</div>
-        <div class="row">
-          <button class="btn btn-primary" type="submit" :disabled="busy || !password">
-            {{ busy ? '校验中…' : '进入管理面板' }}
-          </button>
-          <button class="btn btn-ghost" type="button" @click="armed = false">取消</button>
-        </div>
+        <button class="btn btn-primary btn-block" type="submit" :disabled="busy || !password">
+          {{ busy ? '校验中…' : '进入管理面板 →' }}
+        </button>
+        <button class="btn btn-ghost btn-block" type="button" @click="armed = false">取消</button>
         <div class="hint">{{ sourceText }}</div>
       </form>
     </div>
@@ -115,6 +123,7 @@ onMounted(() => {
 
 <style scoped>
 .lock {
+  position: relative;
   min-height: 100vh;
   display: flex;
   align-items: center;
@@ -122,71 +131,77 @@ onMounted(() => {
   padding: var(--s6);
   background: var(--bg);
   color: var(--text);
+  overflow: hidden;
+}
+.lock-glow {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(80px);
+  pointer-events: none;
+  opacity: .5;
+}
+.lock-glow-a {
+  width: 420px; height: 420px;
+  top: -140px; left: -100px;
+  background: radial-gradient(circle, rgba(124,108,255,.55), transparent 70%);
+}
+.lock-glow-b {
+  width: 380px; height: 380px;
+  bottom: -160px; right: -80px;
+  background: radial-gradient(circle, rgba(34,211,238,.32), transparent 70%);
 }
 .lock-card {
+  position: relative;
   width: min(420px, 100%);
   text-align: center;
-  background: var(--bg-elev);
-  border: 1px solid var(--border);
-  border-radius: var(--r-lg);
-  padding: var(--s7);
-  box-shadow: var(--e2);
+  background: var(--glass-fill-strong) padding-box, var(--glass-stroke) border-box, linear-gradient(var(--bg-elev), var(--bg-elev)) padding-box;
+  border: 1px solid transparent;
+  border-radius: var(--r-xl);
+  padding: 38px 32px 32px;
+  box-shadow: var(--glass-shadow), var(--glass-inset);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+}
+.lock-badge {
+  display: inline-block;
+  padding: 4px 12px;
+  border-radius: var(--r-full);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .16em;
+  color: var(--accent-text);
+  background: var(--accent-dim);
+  margin-bottom: 20px;
 }
 .lock-logo {
-  width: 64px;
-  height: 64px;
-  margin: 0 auto 14px;
-  border-radius: var(--r);
+  width: 68px;
+  height: 68px;
+  margin: 0 auto 18px;
+  border-radius: 20px;
   border: 1px solid var(--border-strong);
   background: var(--brand-grad);
   color: #fff;
-  font: 700 20px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 700 21px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
   cursor: pointer;
   user-select: none;
-  transition: transform 0.15s ease;
+  transition: transform .15s ease, box-shadow .2s ease;
+  box-shadow: 0 14px 32px -10px color-mix(in srgb, var(--accent) 70%, transparent);
 }
-.lock-logo:active {
-  transform: scale(0.94);
-}
-.lock-logo.armed {
-  box-shadow: 0 0 0 3px var(--accent-dim);
-}
-h1 {
-  margin: 0 0 4px;
-  font-size: 19px;
-  color: var(--text);
-}
-.muted {
-  color: var(--text-dim);
-  margin: 0 0 18px;
-  font-size: 13.5px;
-}
-.hint {
-  color: var(--text-mute);
-  font-size: 12.5px;
-  margin: 12px 0 0;
-}
-.lock-form {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  text-align: left;
-}
-.lock-remember {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  color: var(--text-dim);
-  cursor: pointer;
-}
-.lock-error {
-  color: var(--danger);
-  font-size: 12.5px;
-}
-.row {
-  display: flex;
-  gap: 10px;
-  justify-content: center;
-}
+.lock-logo:hover { transform: translateY(-2px); }
+.lock-logo:active { transform: scale(.94); }
+.lock-logo.armed { box-shadow: 0 0 0 4px var(--accent-dim), 0 14px 32px -10px color-mix(in srgb, var(--accent) 70%, transparent); }
+h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; letter-spacing: -.02em; color: var(--text); }
+.muted { color: var(--text-dim); margin: 0 0 22px; font-size: 13px; }
+.hint { color: var(--text-mute); font-size: 13px; margin: 14px 0 0; line-height: 1.7; }
+.hint.subtle { opacity: .7; }
+.click-track { display: flex; align-items: center; justify-content: center; gap: 5px; margin-top: 16px; flex-wrap: wrap; }
+.click-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--surface-3); border: 1px solid var(--border); transition: all .18s; }
+.click-dot.on { background: var(--accent); border-color: var(--accent); box-shadow: 0 0 8px var(--accent); }
+.click-count { margin-left: 8px; font-size: 13px; color: var(--text-mute); }
+.lock-form { display: flex; flex-direction: column; gap: 11px; text-align: left; margin-top: 4px; }
+.lock-remember { display: flex; align-items: center; gap: 9px; font-size: 13px; color: var(--text-dim); cursor: pointer; }
+.rbox { width: 16px; height: 16px; flex: none; border-radius: 5px; border: 1px solid var(--border-strong); background: var(--surface-2); display: grid; place-items: center; transition: all .16s; }
+.rbox.checked { background: var(--accent); border-color: var(--accent); }
+.rbox.checked::after { content: ""; width: 8px; height: 5px; border-left: 2px solid #fff; border-bottom: 2px solid #fff; transform: rotate(-45deg) translate(1px,-1px); }
+.lock-error { color: var(--danger); font-size: 13px; }
 </style>

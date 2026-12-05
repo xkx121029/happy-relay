@@ -117,7 +117,7 @@ onMounted(() => load())
     <div class="row" style="justify-content: space-between; margin-bottom: 10px">
       <div class="row" style="gap: 8px">
         <b>WorkBuddy 积分</b>
-        <span v-if="credits?.checked_at" class="muted" style="font-size: 11.5px">
+        <span v-if="credits?.checked_at" class="muted" style="font-size: 11px">
           更新于 {{ credits.checked_at }}
         </span>
       </div>
@@ -142,15 +142,15 @@ onMounted(() => load())
     <div class="row" style="gap: 26px; margin-bottom: 12px; align-items: flex-end">
       <div class="col" style="gap: 2px">
         <span class="muted" style="font-size: 11px">今日已用</span>
-        <span style="font-size: 22px; font-weight: 700">{{ fmtCredits(realmTotals.used) }}</span>
+        <span style="font-size: 28px; font-weight: 700">{{ fmtCredits(realmTotals.used) }}</span>
       </div>
       <div class="col" style="gap: 2px">
         <span class="muted" style="font-size: 11px">剩余</span>
-        <span style="font-size: 22px; font-weight: 600">{{ fmtCredits(realmTotals.remain) }}</span>
+        <span style="font-size: 28px; font-weight: 600">{{ fmtCredits(realmTotals.remain) }}</span>
       </div>
       <div class="col" style="gap: 2px">
         <span class="muted" style="font-size: 11px">总额</span>
-        <span class="muted" style="font-size: 22px; font-weight: 600">{{ fmtCredits(realmTotals.size) }}</span>
+        <span class="muted" style="font-size: 28px; font-weight: 600">{{ fmtCredits(realmTotals.size) }}</span>
       </div>
     </div>
 
@@ -166,13 +166,13 @@ onMounted(() => load())
           <span class="badge">{{ credits!.realms[rk].ok }}/{{ credits!.realms[rk].accounts }} 账号</span>
         </div>
         <div style="margin-top: 8px">
-          <span style="font-size: 22px; font-weight: 700">{{ fmtCredits(credits!.realms[rk].remain) }}</span>
-          <span class="muted" style="font-size: 12px"> / {{ fmtCredits(credits!.realms[rk].size) }} 剩余</span>
+          <span style="font-size: 28px; font-weight: 700">{{ fmtCredits(credits!.realms[rk].remain) }}</span>
+          <span class="muted" style="font-size: 13px"> / {{ fmtCredits(credits!.realms[rk].size) }} 剩余</span>
         </div>
         <div class="progress" style="height: 6px; margin-top: 8px; border-radius: 3px">
           <i :style="{ width: creditPct(credits!.realms[rk].remain, credits!.realms[rk].size) + '%' }" />
         </div>
-        <div class="muted" style="font-size: 11.5px; margin-top: 6px">
+        <div class="muted" style="font-size: 11px; margin-top: 6px">
           已用 {{ fmtCredits(credits!.realms[rk].used) }} · 纯 workbuddy 模型按余额优先调度
         </div>
       </div>
@@ -184,7 +184,7 @@ onMounted(() => load())
         v-for="p in wbAccounts"
         :key="p.id"
         class="row"
-        style="gap: 6px; padding: 3px 6px 3px 10px; border: 1px solid rgba(127, 127, 127, 0.2); border-radius: 999px; font-size: 12px"
+        style="gap: 6px; padding: 3px 6px 3px 10px; border: 1px solid var(--line); border-radius: 999px; font-size: 13px"
       >
         <span class="clamp-1" style="max-width: 150px">{{ p.wb_auth?.nickname || p.name }}</span>
         <span class="muted" style="font-size: 11px">{{ p.wb_auth?.realm === 'global' ? '国际' : '国内' }}</span>
@@ -206,7 +206,7 @@ onMounted(() => load())
     <div
       v-if="(credits?.accounts || []).some((a) => !a.ok)"
       class="muted"
-      style="font-size: 12px; margin-top: 10px"
+      style="font-size: 13px; margin-top: 10px"
     >
       ⚠
       {{

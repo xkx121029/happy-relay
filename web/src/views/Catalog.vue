@@ -167,11 +167,12 @@ function capBadge(capability: string) {
         <h2>模型库</h2>
         <p>
           渠道探测到的上游模型会汇总在这里，<strong>仅作为配置候选，不会直接对外开放</strong>；
-          需要对外提供时，在「模型」里引用它即可。
+          需要对外提供时，在「模型」页用<strong>快速建模</strong>引用它即可。
         </p>
       </div>
       <div class="row">
         <button class="btn btn-sm" :disabled="loading" @click="load">刷新</button>
+        <RouterLink class="btn btn-sm" to="/models">去快速建模</RouterLink>
         <button class="btn btn-primary btn-sm" @click="openCreate">手动登记</button>
       </div>
     </div>
@@ -185,7 +186,7 @@ function capBadge(capability: string) {
         <option value="">全部能力</option>
         <option v-for="c in capabilities" :key="c.value" :value="c.value">{{ c.label }}</option>
       </select>
-      <span class="muted" style="font-size: 12.5px">共 {{ list.length }} 个可用模型</span>
+      <span class="muted" style="font-size: 13px">共 {{ list.length }} 个可用模型</span>
     </div>
 
     <div v-if="loading" class="card"><div class="skeleton" style="height: 160px" /></div>
@@ -195,7 +196,7 @@ function capBadge(capability: string) {
         <div class="row" style="padding: 14px 16px; border-bottom: 1px solid var(--border)">
           <strong>{{ group.providerName }}</strong>
           <span class="badge">{{ kindLabel(group.providerKind) }}</span>
-          <span class="muted" style="font-size: 12.5px">{{ group.items.length }} 个模型</span>
+          <span class="muted" style="font-size: 13px">{{ group.items.length }} 个模型</span>
         </div>
         <div class="table-wrap" style="border: none">
           <table class="table">
@@ -214,7 +215,7 @@ function capBadge(capability: string) {
               <tr v-for="item in group.items" :key="item.id">
                 <td>
                   <div class="mono">{{ item.model_id }}</div>
-                  <div v-if="item.remark" class="muted" style="font-size: 11.5px">{{ item.remark }}</div>
+                  <div v-if="item.remark" class="muted" style="font-size: 11px">{{ item.remark }}</div>
                 </td>
                 <td><span class="badge" :class="capBadge(item.capability)">{{ capLabel(item.capability) }}</span></td>
                 <td class="dim mono">{{ item.context_length ? fmtK(item.context_length) : '—' }}</td>
@@ -247,7 +248,7 @@ function capBadge(capability: string) {
     <div v-else class="card empty">
       <div class="empty-icon">▦</div>
       <div class="big">模型库还是空的</div>
-      <div>到「渠道」里点「获取模型」，把探测到的模型加入模型库。</div>
+      <div>授权渠道拉取的模型会自动进这里；也可以到「渠道」里点「获取模型」手动探测入库。</div>
       <div class="empty-cta">
         <RouterLink class="btn btn-sm" to="/providers">去渠道探测</RouterLink>
         <button class="btn btn-sm btn-ghost" @click="openCreate">手动登记</button>

@@ -1115,7 +1115,7 @@ async function run() {
               {{ transcribeText || '（上游未返回 text 字段）' }}
             </div>
             <details style="margin-top: 12px">
-              <summary class="muted" style="cursor: pointer; font-size: 12.5px">上游原始响应</summary>
+              <summary class="muted" style="cursor: pointer; font-size: 13px">上游原始响应</summary>
               <pre
                 class="mono"
                 style="
@@ -1125,7 +1125,7 @@ async function run() {
                   border-radius: 8px;
                   overflow: auto;
                   max-height: 320px;
-                  font-size: 12px;
+                  font-size: 13px;
                   line-height: 1.6;
                 "
               >{{ transcribeRaw }}</pre>
@@ -1213,7 +1213,7 @@ async function run() {
                     ×
                   </button>
                 </div>
-                <span class="muted" style="font-size: 11.5px; align-self: center">
+                <span class="muted" style="font-size: 11px; align-self: center">
                   已附 {{ attachments.length }} 张，发送后清空
                 </span>
               </div>
@@ -1241,7 +1241,7 @@ async function run() {
                     @change="onPickFiles"
                   />
                 </label>
-                <span class="muted" style="font-size: 12px">
+                <span class="muted" style="font-size: 13px">
                   {{ selModel ? '目标模型：' + selModel : '请选择模型' }}
                 </span>
                 <div class="spacer" />
@@ -1471,7 +1471,7 @@ async function run() {
             <div class="progress" style="margin: 12px 0">
               <i :style="{ width: (videoTask.progress || 0) + '%' }" />
             </div>
-            <div class="muted" style="font-size: 12.5px">
+            <div class="muted" style="font-size: 13px">
               创建于 {{ fmtTime(videoTask.created_at) }} · 更新于 {{ fmtTime(videoTask.updated_at) }}
             </div>
             <div v-if="videoTask.error" class="badge danger" style="margin-top: 10px">

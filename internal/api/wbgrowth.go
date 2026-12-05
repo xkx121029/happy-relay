@@ -32,7 +32,9 @@ func (s *Server) wbGrowthOnboard(p store.Provider) error {
 	defer cancel()
 	acc, err := relay.WBEnsureToken(ctx, s.st, p, false)
 	if err != nil {
-		log.Printf("WARN: [workbuddy] 渠道「%s」成长计划令牌不可用：%v", p.Name, err)
+		if wbShouldLog(p) {
+			log.Printf("WARN: [workbuddy] 渠道「%s」成长计划令牌不可用：%v", p.Name, err)
+		}
 		_ = s.wbPatchMeta(p, func(m map[string]string) {
 			m[relay.MetaGrowthLastAt] = time.Now().Format(time.RFC3339)
 			m[relay.MetaGrowthLastMsg] = relay.TruncateText("令牌不可用："+err.Error(), 120)

@@ -16,7 +16,7 @@ import (
 // 没配置密码时一律放行：自用部署保持零摩擦，也保证首次引导能走通。
 // 一旦设置了密码，面板就上锁——这是「裸路由对外、管理面板锁起来」的关键。
 const (
-	SettingAdminPassword = "admin_password"       // sha256(salt|password) 十六进制
+	SettingAdminPassword = "admin_password"      // sha256(salt|password) 十六进制
 	SettingAdminSalt     = "admin_password_salt" // 随机盐
 	adminPasswordHeader  = "X-Admin-Password"
 	adminLockHeader      = "X-Admin-Lock" // 401 时带回，前端据此切到锁屏
@@ -74,6 +74,15 @@ func adminPublicPath(method, path string) bool {
 		// （仅 www.trae.cn / lf-cdn.trae.com.cn），无法被当成通用 SSRF 通道。
 		return true
 	case strings.HasPrefix(path, "/api/trae/cdn"):
+		return true
+	case path == "/api/account/oauth/callback":
+		// OAuth 授权码回调：浏览器 redirect 过来带不了管理员密码头。
+		// 用一次性随机 state（32 位十六进制）匹配进行中的登录会话，
+		// 攻击者猜不到 state，不能被当成未授权入口。
+		return true
+	case strings.HasPrefix(path, "/api/account/browser/p/"):
+		// 网页内授权代理：iframe 里的官方登录页带不了管理员密码头。
+		// 靠 32 位随机 token + 写死的官方域名白名单防滥用（见 account_browser.go）。
 		return true
 	case path == "/api/portal/links" && method == http.MethodGet:
 		return true

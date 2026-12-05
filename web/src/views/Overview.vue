@@ -157,6 +157,8 @@ const stats = computed(
       prompt_tokens: 0,
       completion_tokens: 0,
       failed_calls: 0,
+      today_tokens: 0,
+      avg_daily_tokens: 0,
     },
 )
 
@@ -185,84 +187,92 @@ const rateLevel = computed(() =>
 
 <template>
   <div>
+    <!-- 页头 v2：标题 + 操作胶囊 -->
     <div class="page-head">
       <div>
         <h2>运行概览</h2>
         <p>中转站的整体调用情况与最近动态。</p>
       </div>
       <div class="row">
-        <span v-if="lastUpdated && !loading" class="muted nowrap" style="font-size: 12px">
+        <span v-if="lastUpdated && !loading" class="xr-timechip">
           更新于 {{ lastUpdated }}
         </span>
         <button class="btn btn-sm" :disabled="loading" @click="load()">刷新</button>
       </div>
     </div>
 
-    <!-- 加载态：用骨架屏占位，避免布局跳动 -->
+    <!-- 加载态：骨架屏 -->
     <template v-if="loading">
-      <div class="grid cols-4" style="margin-bottom: 16px">
-        <div v-for="i in 4" :key="i" class="stat">
-          <div class="skeleton" style="width: 46px" />
-          <div class="skeleton" style="width: 78px; height: 22px; margin-top: 9px" />
-          <div class="skeleton" style="width: 60px; margin-top: 8px" />
+      <div class="xr-kpis" style="margin-bottom: 16px">
+        <div v-for="i in 5" :key="i" class="xr-kpi">
+          <div class="skeleton" style="width: 40px" />
+          <div class="skeleton" style="width: 70px; height: 22px; margin-top: 10px" />
+          <div class="skeleton" style="width: 56px; margin-top: 8px" />
         </div>
       </div>
       <div class="grid cols-2">
-        <div class="card"><div class="skeleton" style="height: 130px" /></div>
-        <div class="card"><div class="skeleton" style="height: 130px" /></div>
+        <div class="card"><div class="skeleton" style="height: 150px" /></div>
+        <div class="card"><div class="skeleton" style="height: 150px" /></div>
       </div>
     </template>
 
-    <!-- 失败态：给出明确重试入口 -->
+    <!-- 失败态 -->
     <div v-else-if="failed" class="card empty">
       <div class="big">概览加载失败</div>
-      <div style="margin-bottom: 14px">无法连接服务端，请确认服务正在运行。</div>
+      <div style="margin-bottom: 16px">无法连接服务端，请确认服务正在运行。</div>
       <button class="btn btn-primary btn-sm" @click="load()">重试</button>
     </div>
 
     <template v-else>
-      <!-- 工作台信息版式：主卡（累计调用大读数 + 环比胶囊）+ 侧卡（耗时/资源） -->
-      <div class="grid cols-4" style="margin-bottom: 16px">
-        <div class="stat stat-brand stat-hero" style="grid-column: span 2">
-          <div class="row" style="justify-content: space-between; align-items: flex-start">
-            <div class="label">累计调用</div>
-            <!-- 仪器化：刻度环表达占比，右侧文字+徽章补齐"状态必须文字+图标" -->
-            <div class="row" style="gap: 10px; align-items: center">
-              <div
-                class="gauge"
-                :style="{ '--val': stats.success_rate, '--gc': rateColor }"
-                :title="`成功率 ${stats.success_rate.toFixed(1)}%`"
-              >
-                <span class="gauge-val">{{ stats.success_rate.toFixed(1) }}%</span>
-              </div>
-              <div class="col" style="gap: 3px">
-                <span class="muted" style="font-size: 11px">成功率</span>
-                <span class="badge" :class="rateLevel === '良好' ? 'ok' : rateLevel === '波动' ? 'warn' : 'danger'">
-                  {{ rateLevel }}
-                </span>
-              </div>
+      <!-- KPI 指标条 v2：一行五格，首格主读数 + 成功率环 -->
+      <div class="xr-kpis">
+        <div class="xr-kpi xr-kpi-main">
+          <div class="xr-kpi-top">
+            <span class="xr-kpi-k">累计调用</span>
+            <div
+              class="gauge"
+              :style="{ '--val': stats.success_rate, '--gc': rateColor }"
+              :title="`成功率 ${stats.success_rate.toFixed(1)}%`"
+            >
+              <span class="gauge-val">{{ stats.success_rate.toFixed(1) }}%</span>
             </div>
           </div>
-          <div class="value">{{ fmtNumber(stats.total_calls) }}</div>
-          <div class="foot">今日 {{ fmtNumber(stats.today_calls) }} 次 · 失败 {{ fmtNumber(stats.failed_calls) }} 次</div>
+          <div class="xr-kpi-v">{{ fmtNumber(stats.total_calls) }}</div>
+          <div class="xr-kpi-f">
+            <span class="badge" :class="rateLevel === '良好' ? 'ok' : rateLevel === '波动' ? 'warn' : 'danger'">
+              {{ rateLevel }}
+            </span>
+            失败 {{ fmtNumber(stats.failed_calls) }} 次
+          </div>
         </div>
-        <div class="stat">
-          <div class="label">平均耗时</div>
-          <div class="value">{{ Math.round(stats.avg_latency_ms) }}<span style="font-size: 13px"> ms</span></div>
-          <div class="foot">Token {{ fmtNumber(stats.prompt_tokens + stats.completion_tokens) }}</div>
+        <div class="xr-kpi">
+          <span class="xr-kpi-k">今日调用</span>
+          <div class="xr-kpi-v">{{ fmtNumber(stats.today_calls) }}</div>
+          <div class="xr-kpi-f">共 {{ fmtNumber(stats.total_calls) }} 次累计</div>
         </div>
-        <div class="stat">
-          <div class="label">资源数量</div>
-          <div class="value">{{ stats.providers }}<span style="font-size: 13px"> 渠道</span></div>
-          <div class="foot">{{ stats.models }} 模型 · {{ stats.keys }} 秘钥</div>
+        <div class="xr-kpi">
+          <span class="xr-kpi-k">Token 今日</span>
+          <div class="xr-kpi-v">{{ fmtNumber(stats.today_tokens) }}</div>
+          <div class="xr-kpi-f">日均 {{ fmtNumber(stats.avg_daily_tokens) }}</div>
+        </div>
+        <div class="xr-kpi">
+          <span class="xr-kpi-k">Token 累计</span>
+          <div class="xr-kpi-v">{{ fmtNumber(stats.prompt_tokens + stats.completion_tokens) }}</div>
+          <div class="xr-kpi-f">输入+输出合计</div>
+        </div>
+        <div class="xr-kpi">
+          <span class="xr-kpi-k">资源</span>
+          <div class="xr-kpi-v">{{ stats.providers }}<span class="xr-kpi-unit">渠道</span></div>
+          <div class="xr-kpi-f">{{ stats.models }} 模型 · {{ stats.keys }} 秘钥 · 均耗 {{ Math.round(stats.avg_latency_ms) }}ms</div>
         </div>
       </div>
 
-      <!-- WorkBuddy 积分总览 + 每日签到（与渠道页共用同一张卡片，无账号时自动隐藏） -->
+      <!-- WorkBuddy 积分与生命周期（无账号时自动隐藏） -->
       <WbCreditsCard @changed="load(true)" />
       <WbLifecycleCard @changed="load(true)" />
 
-      <div class="grid cols-2" style="margin-bottom: 16px">
+      <!-- v2 版式：趋势 + 健康速览并列；任务 + 模型用量并列 -->
+      <div class="xr-duo">
         <div class="card">
           <h3 class="card-title">近 14 天调用趋势</h3>
           <div v-if="daily.length" class="bars">
@@ -283,31 +293,55 @@ const rateLevel = computed(() =>
             </div>
           </div>
           <div v-else class="empty">
-            <div class="empty-icon">▤</div>
             <div class="big">暂无调用数据</div>
             <div>配置渠道与模型后，从调试台发起一次调用即可看到统计。</div>
             <div class="empty-cta">
-              <RouterLink class="btn btn-sm" to="/providers">添加渠道</RouterLink>
-              <RouterLink class="btn btn-sm btn-ghost" to="/playground">去调试台</RouterLink>
+              <RouterLink class="btn btn-sm btn-primary" to="/providers">添加渠道</RouterLink>
+              <RouterLink class="btn btn-sm" to="/playground">去调试台</RouterLink>
             </div>
           </div>
         </div>
 
         <div class="card">
-          <div class="row" style="justify-content: space-between; margin-bottom: 14px">
+          <div class="row" style="justify-content: space-between; margin-bottom: 16px">
+            <h3 class="card-title" style="margin: 0">渠道健康</h3>
+            <button class="btn btn-sm btn-ghost" @click="router.push('/providers')">渠道管理</button>
+          </div>
+          <div v-if="uptimeRows.length" class="uptime-grid">
+            <button
+              v-for="u in uptimeRows"
+              :key="u.id"
+              class="uptime-item"
+              :title="u.err ? `最近错误：${u.err}` : u.avg ? `平均耗时 ${u.avg} ms` : u.name"
+              @click="router.push('/providers')"
+            >
+              <span class="uptime-dot" :class="uptimeClass(u.uptime)" />
+              <span class="uptime-name clamp-1">{{ u.name }}</span>
+              <span class="uptime-pct" :class="uptimeClass(u.uptime)">{{ uptimeText(u.uptime) }}</span>
+              <span v-if="u.uptime >= 0 && u.avg" class="uptime-avg nowrap">{{ u.avg }} ms</span>
+            </button>
+          </div>
+          <div v-else class="empty"><div class="big">暂无巡检数据</div></div>
+        </div>
+      </div>
+
+      <!-- WorkBuddy 积分总览 + 每日签到 -->
+      <div class="xr-duo">
+        <div class="card">
+          <div class="row" style="justify-content: space-between; margin-bottom: 16px">
             <h3 class="card-title" style="margin: 0">最近视频任务</h3>
             <button class="btn btn-sm btn-ghost" @click="router.push('/tasks')">全部</button>
           </div>
-          <div v-if="data?.recent_tasks?.length" style="display: flex; flex-direction: column; gap: 13px">
-            <div v-for="t in data.recent_tasks" :key="t.id">
+          <div v-if="data?.recent_tasks?.length" class="xr-tasklist">
+            <div v-for="t in data.recent_tasks" :key="t.id" class="xr-task">
               <div class="row" style="justify-content: space-between; gap: 8px">
-                <span class="mono clamp-1" style="max-width: 220px">{{ t.model }}</span>
+                <span class="mono clamp-1">{{ t.model }}</span>
                 <span class="badge" :class="taskBadge(t.status)">{{ taskLabel(t.status) }}</span>
               </div>
-              <div class="progress" style="margin: 6px 0 4px">
+              <div class="progress" style="margin: 7px 0 5px">
                 <i :style="{ width: t.progress + '%' }" />
               </div>
-              <div class="row" style="justify-content: space-between; font-size: 11.5px">
+              <div class="row" style="justify-content: space-between; font-size: 11px">
                 <span class="muted mono clamp-1">{{ t.id }}</span>
                 <span class="muted nowrap">{{ relative(t.created_at) }}</span>
               </div>
@@ -318,34 +352,10 @@ const rateLevel = computed(() =>
             <div>通过 /v1/videos 或调试台提交后，这里会显示进度。</div>
           </div>
         </div>
-      </div>
 
-      <!-- 渠道健康速览：巡检样本里的可用率，异常渠道排最前 -->
-      <div v-if="uptimeRows.length" class="card" style="margin-bottom: 16px">
-        <div class="row" style="justify-content: space-between; margin-bottom: 12px">
-          <h3 class="card-title" style="margin: 0">渠道健康速览</h3>
-          <button class="btn btn-sm btn-ghost" @click="router.push('/providers')">渠道管理</button>
-        </div>
-        <div class="uptime-grid">
-          <button
-            v-for="u in uptimeRows"
-            :key="u.id"
-            class="uptime-item"
-            :title="u.err ? `最近错误：${u.err}` : u.avg ? `平均耗时 ${u.avg} ms` : u.name"
-            @click="router.push('/providers')"
-          >
-            <span class="uptime-dot" :class="uptimeClass(u.uptime)" />
-            <span class="uptime-name clamp-1">{{ u.name }}</span>
-            <span class="uptime-pct" :class="uptimeClass(u.uptime)">{{ uptimeText(u.uptime) }}</span>
-            <span v-if="u.uptime >= 0 && u.avg" class="uptime-avg nowrap">{{ u.avg }} ms</span>
-          </button>
-        </div>
-      </div>
-
-      <div class="grid cols-2" style="margin-bottom: 16px">
         <div class="card">
           <h3 class="card-title">模型用量 · 近 14 天</h3>
-          <div v-if="report?.by_model?.length" class="table-wrap" style="border: none">
+          <div v-if="report?.by_model?.length" class="table-wrap">
             <table class="table">
               <thead>
                 <tr>
@@ -353,13 +363,13 @@ const rateLevel = computed(() =>
                   <th class="num">调用</th>
                   <th class="num">失败</th>
                   <th class="num">Token</th>
-                  <th class="num">平均耗时</th>
+                  <th class="num">均耗</th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-for="m in report.by_model" :key="m.model">
                   <td class="mono clamp-1">{{ m.model }}</td>
-                  <td class="num dim">{{ m.calls }}</td>
+                  <td class="num">{{ m.calls }}</td>
                   <td class="num" :style="m.failed ? 'color: var(--danger)' : ''">{{ m.failed }}</td>
                   <td class="num muted">{{ fmtNumber(m.tokens) }}</td>
                   <td class="num muted nowrap">{{ Math.round(m.avg_latency_ms) }} ms</td>
@@ -369,84 +379,83 @@ const rateLevel = computed(() =>
           </div>
           <div v-else class="empty"><div class="big">近 14 天暂无数据</div></div>
         </div>
+      </div>
 
+      <!-- 渠道用量 + 最近调用 -->
+      <div class="xr-duo">
         <div class="card">
           <h3 class="card-title">渠道用量 · 近 14 天</h3>
-          <div v-if="report?.by_provider?.length" class="table-wrap" style="border: none">
+          <div v-if="report?.by_provider?.length" class="table-wrap">
             <table class="table">
               <thead>
                 <tr>
                   <th>渠道</th>
                   <th class="num">调用</th>
                   <th class="num">失败</th>
-                  <th class="num">平均耗时</th>
+                  <th class="num">均耗</th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-for="p in report.by_provider" :key="p.provider">
                   <td class="clamp-1">{{ p.provider }}</td>
-                  <td class="num dim">{{ p.calls }}</td>
+                  <td class="num">{{ p.calls }}</td>
                   <td class="num" :style="p.failed ? 'color: var(--danger)' : ''">{{ p.failed }}</td>
                   <td class="num muted nowrap">{{ Math.round(p.avg_latency_ms) }} ms</td>
                 </tr>
               </tbody>
             </table>
           </div>
+          <div v-else class="empty"><div class="big">近 14 天暂无数据</div></div>
+        </div>
+
+        <div class="card">
+          <div class="row" style="justify-content: space-between; margin-bottom: 16px">
+            <h3 class="card-title" style="margin: 0">最近调用</h3>
+            <button class="btn btn-sm btn-ghost" @click="router.push('/logs')">查看全部</button>
+          </div>
+          <div v-if="data?.recent_logs?.length" class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>能力</th>
+                  <th>模型</th>
+                  <th>渠道</th>
+                  <th>状态</th>
+                  <th class="num">耗时</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="l in data.recent_logs" :key="l.id">
+                  <td class="nowrap muted">{{ fmtTime(l.created_at) }}</td>
+                  <td><span class="badge brand">{{ capLabel(l.capability) }}</span></td>
+                  <td class="mono clamp-1">{{ l.model }}</td>
+                  <td class="dim clamp-1">{{ l.provider_name || '—' }}</td>
+                  <td>
+                    <span class="badge" :class="l.status >= 400 || l.error ? 'danger' : 'ok'">
+                      {{ l.status >= 400 || l.error ? '失败' : '成功' }}
+                    </span>
+                  </td>
+                  <td class="num muted nowrap">{{ l.latency_ms }} ms</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
           <div v-else class="empty">
-            <div class="empty-icon">▤</div>
-            <div class="big">近 14 天暂无数据</div>
+            <div class="big">还没有调用记录</div>
+            <div>从调试台发一条消息，或者用秘钥从客户端调用一次，这里就会记录下来。</div>
+            <div class="empty-cta">
+              <RouterLink class="btn btn-sm btn-primary" to="/playground">去调试台</RouterLink>
+              <RouterLink class="btn btn-sm" to="/keys">创建访问秘钥</RouterLink>
+            </div>
           </div>
         </div>
       </div>
 
-      <div class="card">
-        <div class="row" style="justify-content: space-between; margin-bottom: 14px">
-          <h3 class="card-title" style="margin: 0">最近调用</h3>
-          <button class="btn btn-sm btn-ghost" @click="router.push('/logs')">查看全部</button>
-        </div>
-        <div v-if="data?.recent_logs?.length" class="table-wrap" style="border: none">
-          <table class="table">
-            <thead>
-              <tr>
-                <th>时间</th>
-                <th>能力</th>
-                <th>模型</th>
-                <th>渠道</th>
-                <th>状态</th>
-                <th class="num">耗时</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="l in data.recent_logs" :key="l.id">
-                <td class="nowrap muted">{{ fmtTime(l.created_at) }}</td>
-                <td><span class="badge brand">{{ capLabel(l.capability) }}</span></td>
-                <td class="mono clamp-1">{{ l.model }}</td>
-                <td class="dim clamp-1">{{ l.provider_name || '—' }}</td>
-                <td>
-                  <span class="badge" :class="l.status >= 400 || l.error ? 'danger' : 'ok'">
-                    {{ l.status >= 400 || l.error ? '失败' : '成功' }}
-                  </span>
-                </td>
-                <td class="num muted nowrap">{{ l.latency_ms }} ms</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <div v-else class="empty">
-          <div class="empty-icon">≡</div>
-          <div class="big">还没有调用记录</div>
-          <div>从调试台发一条消息，或者用秘钥从客户端调用一次，这里就会记录下来。</div>
-          <div class="empty-cta">
-            <RouterLink class="btn btn-sm" to="/playground">去调试台</RouterLink>
-            <RouterLink class="btn btn-sm btn-ghost" to="/keys">创建访问秘钥</RouterLink>
-          </div>
-        </div>
-      </div>
-
-      <!-- 底部浮条：累计读数实时跟随，滚动时贴底，一眼掌握全局 -->
+      <!-- 底部浮条 -->
       <div class="floatbar">
         <div class="fb-item">
-          <span class="fb-k">累计调用</span>
+          <span class="fb-k">累计</span>
           <span class="fb-v">{{ fmtNumber(stats.total_calls) }}</span>
         </div>
         <div class="fb-sep" />
@@ -465,9 +474,91 @@ const rateLevel = computed(() =>
           <span class="fb-v" :style="{ color: rateColor }">{{ stats.success_rate.toFixed(1) }}%</span>
         </div>
         <div class="fb-spacer" />
-        <span class="muted nowrap" style="font-size: 12px">更新于 {{ lastUpdated }}</span>
+        <span class="muted nowrap" style="font-size: 13px">更新于 {{ lastUpdated }}</span>
         <button class="btn btn-sm" :disabled="loading" @click="load()">刷新</button>
       </div>
     </template>
   </div>
 </template>
+
+<style scoped>
+/* KPI 指标条 v2 */
+.xr-kpis {
+  display: grid;
+  grid-template-columns: 1.6fr 1fr 1fr 1fr 1.2fr;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.xr-kpi {
+  background: var(--bg-elev);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.xr-kpi-main { border-color: var(--border); }
+.xr-kpi-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.xr-kpi-k {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-mute);
+  text-transform: uppercase;
+  letter-spacing: .06em;
+}
+.xr-kpi-v {
+  font-size: 28px;
+  font-weight: 600;
+  letter-spacing: -.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  line-height: 1.1;
+}
+.xr-kpi-unit { font-size: 13px; font-weight: 400; color: var(--text-mute); margin-left: 5px; }
+.xr-kpi-f {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-mute);
+}
+.xr-timechip {
+  font-size: 13px;
+  color: var(--text-mute);
+  padding: 4px 10px;
+  border-radius: 99px;
+  border: 1px solid var(--hairline);
+  background: var(--surface-2);
+  white-space: nowrap;
+}
+
+/* 双栏布局 v2 */
+.xr-duo {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+  margin-bottom: 16px;
+}
+.xr-tasklist {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+@media (max-width: 1100px) {
+  .xr-kpis { grid-template-columns: repeat(3, 1fr); }
+  .xr-kpi-main { grid-column: span 3; }
+  .xr-duo { grid-template-columns: 1fr; }
+}
+@media (max-width: 640px) {
+  .xr-kpis { grid-template-columns: 1fr 1fr; }
+  .xr-kpi-main { grid-column: span 2; }
+}
+</style>

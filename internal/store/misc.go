@@ -590,6 +590,10 @@ type Stats struct {
 	PromptTokens int64   `json:"prompt_tokens"`
 	CompTokens   int64   `json:"completion_tokens"`
 	FailedCalls  int64   `json:"failed_calls"`
+	// TodayTokens 是今日（本地时区 0 点起）prompt+completion 的 token 总和。
+	TodayTokens int64 `json:"today_tokens"`
+	// AvgDailyTokens 是累计 token 按「有调用记录的自然日数」均摊的日均读数。
+	AvgDailyTokens int64 `json:"avg_daily_tokens"`
 }
 
 // ---------- 面板统计的短 TTL 缓存 ----------
@@ -625,7 +629,15 @@ func (s *Store) Stats() (Stats, error) {
 		_ = s.db.QueryRow(agg).Scan(&st.TotalCalls, &st.AvgLatencyMS, &st.PromptTokens,
 			&st.CompTokens, &st.FailedCalls)
 	}
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM usage_logs WHERE created_at>=?`, today).Scan(&st.TodayCalls)
+	// 今日调用数与今日 token 一次查回，避免同一过滤条件扫两遍。
+	_ = s.db.QueryRow(`SELECT COUNT(*),COALESCE(SUM(prompt_tokens+completion_tokens),0) FROM usage_logs WHERE created_at>=?`, today).
+		Scan(&st.TodayCalls, &st.TodayTokens)
+	// 日均 token：累计 token ÷ 有调用记录的自然日数（空库/无 token 时为 0）。
+	var activeDays int
+	_ = s.db.QueryRow(`SELECT COUNT(DISTINCT substr(created_at,1,10)) FROM usage_logs`).Scan(&activeDays)
+	if activeDays > 0 {
+		st.AvgDailyTokens = (st.PromptTokens + st.CompTokens) / int64(activeDays)
+	}
 	if st.TotalCalls > 0 {
 		st.SuccessRate = float64(st.TotalCalls-st.FailedCalls) / float64(st.TotalCalls) * 100
 	} else {

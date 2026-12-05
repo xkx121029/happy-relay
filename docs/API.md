@@ -38,12 +38,58 @@ x-api-key: sk-xxxxxxxx
   "error": {
     "message": "人类可读的说明",
     "type": "invalid_request_error",
-    "code": 401
+    "code": 401,
+    "request_id": "req_b3004365eb41f4c36c6ecf7f"
   }
 }
 ```
 
 常见状态码：`400` 参数错误、`401` 秘钥无效、`403` 秘钥被停用/过期/无模型权限、`404` 模型不存在或未启用、`502` 上游出错。
+
+### 请求 ID（request_id）
+
+每个请求都会分配一个 `request_id`，三处保持同一个值：
+
+- 响应头 `X-Request-Id`（成功与失败都有）
+- 错误体的 `error.request_id`
+- 服务端访问日志：`req_b300… GET /v1/bogus 404 15ms`
+
+排查问题时把它贴给维护者，日志里 grep 这一串就能定位到唯一那次调用。
+也可以在请求头自带 `X-Request-Id`（≤64 字符，仅字母数字与 `-_.:`），中继会沿用它，
+便于和自己的网关/链路对齐。
+
+### 上游失败的结构化字段
+
+`5xx`（`type` 为 `upstream_error`）会把上游那套错误形状加工成统一信封，
+原始信息不丢，但多了排障线索：
+
+```json
+{
+  "error": {
+    "message": "上游渠道异常（HTTP 500）：network request failed: system exception（可重试）",
+    "type": "upstream_error",
+    "code": 502,
+    "request_id": "req_5d6f042b9b9d761214d0b24f",
+    "upstream": {
+      "status": 500,
+      "code": -102,
+      "request_id": "req_b98411c5-4d98-4bce-bd32-a34850a2d234",
+      "retryable": true,
+      "hint": "上游服务侧故障，通常重试或换渠道即可恢复",
+      "body": "{\"code\":-102,\"message\":\"network request failed: system exception\"}"
+    }
+  }
+}
+```
+
+| 字段 | 含义 |
+|---|---|
+| `upstream.status` | 上游真实 HTTP 状态码（传输层失败时没有该字段） |
+| `upstream.code` | 上游自定义业务码（如 WorkBuddy 的 `-102` / `11140` / `4028`） |
+| `upstream.request_id` | 上游自己的 request id，找上游对账时用 |
+| `upstream.retryable` | 中继判断的重试建议（5xx / 429 / 网络层失败为 `true`） |
+| `upstream.hint` | 按状态码给出的排障方向（鉴权、模型名、限流等） |
+| `upstream.body` | 上游原始返回，超过 400 字符截断 |
 
 ---
 
@@ -552,6 +598,58 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 - 流式请求：如果首个模型在吐出任何内容前就失败，可以安全切换；如果已经开始输出正文，则不再切换（避免两个模型的内容拼在一起）
 
 响应与日志里的 `model` 字段记录的是**最终命中的那个模型**，而 `requested` 保留客户端请求的 `auto`。
+
+### 10.1 多协议输出：Anthropic Messages / Gemini
+
+同一个对外模型除了 OpenAI 兼容接口，还能直接用 Anthropic 和 Gemini 的原生格式调用。三者共用同一套鉴权、模型解析、熔断、限流、缓存与日志，只是请求/响应形状不同。
+
+**Anthropic Messages**：
+
+```
+POST /v1/messages
+POST /v1beta/messages
+x-api-key: sk-xxxxxxxx      # 也接受 Authorization: Bearer
+anthropic-version: 2023-06-01   # 可选
+```
+
+请求体即标准 Anthropic Messages 格式（`system`、`messages`、`max_tokens`、`tools`、`tool_result`、`image` 块等）。`stream: true` 时返回 `event: message_start / content_block_start / content_block_delta / content_block_stop / message_delta / message_stop` 事件序列，不用 OpenAI 的 `[DONE]`。工具调用映射成 `tool_use` 内容块与 `input_json_delta` 增量。
+
+**Gemini generateContent**：
+
+```
+POST /v1beta/models/{model}:generateContent?key=sk-xxxxxxxx
+POST /v1beta/models/{model}:streamGenerateContent?alt=sse&key=sk-xxxxxxxx
+POST /v1/models/{model}:generateContent
+```
+
+模型名从 URL 路径取。`contents` / `systemInstruction` / `generationConfig` / `tools.functionDeclarations` 会被翻译进统一链路；响应为 `candidates[].content.parts[]` 与 `usageMetadata`。流式用 `alt=sse` 或 `:streamGenerateContent`，每条 `data:` 是一个 Gemini 响应对象，没有 `[DONE]`。
+
+两种协议的错误体也按各自规范返回（Anthropic `{"type":"error","error":{...}}`，Gemini `{"error":{"code":...,"message":...}}`）。面板调试台仍使用 OpenAI 格式，不受影响。
+
+### 10.2 意图路由 `intent`
+
+`auto` 按输入长度/关键词猜档位；`intent` 则用一个**小模型读每轮的新消息**，按「这句话想干什么」选模型。客户端把 `model` 填成 `intent` 即可：
+
+```bash
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer sk-xxxxxxxx" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "intent", "messages": [{"role": "user", "content": "帮我写个快速排序"}]}'
+```
+
+配置在「设置 → 通用 → 意图路由」（也可调用 `GET/POST /api/intent` 或 `/open/v1/intent`）：
+
+| 字段 | 说明 |
+| :-- | :-- |
+| 启用 | 打开后才会在 `GET /v1/models` 暴露 `intent` |
+| 判定模型 | 负责输出规则名的小快模型，默认 `auto` |
+| 默认模型 | 未命中任何规则、或判定失败时使用，默认 `auto` |
+| 规则 | 名称 + 用途描述 + 目标模型；目标也可留空并指定 `light/standard/pro` 档位（经 auto 选该档） |
+| 新消息截取长度 | 默认 1200 字，只把最后一条用户消息送给判定模型，省 token |
+
+判定模型只需输出规则名，服务端不区分大小写与空白。规则可以嵌套 `auto`：先按意图选中 `auto`，再由 auto 按难度选具体模型。**任何判定失败（超时、输出不认识、目标不可用）都会回退到默认模型**，不会让用户的请求失败。
+
+判定本身也是一次真实上游调用，会单独留一条「意图路由判定」日志；调试台选中 `intent` 时回复下方会显示命中的规则、目标模型与理由。`POST /api/intent/resolve` 可以只做判定不执行目标，方便调规则。
 
 ### 上下文长度与容量规划
 

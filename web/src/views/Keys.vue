@@ -180,7 +180,7 @@ function expired(k: APIKey) {
             <td><input type="checkbox" class="row-check" :checked="bat.sel.value.has(k.id)" @change="bat.toggleSel(k.id)" /></td>
             <td>
               <div style="font-weight: 600">{{ k.name }}</div>
-              <div v-if="k.remark" class="muted" style="font-size: 11.5px">{{ k.remark }}</div>
+              <div v-if="k.remark" class="muted" style="font-size: 11px">{{ k.remark }}</div>
             </td>
             <td>
               <div class="row" style="gap: 6px">
@@ -201,7 +201,7 @@ function expired(k: APIKey) {
                 <span class="dot" />
                 {{ !k.enabled ? '停用' : expired(k) ? '已过期' : '启用' }}
               </span>
-              <div v-if="k.expires_at" class="muted nowrap" style="font-size: 11.5px; margin-top: 4px">
+              <div v-if="k.expires_at" class="muted nowrap" style="font-size: 11px; margin-top: 4px">
                 {{ k.expires_at.slice(0, 10) }} 到期
               </div>
             </td>
@@ -278,7 +278,7 @@ function expired(k: APIKey) {
           <input v-model.number="form.daily_tokens" type="number" min="0" class="input" placeholder="0 不限" />
         </div>
       </div>
-      <div class="hint" style="margin-bottom: 14px">配额填 0 表示不限制；超出后接口返回 429 并说明原因。</div>
+      <div class="hint" style="margin-bottom: 16px">配额填 0 表示不限制；超出后接口返回 429 并说明原因。</div>
 
       <div class="field">
         <label>备注</label>

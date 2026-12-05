@@ -105,7 +105,7 @@ tr {
   background: var(--bg-elev-2);
   color: var(--text-dim);
   font-family: inherit;
-  font-size: 12px;
+  font-size: 13px;
   cursor: pointer;
   transition: transform 0.1s, background 0.15s, color 0.15s, border-color 0.15s;
 }
@@ -194,7 +194,7 @@ tr {
     background: none;
     color: var(--text-mute);
     font-family: inherit;
-    font-size: 10.5px;
+    font-size: 11px;
     line-height: 1.2;
     cursor: pointer;
     transition: color 0.15s, transform 0.1s;
@@ -236,7 +236,7 @@ tr {
   }
 
   .page-head h2 {
-    font-size: 18px;
+    font-size: 20px;
   }
 
   /* ---------- 触摸友好度 ---------- */
@@ -245,7 +245,7 @@ tr {
   .input,
   .select,
   .textarea {
-    font-size: 16px;
+    font-size: 15px;
     padding: 10px 12px;
   }
 
@@ -292,26 +292,95 @@ tr {
     margin-top: 8px;
   }
 
-  /* ---------- 表格：按内容展开，超宽时横向滑动 ---------- */
+  /* ---------- 表格：窄屏收纳次要列，铺满容器不横滚 ---------- */
 
   .table-wrap {
     -webkit-overflow-scrolling: touch;
     overscroll-behavior-x: contain;
   }
 
+  /* 次要列直接收掉（类型/策略/耗时/Token 等在详情弹窗里都有），比横滚盲找好得多。
+     列标记见 Providers.vue / Logs.vue 的 .hide-sm；.hide-xs 是更细粒度（日期部分） */
+  .table th.hide-sm,
+  .table td.hide-sm {
+    display: none;
+  }
+  .table .hide-xs {
+    display: none;
+  }
+
+  /* 表格内的徽章和小按钮紧凑化：给名称列和操作列腾宽度 */
+  .table .badge {
+    padding: 3px 7px;
+    font-size: 11px;
+  }
+  .table .btn-sm {
+    min-height: 30px;
+    padding: 4px 8px;
+    font-size: 13px;
+  }
+
+  /* 铺满容器：列按可用宽度收拢、长文本换行/省略，状态与操作列始终留在首屏。
+     （不能按内容展开——max-content 会把右侧列无限挤出屏幕） */
   table.table {
-    width: max-content;
-    min-width: 100%;
+    width: 100%;
+    min-width: 0;
   }
 
   table.table th,
   table.table td {
-    padding: 9px 12px;
+    padding: 9px 8px;
+  }
+  table.table th:first-child,
+  table.table td:first-child {
+    padding-left: 10px;
   }
 
-  /* 限制单列宽度，避免某一列把表格撑得极宽 */
-  table.table td {
-    max-width: 52vw;
+  /* 操作/详情列吸右：无论中间列怎么滚动，操作按钮永远够得着 */
+  .table th:last-child,
+  .table td:last-child {
+    position: sticky;
+    right: 0;
+    background: var(--bg);
+    box-shadow: -1px 0 0 var(--hairline);
+  }
+
+  /* 长模型名 / 渠道名 / 备注限宽省略（桌面 220px 由 design.css 提供） */
+  .table td .clamp-1,
+  .table td.clamp-1 > div {
+    max-width: 110px;
+  }
+
+  /* 徽章允许在空格/间隔号处断行：wb 的「已授权 · 昵称」长徽章不再撑死名称列 */
+  .table td .row .badge {
+    white-space: normal;
+  }
+
+  /* 时间列字号微缩一档 */
+  .table td.nowrap {
+    font-size: 13px;
+  }
+
+  /* 名称列徽章多（已授权/代理/签到…）时允许换行，不把操作列挤走 */
+  .table td .row {
+    flex-wrap: wrap;
+  }
+
+  /* 触屏没有 Ctrl+K，快捷键徽章隐藏（搜索图标按钮保留） */
+  .topbar-search .cmd-kbd {
+    display: none;
+  }
+
+  /* 长模型名 / URL / token 串不许撑破容器 */
+  .modal-body,
+  .modal-foot,
+  .xr-content {
+    overflow-wrap: anywhere;
+  }
+
+  /* 调试台：模型下拉在 flex 行里允许收缩，长 label 省略而不是把 logo 挤没 */
+  .pg-model-row .select {
+    min-width: 0;
   }
 
   /* ---------- 弹窗改为底部抽屉 ---------- */
@@ -415,7 +484,7 @@ tr {
   .msg .bubble {
     border-radius: 14px;
     padding: 10px 13px;
-    font-size: 14px;
+    font-size: 15px;
   }
 
   .chat-input {
@@ -486,7 +555,7 @@ tr {
   }
   .more-item {
     padding: 12px 4px;
-    font-size: 11.5px;
+    font-size: 11px;
   }
 }
 

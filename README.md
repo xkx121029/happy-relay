@@ -40,6 +40,8 @@
 **统一对外接口**
 
 - `/v1/chat/completions`：支持 SSE 流式、多模态消息、function calling；无论上游是哪个协议，出去的格式都统一成 OpenAI 分片
+- **多协议输出**：同一模型还可用 Anthropic Messages（`/v1/messages`，含流式与 `tool_use`）与 Gemini `generateContent`（`/v1beta/models/{model}:generateContent`，含 `alt=sse` 流式）原生格式调用，共用鉴权、熔断、限流与日志
+- **意图路由**：内置 `intent` 模型，由小模型读每轮新消息按规则选目标模型；目标可以是具体模型、`auto` 或指定档位，判定失败安全回退。面板「设置 → 通用 → 意图路由」配置
 - `/v1/images/generations`：支持图生图与多图合成（参考图可传 URL 或 data URI），并可按上游要求把 `response_format` / 参考图放进 `extra_body`
 - `/v1/embeddings`、`/v1/videos`（异步任务 + 后台自动轮询 + `/{id}/stream` 进度流；支持首尾帧、参考图与参考音频）
 - `/v1/audio/speech` 语音合成（直接返回音频流）、`/v1/audio/transcriptions` 语音识别（multipart 上传音频文件）

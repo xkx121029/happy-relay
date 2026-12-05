@@ -67,6 +67,14 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request, key store.
 		}
 		data = append([]map[string]any{autoEntry}, data...)
 	}
+	// 意图路由：启用后作为一个可选模型暴露，客户端填 intent 即可按规则自动选模型。
+	intentCfg := relay.LoadIntentConfig(s.st)
+	if hasChat && intentCfg.Enabled && keyAllowed(key, relay.IntentModelName) {
+		data = append([]map[string]any{{
+			"id": relay.IntentModelName, "object": "model", "created": created,
+			"owned_by": "relay", "capability": store.CapChat, "intent": true,
+		}}, data...)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }
 
@@ -288,9 +296,37 @@ func (s *Server) handleLegacyCompletion(w http.ResponseWriter, r *http.Request, 
 }
 
 // runChat 执行对话请求；withMeta 为 true 时（面板调试台）会额外回传命中的上游信息。
-func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKey, in *relay.ChatInput, withMeta bool) {
+// codec 为 nil 时走默认 OpenAI 协议；Anthropic/Gemini 端点各自传入自己的 codec。
+func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKey, in *relay.ChatInput, withMeta bool, codecs ...chatCodec) {
+	var codec chatCodec = openAICodec{}
+	if len(codecs) > 0 && codecs[0] != nil {
+		codec = codecs[0]
+	}
 	start := time.Now()
 	requested := in.Model
+	// 意图路由：先让小模型按「这句话想干什么」挑目标模型，后续链路与普通请求一致。
+	// 只在解析阶段改写 in.Model；in.Raw 保持 "intent"，缓存键不会与直接调用目标模型串包。
+	var intentDecision *relay.IntentDecision
+	if in.Model == relay.IntentModelName {
+		decision, routeErr := s.eng.ResolveIntent(r.Context(), in)
+		if routeErr != nil {
+			codec.Error(w, http.StatusBadRequest, "invalid_request_error", "意图路由失败："+routeErr.Error())
+			return
+		}
+		intentDecision = &decision
+		if !keyAllowed(key, decision.Model) {
+			codec.Error(w, http.StatusForbidden, "permission_error", "该 API 秘钥无权调用意图路由选中的模型 "+decision.Model)
+			return
+		}
+		// 判定本身也是一次真实上游调用，单独留一条日志，便于审计成本与决策依据。
+		s.logUsage(store.UsageLog{
+			Capability: store.CapChat, Model: decision.JudgeModel, ProviderName: "意图路由判定",
+			APIKeyName: key.Name, Status: 200,
+			PromptTokens: decision.JudgeUsage.PromptTokens, CompletionTokens: decision.JudgeUsage.CompletionTokens,
+			ResponsePreview: fmt.Sprintf("意图=%s → 模型=%s；%s", decision.Rule, decision.Model, decision.Reason),
+		})
+		in.Model = decision.Model
+	}
 	var m store.Model
 	var ps []store.Provider
 	var difficulty *relay.Difficulty
@@ -311,7 +347,7 @@ func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKe
 		m, ps, err = s.eng.ResolveAll(in.Model)
 	}
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "invalid_request_error", "模型不可用："+err.Error())
+		codec.Error(w, http.StatusNotFound, "invalid_request_error", "模型不可用："+err.Error())
 		return
 	}
 	// provider_id / upstream_name 是面板调试台的专用字段：
@@ -320,12 +356,12 @@ func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKe
 	if withMeta && (pinProvider > 0 || pinName != "") {
 		m, ps, err = s.pinUpstream(m, ps, pinProvider, pinName)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+			codec.Error(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return
 		}
 	}
 	if m.Capability != store.CapChat {
-		writeErr(w, http.StatusBadRequest, "invalid_request_error",
+		codec.Error(w, http.StatusBadRequest, "invalid_request_error",
 			fmt.Sprintf("模型 %s 的能力是 %s，请改用对应的接口", m.Name, m.Capability))
 		return
 	}
@@ -340,7 +376,7 @@ func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKe
 			APIKeyName: key.Name, Status: 400, Stream: in.Stream,
 			LatencyMS: time.Since(start).Milliseconds(), Error: planErr.Error(),
 		})
-		writeErr(w, http.StatusBadRequest, "context_length_exceeded", planErr.Error())
+		codec.Error(w, http.StatusBadRequest, "context_length_exceeded", planErr.Error())
 		return
 	}
 	in = planned
@@ -379,20 +415,16 @@ func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKe
 		// 流式请求的响应头必须和上游响应解耦：进入流式分支就写出 200 + SSE 头并 Flush，
 		// 不等首个增量、心跳或 1.2s 抢发。所有前置校验已在上面完成，后续上游错误
 		// 走流内 error 事件，不会夹在「已发头」和 HTTP 4xx/5xx 之间。
-		sse.start()
-		created := time.Now().Unix()
 		id := "chatcmpl-" + shortID()
+		codec.StreamStart(sse, id, activeModel.Name)
 		var contentBuf, reasoningBuf strings.Builder
-		finishSent := false
+		finishSeen := false
 		stopHeartbeat := s.startHeartbeat(sse)
 
 		// 首发 role 帧：上游 1.2s 内没吐字就由定时器抢发，让客户端立刻拿到一个
 		// 数据帧；上游先出字则由下面的增量协程发。两者都走 fire()，不会重发。
 		prelude := &streamPrelude{send: func() {
-			_ = sse.send(map[string]any{
-				"id": id, "object": "chat.completion.chunk", "created": created, "model": activeModel.Name,
-				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"role": "assistant"}, "finish_reason": nil}},
-			})
+			codec.StreamPrelude(sse, id, activeModel.Name)
 			// 补写注释填充：把「不理会 X-Accel-Buffering 的缓冲型反代」的缓冲区撑满，
 			// 逼它把响应头和刚才那个 role 帧刷给客户端。只在抢发时做——
 			// 上游本来就吐字顺畅时不需要，省流量。见 sseWriter.pad 的注释。
@@ -406,52 +438,24 @@ func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKe
 		var lastContent atomic.Int64
 		stopQuietPad := s.startQuietPad(sse, s.options().StreamPadKB, streamPadInterval, &lastContent)
 
-		out, usedProvider, usedModel, err := callChat(s.smoothEmit(func(d relay.StreamDelta) error {
-			chunk := map[string]any{
-				"id": id, "object": "chat.completion.chunk", "created": created, "model": activeModel.Name,
-			}
-			delta := map[string]any{}
-			// role 只出现在首发帧：已被抢发过就不要再带，免得严格客户端叠加出 assistantassistant。
+		out, usedProvider, usedModel, callErr := callChat(s.smoothEmit(func(d relay.StreamDelta) error {
 			// 这里同时把首发权据为己有，定时器随后再触发也只会空转。
 			prelude.mu.Lock()
 			needRole := !prelude.sent
 			prelude.sent = true
 			prelude.mu.Unlock()
-			if needRole {
-				role := d.Role
-				if role == "" {
-					role = "assistant"
-				}
-				delta["role"] = role
-			}
 			if d.Content != "" {
-				delta["content"] = d.Content
 				contentBuf.WriteString(d.Content)
 				lastContent.Store(time.Now().UnixNano())
 			}
 			if d.Reasoning != "" {
-				delta["reasoning_content"] = d.Reasoning
 				reasoningBuf.WriteString(d.Reasoning)
 				lastContent.Store(time.Now().UnixNano())
 			}
-			if len(d.ToolCalls) > 0 {
-				delta["tool_calls"] = toolCallChunks(d.ToolCalls)
-			}
-			choice := map[string]any{"index": 0, "delta": delta, "finish_reason": nil}
 			if d.FinishReason != "" {
-				choice["finish_reason"] = d.FinishReason
-				finishSent = true
+				finishSeen = true
 			}
-			chunk["choices"] = []any{choice}
-			if d.Usage != nil {
-				chunk["usage"] = usageMap(*d.Usage)
-			}
-			// 结束块（delta 为空但带 finish_reason）必须发出去：客户端靠它判定流正常收尾。
-			// 只丢弃「无内容也无结束标记」的纯空块。
-			if len(delta) == 0 && d.FinishReason == "" {
-				return nil
-			}
-			return sse.send(chunk)
+			return codec.StreamChunk(sse, d, id, activeModel.Name, needRole)
 		}))
 		stopPrelude()
 		stopHeartbeat()
@@ -464,54 +468,55 @@ func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKe
 			log.Printf("[relay] 模型 %s（渠道 %s）的思考过程吃满了 max_tokens，正文为空（思考 %d 字）。客户端应调大 max_tokens 或降低思考档位。",
 				usedModel, safeName(usedProvider, firstProvider(ps)), reasoningBuf.Len())
 		}
-		if err != nil {
-			sse.send(map[string]any{"error": map[string]any{"message": err.Error(), "type": "upstream_error"}})
-			if withMeta {
-				sse.send(relayMeta(usedModel, requested, usedProvider, difficulty))
+		if callErr != nil {
+			// 流内错误同样要加工：客户端（TRAE 这类）只会把这条 message 弹给用户，
+			// 附上 request_id 才能凭它在中继日志里定位这一次调用。
+			streamMsg, _ := upstreamErrFields(callErr)
+			if id := requestIDOf(w); id != "" {
+				streamMsg += "（中转站 request_id=" + id + "）"
 			}
-			sse.done()
+			_ = codec.StreamError(sse, streamMsg)
+			if withMeta {
+				meta := relayMeta(usedModel, requested, usedProvider, difficulty)
+				if intentDecision != nil {
+					meta["intent"] = intentMeta(*intentDecision)
+				}
+				_ = sse.send(meta)
+			}
+			codec.StreamDone(sse)
 			s.notifyAlert(usedModel, "对话请求失败", fmt.Sprintf("模型：%s\n渠道：%s\n错误：%s",
-				usedModel, safeName(usedProvider, firstProvider(ps)), err.Error()))
+				usedModel, safeName(usedProvider, firstProvider(ps)), callErr.Error()))
 			s.logUsage(store.UsageLog{
 				Capability: store.CapChat, Model: usedModel, ProviderName: safeName(usedProvider, firstProvider(ps)),
 				APIKeyName: key.Name, Status: 502, Stream: true, LatencyMS: latency,
-				Error: err.Error(), RequestBody: requestBody,
+				Error: callErr.Error(), RequestBody: requestBody,
 			})
 			return
 		}
-		// 兜底：上游全程没发 finish_reason（如 WorkBuddy 官方流）时补一个收尾块，
-		// 避免严格客户端报「Stream ended without finish_reason」。
-		if !finishSent {
-			fr := "stop"
-			if out != nil && out.FinishReason != "" {
-				fr = out.FinishReason
-			}
-			_ = sse.send(map[string]any{
-				"id": id, "object": "chat.completion.chunk", "created": created, "model": activeModel.Name,
-				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": fr}},
-			})
+		// 上游没发 finish_reason（如 WorkBuddy 官方流）时按 stop 收尾；有则用上游的值。
+		fr := "stop"
+		if finishSeen && out != nil && out.FinishReason != "" {
+			fr = out.FinishReason
 		}
-		if out != nil && out.Usage.TotalTokens > 0 {
-			sse.send(map[string]any{
-				"id": id, "object": "chat.completion.chunk", "created": created, "model": usedModel,
-				"choices": []any{},
-				"usage":   usageMap(out.Usage),
-			})
-		}
-		if withMeta {
-			meta := relayMeta(usedModel, requested, usedProvider, difficulty)
-			if out != nil && out.UpstreamName != "" {
-				meta["upstream"] = out.UpstreamName
-			}
-			sse.send(meta)
-		}
-		sse.done()
 		usage := relay.Usage{}
 		upstreamName := ""
 		if out != nil {
 			usage = out.Usage
 			upstreamName = out.UpstreamName
 		}
+		_ = codec.StreamUsage(sse, id, usedModel, usage)
+		_ = codec.StreamEnd(sse, id, activeModel.Name, fr)
+		if withMeta {
+			meta := relayMeta(usedModel, requested, usedProvider, difficulty)
+			if out != nil && out.UpstreamName != "" {
+				meta["upstream"] = out.UpstreamName
+			}
+			if intentDecision != nil {
+				meta["intent"] = intentMeta(*intentDecision)
+			}
+			_ = sse.send(meta)
+		}
+		codec.StreamDone(sse)
 		s.logUsage(store.UsageLog{
 			Capability: store.CapChat, Model: usedModel, ProviderName: safeName(usedProvider, firstProvider(ps)),
 			APIKeyName: key.Name, Status: 200, Stream: true, LatencyMS: latency,
@@ -524,8 +529,10 @@ func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKe
 	}
 
 	// 响应缓存：非流式、非 auto 时先查缓存，命中直接回包。
+	// 缓存键带协议前缀，避免同一请求在三种协议之间串包。
+	cacheK := chatCacheKey(codec, in.Model, in.Raw)
 	if in.Model != relay.AutoModelName && s.options().CacheTTL > 0 {
-		if s.tryCache(w, cacheKey(in.Model, in.Raw)) {
+		if s.tryCache(w, cacheK) {
 			return
 		}
 	}
@@ -539,7 +546,8 @@ func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKe
 			APIKeyName: key.Name, Status: 502, LatencyMS: latency, Error: err.Error(),
 			RequestBody: requestBody,
 		})
-		writeErr(w, http.StatusBadGateway, "upstream_error", err.Error())
+		errMsg, errExtra := upstreamErrFields(err)
+		codec.Error(w, http.StatusBadGateway, "upstream_error", errMsg, errExtra)
 		return
 	}
 	// 长输出保障：思考过程把 max_tokens 吃光、正文空手而归时，降一档思考重试一次。
@@ -574,27 +582,12 @@ func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKe
 			}
 		}
 	}
-	message := map[string]any{"role": "assistant", "content": out.Content}
-	if out.Reasoning != "" {
-		message["reasoning_content"] = out.Reasoning
-	}
-	if len(out.ToolCalls) > 0 {
-		message["tool_calls"] = toolCallsJSON(out.ToolCalls)
-	}
-	resp := map[string]any{
-		"id":      out.ID,
-		"object":  "chat.completion",
-		"created": time.Now().Unix(),
-		"model":   usedModel,
-		"choices": []any{map[string]any{
-			"index": 0, "message": message, "finish_reason": out.FinishReason,
-		}},
-	}
-	if out.Usage.TotalTokens > 0 {
-		resp["usage"] = usageMap(out.Usage)
-	}
+	resp := codec.Response(out, usedModel, requested, difficulty, withMeta)
 	if withMeta {
 		resp["provider"] = usedProvider.Name
+		if intentDecision != nil {
+			resp["intent"] = intentMeta(*intentDecision)
+		}
 		if reasoningFallbackUsed {
 			// 标记这次响应是降档重试得来的，便于审计「为什么和上次不一样」。
 			resp["reasoning_fallback"] = true
@@ -602,21 +595,18 @@ func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKe
 		if out.UpstreamName != "" && out.UpstreamName != usedModel {
 			resp["upstream"] = out.UpstreamName
 		}
-		if requested != usedModel {
-			resp["requested"] = requested
-		}
-		if difficulty != nil {
-			resp["difficulty"] = map[string]any{
-				"score": difficulty.Score, "tier": difficulty.Tier, "reason": difficulty.Reason,
-			}
-		}
 	}
-	writeJSON(w, http.StatusOK, resp)
+	body, marshalErr := json.Marshal(resp)
+	if marshalErr != nil {
+		codec.Error(w, http.StatusInternalServerError, "server_error", marshalErr.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
 	// 写入缓存（仅非 auto 且已开启）。
 	if in.Model != relay.AutoModelName && s.options().CacheTTL > 0 {
-		if b, e := json.Marshal(resp); e == nil {
-			s.cache.set(cacheKey(in.Model, in.Raw), b, "application/json", s.options().CacheTTL)
-		}
+		s.cache.set(cacheK, body, "application/json; charset=utf-8", s.options().CacheTTL)
 	}
 	cost := computeCost(m, out.Usage.PromptTokens, out.Usage.CompletionTokens, 0)
 	s.mlimiter.record(m.ID, out.Usage.TotalTokens)
@@ -744,7 +734,7 @@ func (s *Server) runSpeech(w http.ResponseWriter, r *http.Request, key store.API
 			Capability: store.CapSpeech, Model: m.Name, ProviderName: safeName(usedProvider, firstProvider(ps)),
 			APIKeyName: key.Name, Status: 502, LatencyMS: time.Since(start).Milliseconds(), Error: err.Error(),
 		})
-		writeErr(w, http.StatusBadGateway, "upstream_error", err.Error())
+		writeUpstreamErr(w, err)
 		return
 	}
 	defer out.Body.Close()
@@ -820,7 +810,7 @@ func (s *Server) runTranscription(w http.ResponseWriter, r *http.Request, key st
 			Capability: store.CapTranscription, Model: m.Name, ProviderName: safeName(usedProvider, firstProvider(ps)),
 			APIKeyName: key.Name, Status: 502, LatencyMS: time.Since(start).Milliseconds(), Error: err.Error(),
 		})
-		writeErr(w, http.StatusBadGateway, "upstream_error", err.Error())
+		writeUpstreamErr(w, err)
 		return
 	}
 	if out.Raw == nil {
@@ -867,7 +857,7 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request, key st
 			Capability: store.CapEmbedding, Model: m.Name, ProviderName: safeName(usedProvider, firstProvider(ps)),
 			APIKeyName: key.Name, Status: 502, LatencyMS: time.Since(start).Milliseconds(), Error: err.Error(),
 		})
-		writeErr(w, http.StatusBadGateway, "upstream_error", err.Error())
+		writeUpstreamErr(w, err)
 		return
 	}
 	data := make([]map[string]any, 0, len(out.Vectors))
@@ -961,7 +951,7 @@ func (s *Server) runImage(w http.ResponseWriter, r *http.Request, key store.APIK
 			APIKeyName: key.Name, Status: 502, LatencyMS: time.Since(start).Milliseconds(),
 			Error: err.Error(), RequestBody: requestBody,
 		})
-		writeErr(w, http.StatusBadGateway, "upstream_error", err.Error())
+		writeUpstreamErr(w, err)
 		return
 	}
 	data := make([]map[string]any, 0, len(out.Items))
@@ -1087,7 +1077,7 @@ func (s *Server) runVideoCreate(w http.ResponseWriter, r *http.Request, key stor
 			Capability: store.CapVideo, Model: m.Name, ProviderName: firstProvider(ps).Name,
 			APIKeyName: key.Name, Status: 502, LatencyMS: time.Since(start).Milliseconds(), Error: err.Error(),
 		})
-		writeErr(w, http.StatusBadGateway, "upstream_error", err.Error())
+		writeUpstreamErr(w, err)
 		return
 	}
 	resp := s.taskResponse(task)
@@ -1395,6 +1385,17 @@ func relayMeta(model, requested string, p store.Provider, d *relay.Difficulty) m
 		out["difficulty"] = map[string]any{"score": d.Score, "tier": d.Tier, "reason": d.Reason}
 	}
 	return out
+}
+
+// intentMeta 把意图判定过程塞进调试台 meta，便于看清「为什么选中了这个模型」。
+func intentMeta(d relay.IntentDecision) map[string]any {
+	return map[string]any{
+		"model":        d.Model,
+		"rule":         d.Rule,
+		"reason":       d.Reason,
+		"judge_model":  d.JudgeModel,
+		"judge_tokens": d.JudgeUsage.TotalTokens,
+	}
 }
 
 func usageMap(u relay.Usage) map[string]any {

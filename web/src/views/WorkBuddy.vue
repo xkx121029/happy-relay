@@ -93,7 +93,7 @@ const stats = computed(() => {
     s.total++
     if (a.stage === 'active') s.active++
     else if (a.stage === 'trial') s.trial++
-    else if (a.stage === 'restricted') s.restricted++
+    else if (a.stage === 'restricted' || a.stage === 'autolock') s.restricted++
     if (a.proxy) s.proxied++
   }
   return s
@@ -103,6 +103,7 @@ const stageMeta: Record<string, { label: string; cls: string }> = {
   active: { label: '在池', cls: 'ok' },
   trial: { label: '观察期', cls: 'warn' },
   restricted: { label: '账号受限', cls: 'danger' },
+  autolock: { label: '风控锁定', cls: 'warn' },
   disabled: { label: '已停用', cls: '' },
   unauthorized: { label: '未授权', cls: 'warn' },
 }
@@ -459,14 +460,14 @@ function travelChip(a: WbAccountStage): { text: string; cls: string } | null {
   switch (a.travel_state) {
     case 'traveling': {
       const r = travelRemain(a)
-      return { text: r ? `🧳 在途 · 剩 ${r}` : '🧳 在途', cls: 'brand' }
+      return { text: r ? `在途 · 剩 ${r}` : '在途', cls: 'brand' }
     }
     case 'claimed':
-      return { text: `🐱 ${a.travel_last_msg || '归来'}`, cls: 'ok' }
+      return { text: `${a.travel_last_msg || '归来'}`, cls: 'ok' }
     case 'limit':
       return { text: '今日已领满', cls: 'warn' }
     case 'no_buddy':
-      return { text: '🐱 待领猫', cls: 'warn' }
+      return { text: '待领猫', cls: 'warn' }
     case 'error':
       return { text: '巡检异常', cls: 'danger' }
     default:
@@ -627,7 +628,7 @@ async function submitAdd() {
     <div class="row" style="justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 10px">
       <div>
         <h2 style="margin: 0">WorkBuddy 账号</h2>
-        <div class="muted" style="font-size: 12.5px; margin-top: 4px">
+        <div class="muted" style="font-size: 13px; margin-top: 4px">
           账号 {{ stats.total }} · 在池 <b>{{ stats.active }}</b> · 观察期 <b>{{ stats.trial }}</b> ·
           受限 <b :style="stats.restricted ? 'color: var(--danger)' : ''">{{ stats.restricted }}</b> ·
           走代理 {{ stats.proxied }}（其余直连）
@@ -644,7 +645,7 @@ async function submitAdd() {
     <div class="wb-layout">
       <!-- 左：账号列表 -->
       <div class="card wb-list">
-        <div v-if="!accounts.length && !loading" class="dim" style="font-size: 12.5px">
+        <div v-if="!accounts.length && !loading" class="dim" style="font-size: 13px">
           还没有 WorkBuddy 账号。点右上角「添加账号」上传凭据文件。
         </div>
         <button
@@ -666,6 +667,7 @@ async function submitAdd() {
             <span>·</span>
             <span>{{ a.realm === 'global' ? '国际' : '国内' }}</span>
             <span v-if="a.stage === 'trial' && a.trial_days_left > 0">· 剩 {{ a.trial_days_left }} 天</span>
+            <span v-if="a.stage === 'autolock' && a.auto_lock_until">· {{ rel(a.auto_lock_until) }}解禁</span>
           </div>
           <div class="row" style="gap: 5px; margin-top: 6px; flex-wrap: wrap">
             <span v-if="a.proxy" class="badge" :class="proxyScheme(a.proxy) === 'socks5' ? 'ok' : ''" :title="`出口代理：${a.proxy}`">
@@ -692,7 +694,7 @@ async function submitAdd() {
 
       <!-- 右：详情 -->
       <div class="wb-detail">
-        <div v-if="!detail" class="card dim" style="font-size: 12.5px">
+        <div v-if="!detail" class="card dim" style="font-size: 13px">
           {{ detailLoading ? '加载中…' : '从左侧选择一个账号' }}
         </div>
 
@@ -709,6 +711,9 @@ async function submitAdd() {
                     <template v-if="detail.account.stage === 'trial' && detail.account.trial_days_left > 0">
                       · 剩 {{ detail.account.trial_days_left }} 天
                     </template>
+                    <template v-if="detail.account.stage === 'autolock' && detail.account.auto_lock_until">
+                      · {{ rel(detail.account.auto_lock_until) }}解禁
+                    </template>
                   </span>
                   <span class="badge">{{ detail.upstream.realm === 'global' ? '国际版' : '国内版' }}</span>
                   <span v-if="detail.proxy.on" class="badge" :class="detail.proxy.scheme === 'socks5' ? 'ok' : ''">
@@ -716,7 +721,7 @@ async function submitAdd() {
                   </span>
                   <span v-else class="badge">直连</span>
                 </div>
-                <div class="muted" style="font-size: 12px; margin-top: 5px">
+                <div class="muted" style="font-size: 13px; margin-top: 5px">
                   渠道 <span class="mono">{{ detail.upstream.name }}</span> ·
                   {{ detail.upstream.add_method }} ·
                   今日调用 {{ detail.stats.calls_today }} · 今日活动 {{ detail.stats.activity_today }}
@@ -734,12 +739,12 @@ async function submitAdd() {
                   立即验证
                 </button>
                 <button
-                  v-if="detail.account.stage === 'restricted'"
+                  v-if="detail.account.stage === 'restricted' || detail.account.stage === 'autolock'"
                   class="btn btn-sm btn-ghost"
                   :disabled="busy"
                   @click="doClearRestricted"
                 >
-                  清除受限
+                  {{ detail.account.stage === 'autolock' ? '提前解禁' : '清除受限' }}
                 </button>
                 <button class="btn btn-sm btn-ghost" :disabled="busy" @click="toggleEnabled">
                   {{ detail.account.enabled ? '停用' : '启用' }}
@@ -781,7 +786,7 @@ async function submitAdd() {
               <span>保活消息</span>
               <span>
                 <span class="badge" :class="detail.heartbeat.on ? 'ok' : 'warn'">{{ detail.heartbeat.on ? '已开启' : '已关闭' }}</span>
-                <span class="muted" style="font-size: 12px; margin-left: 8px">
+                <span class="muted" style="font-size: 13px; margin-left: 8px">
                   成功 {{ detail.heartbeat.ok }} · 连败 {{ detail.heartbeat.fail }} ·
                   {{ detail.heartbeat.next ? `下次 ${rel(detail.heartbeat.next)}` : '未排期' }}
                 </span>
@@ -789,7 +794,7 @@ async function submitAdd() {
               <span>昵称</span>
               <span>
                 {{ detail.rename.current || '—' }}
-                <span v-if="detail.rename.prev" class="dim" style="font-size: 12px">（原 {{ detail.rename.prev }}）</span>
+                <span v-if="detail.rename.prev" class="dim" style="font-size: 13px">（原 {{ detail.rename.prev }}）</span>
                 <span v-if="detail.rename.auto" class="badge" style="margin-left: 6px">系统生成</span>
                 <span v-if="detail.rename.next" class="badge warn" style="margin-left: 6px">
                   {{ rel(detail.rename.next) }}自动改
@@ -805,7 +810,7 @@ async function submitAdd() {
               <div class="progress" style="height: 6px; border-radius: 3px">
                 <i :style="{ width: `${Math.min(100, Math.max(0, detail.account.trial_progress * 100)).toFixed(1)}%` }" />
               </div>
-              <div class="dim" style="font-size: 11.5px; margin-top: 5px">
+              <div class="dim" style="font-size: 11px; margin-top: 5px">
                 观察期第 {{ detail.account.trial_total_days - detail.account.trial_days_left }}/{{
                   detail.account.trial_total_days
                 }}
@@ -865,7 +870,7 @@ async function submitAdd() {
                     :title="detail.account.travel_state === 'traveling' ? '猫猫在途，回不来也派不出' : '立即派出猫猫（若上趟已到达会先领奖励）'"
                     @click="travelAction('depart')"
                   >
-                    {{ travelBusy === 'depart' ? '派出中…' : '🧳 立即派出' }}
+                    {{ travelBusy === 'depart' ? '派出中…' : '立即派出' }}
                   </button>
                   <button
                     class="btn sm"
@@ -873,7 +878,7 @@ async function submitAdd() {
                     title="领取已到达的奖励（没回来会提示）"
                     @click="travelAction('claim')"
                   >
-                    {{ travelBusy === 'claim' ? '领取中…' : '🐱 领取' }}
+                    {{ travelBusy === 'claim' ? '领取中…' : '领取' }}
                   </button>
                 </span>
               </span>
@@ -887,7 +892,7 @@ async function submitAdd() {
                 </template>
                 <template v-else>
                   <template v-if="detail.account.growth_buddy_name">
-                    <span class="badge ok">🐱 {{ detail.account.growth_buddy_name }}</span>
+                    <span class="badge ok">{{ detail.account.growth_buddy_name }}</span>
                     <span class="dim" style="margin-left: 6px">
                       {{ detail.account.growth_buddy_rarity }} 级 · 已领 {{ detail.account.growth_claimed }} 个任务奖励
                       <template v-if="detail.account.growth_last_msg">· {{ detail.account.growth_last_msg }}</template>
@@ -900,7 +905,7 @@ async function submitAdd() {
                   </template>
                   <span style="margin-left: 10px">
                     <button class="btn sm" :disabled="growthBusy" title="领取全部已完成未领取的成长任务奖励" @click="growthClaim">
-                      {{ growthBusy ? '领取中…' : '🧧 领任务奖励' }}
+                      {{ growthBusy ? '领取中…' : '领任务奖励' }}
                     </button>
                   </span>
                 </template>
@@ -936,7 +941,7 @@ async function submitAdd() {
               </button>
             </div>
 
-            <div v-if="!activities.length" class="dim" style="font-size: 12.5px">
+            <div v-if="!activities.length" class="dim" style="font-size: 13px">
               还没有记录。发一条保活消息之后这里会出现「问了什么、回了什么」。
             </div>
 
@@ -945,7 +950,7 @@ async function submitAdd() {
                 <div class="wb-act-head">
                   <span class="badge" :class="kindOf(a.kind).cls">{{ kindOf(a.kind).label }}</span>
                   <span class="badge" :class="a.ok ? 'ok' : 'danger'">{{ a.ok ? '成功' : '失败' }}</span>
-                  <span class="dim" style="font-size: 11.5px">{{ absTime(a.at) }}</span>
+                  <span class="dim" style="font-size: 11px">{{ absTime(a.at) }}</span>
                   <span v-if="a.model" class="dim mono" style="font-size: 11px">{{ a.model }}</span>
                   <span v-if="a.latency_ms" class="dim" style="font-size: 11px">{{ a.latency_ms }}ms</span>
                 </div>
@@ -983,7 +988,7 @@ async function submitAdd() {
                   >
                     {{ detail.proxy.mode === 'direct' ? '✓ 强制直连中' : '设为强制直连' }}
                   </button>
-                  <span class="dim" style="font-size: 11.5px">
+                  <span class="dim" style="font-size: 11px">
                     {{
                       detail.proxy.mode === 'direct'
                         ? '此渠道永远不会被自动分配出口代理，所有请求走服务器本机 IP'
@@ -1009,13 +1014,13 @@ async function submitAdd() {
             <div v-if="probe" class="card" style="padding: 10px 12px; margin-top: 10px">
               <div class="row" style="gap: 8px; flex-wrap: wrap">
                 <span class="badge" :class="probe.ok ? 'ok' : 'danger'">{{ probe.ok ? '链路通' : '不通' }}</span>
-                <span class="muted" style="font-size: 12px">
+                <span class="muted" style="font-size: 13px">
                   经 {{ probe.via === 'direct' ? '直连' : probe.via }} ·
                   HTTP {{ probe.status || '—' }} · {{ probe.latency_ms }}ms
                 </span>
-                <span v-if="probe.egress_ip" class="mono" style="font-size: 12px">出口 IP {{ probe.egress_ip }}</span>
+                <span v-if="probe.egress_ip" class="mono" style="font-size: 13px">出口 IP {{ probe.egress_ip }}</span>
               </div>
-              <div v-if="probe.error" style="color: var(--danger); font-size: 12px; margin-top: 6px">
+              <div v-if="probe.error" style="color: var(--danger); font-size: 13px; margin-top: 6px">
                 {{ probe.error }}
               </div>
             </div>
@@ -1040,7 +1045,7 @@ async function submitAdd() {
               >
                 {{ proxyInput.trim() ? '保存代理' : '改为直连' }}
               </button>
-              <span class="dim" style="font-size: 11.5px">口令不会回显，留空保存不改动现有代理</span>
+              <span class="dim" style="font-size: 11px">口令不会回显，留空保存不改动现有代理</span>
             </div>
           </div>
 
@@ -1075,7 +1080,7 @@ async function submitAdd() {
                 <button class="btn btn-sm btn-primary" :disabled="poolBusy || !poolInput.trim()" @click="addPool">
                   加入池子
                 </button>
-                <span v-if="poolMsg" class="dim" style="font-size: 12px">{{ poolMsg }}</span>
+                <span v-if="poolMsg" class="dim" style="font-size: 13px">{{ poolMsg }}</span>
               </div>
             </div>
 
@@ -1094,7 +1099,7 @@ async function submitAdd() {
                   <tr v-for="e in pool" :key="e.id">
                     <td>
                       <div class="mono">{{ e.spec }}</div>
-                      <div v-if="e.label" class="dim" style="font-size: 11.5px">{{ e.label }}</div>
+                      <div v-if="e.label" class="dim" style="font-size: 11px">{{ e.label }}</div>
                     </td>
                     <td>
                       <span v-if="!e.enabled" class="badge">已停用</span>
@@ -1105,7 +1110,7 @@ async function submitAdd() {
                       <span v-else class="badge ok">可用</span>
                     </td>
                     <td class="mono">{{ e.assigned }}</td>
-                    <td class="dim" style="font-size: 12px">
+                    <td class="dim" style="font-size: 13px">
                       <template v-if="e.last_check_at">{{ e.last_check_at.slice(5, 16).replace('T', ' ') }}</template>
                       <span v-else>未探测</span>
                     </td>
@@ -1126,12 +1131,12 @@ async function submitAdd() {
           <!-- 模型 -->
           <div v-if="tab === 'models'" class="card">
             <div class="row" style="justify-content: space-between; margin-bottom: 10px">
-              <div class="muted" style="font-size: 12.5px">
+              <div class="muted" style="font-size: 13px">
                 从该账号官方目录导入的模型。启停只影响「该上游模型是否参与路由」，不改动对外模型。
               </div>
               <router-link to="/catalog" class="btn btn-sm btn-ghost">去模型库</router-link>
             </div>
-            <div v-if="!detail.models.length" class="dim" style="font-size: 12.5px">
+            <div v-if="!detail.models.length" class="dim" style="font-size: 13px">
               这个账号还没有模型记录。导入凭据时会自动拉取官方目录。
             </div>
             <table v-else class="table">
@@ -1146,7 +1151,7 @@ async function submitAdd() {
               </thead>
               <tbody>
                 <tr v-for="m in detail.models" :key="m.id">
-                  <td class="mono" style="font-size: 12px">{{ m.model_id }}</td>
+                  <td class="mono" style="font-size: 13px">{{ m.model_id }}</td>
                   <td><span class="badge">{{ m.capability }}</span></td>
                   <td class="dim">{{ m.context_length ? `${Math.round(m.context_length / 1000)}K` : '—' }}</td>
                   <td>
@@ -1160,7 +1165,7 @@ async function submitAdd() {
                       </span>
                     </button>
                   </td>
-                  <td class="muted clamp-1" style="max-width: 260px; font-size: 12px">{{ m.remark || '—' }}</td>
+                  <td class="muted clamp-1" style="max-width: 260px; font-size: 13px">{{ m.remark || '—' }}</td>
                 </tr>
               </tbody>
             </table>
@@ -1183,7 +1188,7 @@ async function submitAdd() {
             选择文件
             <input type="file" accept=".json,application/json" multiple style="display: none" @change="onAddFiles" />
           </label>
-          <span class="muted" style="font-size: 12.5px">
+          <span class="muted" style="font-size: 13px">
             {{ addItems.length ? `已选 ${addItems.length} 个` : '支持多选' }}
           </span>
           <button v-if="addItems.length && !addBusy" class="btn btn-sm btn-ghost" @click="addItems = []">清空</button>
@@ -1197,17 +1202,17 @@ async function submitAdd() {
         <div v-for="it in addItems" :key="it.key" class="wb-add-row">
           <div style="min-width: 0; flex: 1">
             <div class="row" style="gap: 6px; flex-wrap: wrap">
-              <b class="clamp-1" style="font-size: 12.5px; max-width: 240px">{{ it.file }}</b>
+              <b class="clamp-1" style="font-size: 13px; max-width: 240px">{{ it.file }}</b>
               <span class="badge" :class="it.state === 'ok' ? 'ok' : it.state === 'fail' ? 'danger' : ''">
                 {{ it.state === 'ok' ? (it.result?.created ? '已创建' : '已更新') : it.state === 'fail' ? '失败' : '待导入' }}
               </span>
               <span v-if="it.result?.schedule" class="badge">{{ it.result.schedule.rename_in_min }} 分钟后改名</span>
             </div>
-            <div class="muted" style="font-size: 11.5px; margin-top: 3px">{{ it.account }}</div>
+            <div class="muted" style="font-size: 11px; margin-top: 3px">{{ it.account }}</div>
             <div v-if="it.result?.schedule" class="dim" style="font-size: 11px; margin-top: 2px">
               错峰：{{ it.result.schedule.active_in_min }} 分钟后首次活跃 · 观察期约 {{ it.result.schedule.trial_in_hour }} 小时
             </div>
-            <div v-if="it.error" style="color: var(--danger); font-size: 11.5px; margin-top: 3px">{{ it.error }}</div>
+            <div v-if="it.error" style="color: var(--danger); font-size: 11px; margin-top: 3px">{{ it.error }}</div>
           </div>
           <button v-if="!addBusy && !addDone" class="btn btn-sm btn-ghost" @click="addItems = addItems.filter((x) => x.key !== it.key)">
             移除
@@ -1215,7 +1220,7 @@ async function submitAdd() {
         </div>
       </div>
 
-      <div v-if="addErr" class="card" style="padding: 10px 12px; color: var(--danger); font-size: 12.5px">
+      <div v-if="addErr" class="card" style="padding: 10px 12px; color: var(--danger); font-size: 13px">
         {{ addErr }}
       </div>
 
@@ -1271,11 +1276,11 @@ async function submitAdd() {
   font: inherit;
 }
 .wb-item:hover {
-  background: rgba(127, 127, 127, 0.08);
+  background: var(--fill-quiet);
 }
 .wb-item.on {
-  border-color: rgba(127, 127, 127, 0.28);
-  background: rgba(127, 127, 127, 0.1);
+  border-color: var(--line-strong);
+  background: var(--fill-quiet);
 }
 .wb-detail {
   display: flex;
@@ -1284,7 +1289,7 @@ async function submitAdd() {
   min-width: 0;
 }
 .wb-h {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   opacity: 0.7;
   margin: 14px 0 8px;
@@ -1293,7 +1298,7 @@ async function submitAdd() {
   display: grid;
   grid-template-columns: 96px minmax(0, 1fr);
   gap: 7px 12px;
-  font-size: 12.5px;
+  font-size: 13px;
   align-items: baseline;
 }
 .wb-kv > span:nth-child(odd) {
@@ -1302,7 +1307,7 @@ async function submitAdd() {
 /* 值里的 code 用「行内代码」形态：不要边框和整宽底色，
    否则一眼看过去像一排禁用的输入框，容易误以为可以编辑。 */
 .wb-kv code {
-  background: rgba(127, 127, 127, 0.1);
+  background: var(--fill-quiet);
   border: 0;
   border-radius: 5px;
   padding: 1px 6px;
@@ -1321,7 +1326,7 @@ async function submitAdd() {
 }
 .wb-act {
   padding: 8px 10px;
-  border: 1px solid rgba(127, 127, 127, 0.16);
+  border: 1px solid var(--line);
   border-radius: 8px;
 }
 .wb-act-head {
@@ -1333,7 +1338,7 @@ async function submitAdd() {
 .wb-act-q,
 .wb-act-a,
 .wb-act-e {
-  font-size: 12px;
+  font-size: 13px;
   margin-top: 5px;
   line-height: 1.5;
 }
@@ -1358,12 +1363,12 @@ async function submitAdd() {
   align-items: flex-start;
   gap: 10px;
   padding: 9px 11px;
-  border: 1px solid rgba(127, 127, 127, 0.18);
+  border: 1px solid var(--line);
   border-radius: 9px;
 }
 .chip.on {
-  background: rgba(127, 127, 127, 0.16);
-  border-color: rgba(127, 127, 127, 0.35);
+  background: var(--line);
+  border-color: var(--line-strong);
 }
 
 /* 全局 .tab 是按普通元素写的，这里用 <button> 做可访问的标签页，

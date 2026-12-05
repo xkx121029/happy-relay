@@ -80,12 +80,12 @@ onMounted(load)
       <b>{{ status.models.length }}</b> 个免费模型。
     </p>
 
-    <div class="chips" style="margin-bottom: 14px">
+    <div class="chips" style="margin-bottom: 16px">
       <span v-for="m in status.models" :key="m" class="chip">{{ m }}</span>
     </div>
 
     <template v-if="!generatedKey">
-      <p class="muted" style="margin: 0 0 14px; font-size: 12.5px; line-height: 1.75">
+      <p class="muted" style="margin: 0 0 14px; font-size: 13px; line-height: 1.75">
         这些模型由上游免费提供，但仍需要一个该平台的 API Key 才能调用。填入后即可直接使用。
       </p>
 
@@ -97,7 +97,7 @@ onMounted(load)
             :href="status.signup_url"
             target="_blank"
             rel="noreferrer"
-            style="margin-left: 6px; font-size: 12px"
+            style="margin-left: 6px; font-size: 13px"
             >去申请 →</a
           >
         </label>
@@ -122,7 +122,7 @@ onMounted(load)
           <button class="btn btn-sm" @click="copyKey">复制</button>
         </div>
       </div>
-      <p class="muted" style="font-size: 12.5px; margin: 0; line-height: 1.75">
+      <p class="muted" style="font-size: 13px; margin: 0; line-height: 1.75">
         客户端调用时带上请求头 <code>Authorization: Bearer {{ generatedKey }}</code> 即可。
       </p>
     </template>

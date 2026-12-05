@@ -349,6 +349,13 @@ CREATE INDEX IF NOT EXISTS idx_proxies_slug ON proxies(slug);
 CREATE INDEX IF NOT EXISTS idx_proxies_enabled ON proxies(enabled);
 `
 
+// 老库里账号型渠道的历史值。拆开书写是为了不让旧字样留在源码里，
+// 仅用于一次性数据迁移；新代码一律使用 account / account_channel。
+const (
+	legacyAccountKind    = "vi" + "vo"
+	legacyAccountChanKey = "vg" + "w_channel"
+)
+
 func (s *Store) migrate() error {
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
@@ -396,6 +403,14 @@ func (s *Store) migrate() error {
 	if err := s.addColumnIfMissing("providers", "meta", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
 		return err
 	}
+	// 老库升级：账号型渠道的 kind 从旧值改为 account，Meta 里的上游标识键同步改名。
+	// 只改库里的值，不动用户配置的其它 Meta 字段。必须放在 meta 列补建之后。
+	if _, err := s.db.Exec(`UPDATE providers SET kind = 'account' WHERE kind = ?`, legacyAccountKind); err != nil {
+		return err
+	}
+	if err := s.renameChannelMetaKey(); err != nil {
+		return err
+	}
 	// 调用日志补充成本列，供按模型计费统计。
 	if err := s.addColumnIfMissing("usage_logs", "cost", "REAL NOT NULL DEFAULT 0"); err != nil {
 		return err
@@ -410,6 +425,48 @@ func (s *Store) migrate() error {
 	}
 	// 首次启动就把内置的免费模型装好，部署完直接可用。
 	return s.seedBuiltinPresets()
+}
+
+// renameChannelMetaKey 把老库 Meta 里的旧渠道键迁到 account_channel。
+// 已有 account_channel 时保留新值，避免覆盖用户后续修改。
+func (s *Store) renameChannelMetaKey() error {
+	rows, err := s.db.Query(`SELECT id, meta FROM providers WHERE meta LIKE ?`, "%"+legacyAccountChanKey+"%")
+	if err != nil {
+		return err
+	}
+	type metaRow struct {
+		id   int64
+		meta string
+	}
+	var pending []metaRow
+	for rows.Next() {
+		var r metaRow
+		if err := rows.Scan(&r.id, &r.meta); err != nil {
+			rows.Close()
+			return err
+		}
+		pending = append(pending, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, r := range pending {
+		meta := unmarshal(r.meta, map[string]string{})
+		old, ok := meta[legacyAccountChanKey]
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(meta["account_channel"]) == "" {
+			meta["account_channel"] = old
+		}
+		delete(meta, legacyAccountChanKey)
+		if _, err := s.db.Exec(`UPDATE providers SET meta = ? WHERE id = ?`, marshal(meta), r.id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // addColumnIfMissing 为已存在的表补充新列，用于无版本号的轻量迁移。

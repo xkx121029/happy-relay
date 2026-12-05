@@ -4,7 +4,7 @@ import Modal from '../components/Modal.vue'
 import VendorLogo from '../components/VendorLogo.vue'
 import { api, type UsageLog } from '../api'
 import { confirmDialog, state, toast } from '../store'
-import { capLabel, fmtTime, fmtNumber, prettyJSON, renderMarkdown } from '../utils'
+import { capLabel, fmtTime, fmtDate, fmtClock, fmtNumber, prettyJSON, renderMarkdown } from '../utils'
 
 const list = ref<UsageLog[]>([])
 const loading = ref(true)
@@ -323,7 +323,7 @@ async function openDetail(l: UsageLog) {
     </div>
 
     <div v-if="runtime" class="card log-policy">
-      <span class="muted" style="font-size: 12.5px">保存策略</span>
+      <span class="muted" style="font-size: 13px">保存策略</span>
       <span class="badge" :class="runtime.log_body ? 'ok' : 'danger'">
         {{ runtime.log_body ? '记录完整输入输出' : '隐私模式：不记录正文' }}
       </span>
@@ -354,11 +354,11 @@ async function openDetail(l: UsageLog) {
         @keydown.enter="load"
       />
       <button class="btn btn-sm" @click="load">查询</button>
-      <span v-if="list.length" class="muted" style="font-size: 12px">共 {{ list.length }} 条</span>
+      <span v-if="list.length" class="muted" style="font-size: 13px">共 {{ list.length }} 条</span>
     </div>
 
     <div v-if="blockedKeys.length" class="row" style="gap: 6px; margin-top: 8px; flex-wrap: wrap">
-      <span class="muted" style="font-size: 12px">已屏蔽密钥（点击解除）：</span>
+      <span class="muted" style="font-size: 13px">已屏蔽密钥（点击解除）：</span>
       <span
         v-for="k in blockedKeys"
         :key="k"
@@ -386,33 +386,33 @@ async function openDetail(l: UsageLog) {
         <thead>
           <tr>
             <th>时间</th>
-            <th>能力</th>
+            <th class="hide-sm">能力</th>
             <th>模型</th>
-            <th>渠道 / 上游</th>
-            <th>调用方</th>
+            <th class="hide-sm">渠道 / 上游</th>
+            <th class="hide-sm">调用方</th>
             <th>状态</th>
-            <th class="num">耗时</th>
-            <th class="num">Token（入/出）</th>
+            <th class="num hide-sm">耗时</th>
+            <th class="num hide-sm">Token（入/出）</th>
             <th style="text-align: right">详情</th>
           </tr>
         </thead>
         <tbody>
           <tr v-for="l in list" :key="l.id">
-            <td class="nowrap muted">{{ fmtTime(l.created_at) }}</td>
-            <td><span class="badge brand">{{ capLabel(l.capability) }}</span></td>
+            <td class="nowrap muted" :title="fmtTime(l.created_at)"><span class="hide-xs">{{ fmtDate(l.created_at) }} </span>{{ fmtClock(l.created_at) }}</td>
+            <td class="hide-sm"><span class="badge brand">{{ capLabel(l.capability) }}</span></td>
             <td>
               <div class="row" style="gap: 7px; align-items: center; flex-wrap: nowrap">
                 <VendorLogo :name="l.model" :provider="l.provider_name" size="xs" />
                 <span class="mono clamp-1">{{ l.model }}</span>
               </div>
             </td>
-            <td class="dim clamp-1">
+            <td class="dim clamp-1 hide-sm">
               <div>{{ l.provider_name || '—' }}</div>
-              <div v-if="l.upstream_name" class="muted" style="font-size: 11.5px; margin-top: 1px">
+              <div v-if="l.upstream_name" class="muted" style="font-size: 11px; margin-top: 1px">
                 <span class="mono">{{ l.upstream_name }}</span>
               </div>
             </td>
-            <td class="dim">
+            <td class="dim hide-sm">
               <div class="row" style="gap: 5px; align-items: center; flex-wrap: nowrap">
                 <span class="clamp-1" :title="l.api_key_name">{{ l.api_key_name || '—' }}</span>
                 <button
@@ -428,10 +428,10 @@ async function openDetail(l: UsageLog) {
             </td>
             <td>
               <span class="badge" :class="ok(l) ? 'ok' : 'danger'">{{ ok(l) ? '成功' : '失败' }}</span>
-              <span v-if="l.stream" class="badge" style="margin-left: 4px">流式</span>
+              <span v-if="l.stream" class="badge hide-xs" style="margin-left: 4px">流式</span>
             </td>
-            <td class="num muted nowrap">{{ l.latency_ms }} ms</td>
-            <td class="num nowrap">
+            <td class="num muted nowrap hide-sm">{{ l.latency_ms }} ms</td>
+            <td class="num nowrap hide-sm">
               <div>
                 <span>{{ fmtNumber(l.prompt_tokens) }}</span>
                 <span class="muted"> / </span>
@@ -462,7 +462,7 @@ async function openDetail(l: UsageLog) {
         <button class="btn btn-sm" :disabled="loadingMore" @click="loadMore">
           {{ loadingMore ? '加载中…' : '加载更早日志' }}
         </button>
-        <span class="muted" style="font-size: 12px; margin-left: 8px">已显示 {{ list.length }} 条</span>
+        <span class="muted" style="font-size: 13px; margin-left: 8px">已显示 {{ list.length }} 条</span>
       </div>
     </div>
 
@@ -521,11 +521,11 @@ async function openDetail(l: UsageLog) {
       <div class="field">
         <div class="row" style="justify-content: space-between; margin-bottom: 8px">
           <div class="field-label" style="margin: 0">
-            🤖 AI 诊断
-            <span v-if="diagCached && diagText" class="muted" style="font-size: 11.5px; margin-left: 6px">缓存结果</span>
+            AI 诊断
+            <span v-if="diagCached && diagText" class="muted" style="font-size: 11px; margin-left: 6px">缓存结果</span>
           </div>
           <button class="btn btn-sm btn-ghost" :disabled="diagBusy" @click="diagnose(true)">
-            {{ diagBusy ? '主模型分析中…' : diagText ? '↻ 重新诊断' : '🤖 AI 诊断' }}
+            {{ diagBusy ? '主模型分析中…' : diagText ? '重新诊断' : 'AI 诊断' }}
           </button>
         </div>
         <div v-if="diagBusy && !diagText" class="muted" style="font-size: 13px; padding: 10px 0">

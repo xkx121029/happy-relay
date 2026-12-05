@@ -52,6 +52,16 @@ func doJSON(ctx context.Context, up Upstream, method, url string, headers map[st
 	return doRaw(ctx, up, method, url, contentType, headers, buf)
 }
 
+// RenderHeaderValue 把渠道自定义请求头里的 {{key}} 占位替换成该渠道当前的密钥。
+// 逆向类的上游（小浣熊、MiniMax Agent 等）令牌要放在 Authorization 里，
+// 写死会让「轮换密钥」失效，所以头值支持引用密钥本身。
+func RenderHeaderValue(v, apiKey string) string {
+	if !strings.Contains(v, "{{key}}") {
+		return v
+	}
+	return strings.ReplaceAll(v, "{{key}}", apiKey)
+}
+
 // doRaw 发送一次原始字节请求，用于 multipart/form-data 等非 JSON 场景。
 // contentType 为空时不显式设置，交由上游按默认处理。
 func doRaw(ctx context.Context, up Upstream, method, url, contentType string, headers map[string]string, body []byte) (*http.Response, error) {
@@ -68,7 +78,7 @@ func doRaw(ctx context.Context, up Upstream, method, url, contentType string, he
 	}
 	req.Header.Set("Accept", "*/*")
 	for k, v := range up.Headers {
-		req.Header.Set(k, v)
+		req.Header.Set(k, RenderHeaderValue(v, up.APIKey))
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)

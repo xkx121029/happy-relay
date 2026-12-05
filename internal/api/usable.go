@@ -4,6 +4,7 @@ import (
 	"sync"
 	"time"
 
+	"happy-relay/internal/relay"
 	"happy-relay/internal/store"
 )
 
@@ -45,7 +46,7 @@ func (s *Server) usableSnapshot() (map[int64]bool, []store.Provider, error) {
 
 // providerUsable 判定渠道当前是否可能调通：
 //   - 已停用 → 不可用；
-//   - workbuddy 渠道已完成网页 CLI 授权（Meta 里有令牌）→ 可用（无需 APIKeys）；
+//   - 令牌型渠道（workbuddy / autoclaw）已完成授权（Meta 里有令牌）→ 可用（无需 APIKeys）；
 //   - 配了密钥 → 可用；
 //   - 没密钥 → 只有最近一次连通巡检通过才算可用（自建免密钥服务，
 //     如 LM Studio / Ollama）。从未巡检通过且没密钥的内置渠道不可用。
@@ -53,8 +54,23 @@ func providerUsable(p store.Provider, lastHealthOK bool) bool {
 	if !p.Enabled {
 		return false
 	}
-	if p.Kind == store.KindWorkBuddy && p.Meta["access_token"] != "" {
-		return true
+	switch p.Kind {
+	case store.KindWorkBuddy:
+		if p.Meta["access_token"] != "" {
+			return true
+		}
+	case store.KindAutoClaw:
+		// 账号渠道的令牌只存在 Meta，没有 APIKeys；
+		// 访问令牌或刷新令牌任一在，就说明授权过，可交给适配器去续期。
+		if p.Meta[relay.MetaACAccessToken] != "" || p.Meta[relay.MetaACRefreshToken] != "" {
+			return true
+		}
+	case store.KindAccount:
+		// 账号类 11 家渠道同理：凭据展开后只存在 Meta，APIKeys 被清空。
+		// 不看这里的话，粘完凭据渠道仍显示「不可用」，模型也被过滤掉。
+		if relay.AccountStateOf(p).LoggedIn {
+			return true
+		}
 	}
 	return len(p.APIKeys) > 0 || lastHealthOK
 }

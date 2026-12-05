@@ -15,9 +15,18 @@ import (
 type AnthropicAdapter struct{}
 
 // anthropicHeaders 使用 x-api-key 鉴权，并固定协议版本。
+//
+// 例外：部分 Anthropic 兼容上游（如 MiniMax Agent）用 Authorization: Bearer 鉴权，
+// 由渠道自定义请求头提供。此时不再塞 x-api-key，避免上游同时看到两套凭据而拒绝。
 func anthropicHeaders(up Upstream) map[string]string {
 	h := map[string]string{"anthropic-version": "2023-06-01"}
 	if up.APIKey == "" {
+		return h
+	}
+	if _, ok := up.Headers["Authorization"]; ok {
+		return h
+	}
+	if _, ok := up.Headers["x-api-key"]; ok {
 		return h
 	}
 	h["x-api-key"] = up.APIKey

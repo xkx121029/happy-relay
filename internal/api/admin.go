@@ -38,6 +38,8 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 			{"value": store.KindAnthropic, "label": "Anthropic Claude", "hint": "官方 Messages 协议，密钥走 x-api-key"},
 			{"value": store.KindTemplate, "label": "自定义模板", "hint": "手填请求体模板与响应字段路径，可接任意 HTTP 上游"},
 			{"value": store.KindWorkBuddy, "label": "WorkBuddy 官方", "hint": "网页 CLI 授权直连官方（copilot.tencent.com / workbuddy.ai）：创建后点「官方授权」登录，自动拿令牌、拉模型、注释与倍率"},
+			{"value": store.KindAutoClaw, "label": "智谱 AutoGLM", "hint": "手机号 + 短信验证码登录 AutoGLM 客户端，自动拿令牌并代管续期，直连其反代端点"},
+			{"value": store.KindAccount, "label": "账号类上游", "hint": "账号类办公客户端内置的 12 家上游（Dumate / 小浣熊 / MiniMax / 华为云 / Qoder …），按 account_channel 选择具体渠道"},
 		},
 		"capabilities": []map[string]any{
 			{"value": store.CapChat, "label": "文本对话", "endpoint": "POST /v1/chat/completions"},
@@ -54,6 +56,9 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		},
 		"video_presets": videoPresets(),
 		"model_presets": store.ModelPresets(),
+		// provider_presets 是「上游平台模板」：一键把逆向/聚合类上游的
+		// 入口地址与必需请求头填进新建渠道表单（来源见 store/presets.go）。
+		"provider_presets": store.ProviderPresets(),
 		"settings":      settings,
 		// runtime 暴露当前生效的运行参数与默认值，供设置页展示「留空即用默认」。
 		"runtime": map[string]any{
@@ -102,6 +107,9 @@ func (s *Server) handleProviderSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := body.Provider
+	// 账号类上游的凭据经常是多字段（AK/SK、AppKey/AppSecret、COSY 密钥 + 机器码…），
+	// 面板只有一个「凭据」输入框，允许直接粘贴 JSON，这里拆进 Meta 供渠道实现读取。
+	expandAccountCredential(&p)
 	if id := pathID(r); id > 0 {
 		p.ID = id
 	}
@@ -170,6 +178,9 @@ type probeTarget struct {
 	URL           string
 	Key           string
 	NoVersionPath bool
+	// Provider 非空时表示这是「库里已有渠道」的探测，
+	// 需要走渠道级探测（令牌存在 Meta 里的渠道如 WorkBuddy / AutoGLM 依赖它）。
+	Provider *store.Provider
 }
 
 // probeTargets 把探测请求解析成一组待探测目标。
@@ -178,6 +189,7 @@ func (s *Server) probeTargets(req probeRequest) ([]probeTarget, error) {
 	kind := req.Kind
 	noVersionPath := req.NoVersionPath
 	var urls []string
+	var provider *store.Provider
 	key := strings.TrimSpace(req.APIKey)
 	if req.ID > 0 {
 		p, err := s.st.GetProvider(req.ID)
@@ -192,6 +204,9 @@ func (s *Server) probeTargets(req probeRequest) ([]probeTarget, error) {
 		if key == "" && len(p.APIKeys) > 0 {
 			key = p.APIKeys[0]
 		}
+		// 保留渠道对象：AutoGLM / WorkBuddy 这类令牌在 Meta 里的渠道，
+		// 只有渠道级探测才能拿到令牌。
+		provider = &p
 	}
 	if len(urls) == 0 && req.BaseURL != "" {
 		urls = []string{req.BaseURL}
@@ -206,7 +221,7 @@ func (s *Server) probeTargets(req probeRequest) ([]probeTarget, error) {
 	}
 	out := make([]probeTarget, 0, len(urls))
 	for _, u := range urls {
-		out = append(out, probeTarget{Kind: kind, URL: u, Key: key, NoVersionPath: noVersionPath})
+		out = append(out, probeTarget{Kind: kind, URL: u, Key: key, NoVersionPath: noVersionPath, Provider: provider})
 	}
 	return out, nil
 }
@@ -217,6 +232,10 @@ func (s *Server) runProbes(r *http.Request, targets []probeTarget) []probeResult
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	for _, t := range targets {
+		if t.Provider != nil {
+			results = append(results, s.probeProviderUpstream(ctx, *t.Provider, t.URL, t.Key))
+			continue
+		}
 		results = append(results, probeUpstream(ctx, probeClient, t.Kind, t.URL, t.Key, t.NoVersionPath))
 	}
 	return results
@@ -1310,3 +1329,46 @@ func videoPresets() []map[string]any {
 
 // errUnsupportedKind 用于提示渠道类型配置不当。
 var errUnsupportedKind = errors.New("该渠道类型不支持所选能力，请改用「自定义模板」渠道")
+
+
+// expandAccountCredential 把 kind=account 渠道里形如 {"ak":"…","sk":"…"} 的凭据
+// 展开成 Meta 字段；单值凭据保持原样（当 token 用）。
+func expandAccountCredential(p *store.Provider) {
+	if p.Kind != store.KindAccount || len(p.APIKeys) != 1 {
+		return
+	}
+	raw := strings.TrimSpace(p.APIKeys[0])
+	if !strings.HasPrefix(raw, "{") {
+		return
+	}
+	var fields map[string]any
+	if err := json.Unmarshal([]byte(raw), &fields); err != nil {
+		return
+	}
+	if p.Meta == nil {
+		p.Meta = map[string]string{}
+	}
+	// 键名与 relay.accountFromProvider 的读取约定一致。
+	aliases := map[string]string{
+		"token": "access_token", "access_token": "access_token",
+		"refresh_token": "refresh_token", "cookie": "cookie",
+		"ak": "ak", "sk": "sk", "st": "st", "pid": "pid", "project_id": "pid",
+		"app_key": "app_key", "appkey": "app_key", "app_secret": "app_secret", "appsecret": "app_secret",
+		"gateway": "gateway", "client_id": "client_id", "cid": "client_id", "jwk": "jwk",
+		"org_code": "org_code", "orgcode": "org_code",
+		"machine_id": "machine_id", "machineid": "machine_id",
+		"device_id": "device_id", "deviceid": "device_id",
+		"enterprise_id": "enterprise_id", "user_id": "user_id",
+	}
+	for k, v := range fields {
+		key, ok := aliases[strings.ToLower(k)]
+		if !ok {
+			continue
+		}
+		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+			p.Meta[key] = strings.TrimSpace(s)
+		}
+	}
+	// 令牌已进 Meta，APIKeys 留空避免重复/混淆。
+	p.APIKeys = nil
+}

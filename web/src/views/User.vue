@@ -690,7 +690,7 @@ resp = client.chat.completions.create(
           </div>
           <!-- 公告：管理员在门户里可视化编辑（markdown） -->
           <div v-if="editMode || notice" class="card pt-notice">
-            <h3 class="card-title">📢 公告</h3>
+            <h3 class="card-title">公告</h3>
             <template v-if="editMode">
               <textarea v-model="noticeDraft" class="input pt-notice-input" rows="5" placeholder="支持 markdown，留空保存即清空公告"></textarea>
               <div class="pt-link-ops">
@@ -803,7 +803,7 @@ resp = client.chat.completions.create(
                   >⚡ 快速体验</button>
                   <button v-if="editMode" class="pt-copy pt-act" @click="startIntroEdit">✏️ 编辑介绍</button>
                   <button class="pt-copy pt-act" :disabled="introLoading === docMeta.name" @click="regenerateIntro">
-                    {{ introLoading === docMeta.name ? '撰写中…' : '↻ 重写介绍' }}
+                    {{ introLoading === docMeta.name ? '撰写中…' : '重写介绍' }}
                   </button>
                 </span>
               </div>
@@ -994,7 +994,7 @@ resp = client.chat.completions.create(
   line-height: 1.3;
 }
 .pt-top-txt .muted {
-  font-size: 12px;
+  font-size: 13px;
 }
 .pt-top .btn-primary {
   padding: 7px var(--s4);
@@ -1017,7 +1017,7 @@ resp = client.chat.completions.create(
   display: inline-block;
   padding: 4px var(--s3);
   border-radius: var(--r-full);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   color: #fff;
   background: var(--brand-grad);
@@ -1028,7 +1028,7 @@ resp = client.chat.completions.create(
   font-size: clamp(32px, 4.6vw, 50px);
   line-height: 1.14;
   letter-spacing: -0.8px;
-  font-weight: 800;
+  font-weight: 700;
 }
 .pt-home-hero h1 em {
   font-style: normal;
@@ -1040,7 +1040,7 @@ resp = client.chat.completions.create(
 .pt-home-hero-sub {
   margin: 0;
   max-width: 52ch;
-  font-size: 14.5px;
+  font-size: 15px;
   line-height: 1.75;
   color: var(--text-dim);
 }
@@ -1065,10 +1065,10 @@ resp = client.chat.completions.create(
 }
 .pt-home-hero-points strong {
   display: block;
-  font-size: 13.5px;
+  font-size: 13px;
 }
 .pt-home-hero-points .muted {
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.6;
 }
 .pt-home-hero-cta {
@@ -1084,7 +1084,7 @@ resp = client.chat.completions.create(
   border-radius: var(--r-full);
 }
 .pt-home-hero-cta .muted {
-  font-size: 12.5px;
+  font-size: 13px;
 }
 
 /* 右侧速通卡 */
@@ -1106,7 +1106,7 @@ resp = client.chat.completions.create(
 .pt-quick-badge {
   padding: 3px var(--s2);
   border-radius: var(--r-full);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--brand-text);
   background: var(--accent-dim);
@@ -1131,7 +1131,7 @@ resp = client.chat.completions.create(
   border-radius: var(--r-xs);
   display: grid;
   place-items: center;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 700;
   color: #fff;
   background: var(--brand-grad);
@@ -1149,7 +1149,7 @@ resp = client.chat.completions.create(
 .pt-quick-base .mono {
   flex: 1;
   min-width: 0;
-  font-size: 12px;
+  font-size: 13px;
   color: var(--brand-text);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1163,7 +1163,7 @@ resp = client.chat.completions.create(
 }
 .pt-h2 {
   margin: 0 0 var(--s5);
-  font-size: 18px;
+  font-size: 20px;
   letter-spacing: 0.2px;
 }
 
@@ -1225,10 +1225,10 @@ resp = client.chat.completions.create(
 }
 .pt-tile-body strong {
   display: block;
-  font-size: 14.5px;
+  font-size: 15px;
 }
 .pt-tile-body .muted {
-  font-size: 12.5px;
+  font-size: 13px;
   color: hsl(var(--hue) 70% 72%);
 }
 .pt-tile-tag {
@@ -1272,17 +1272,17 @@ resp = client.chat.completions.create(
   border-radius: var(--r-xs);
   display: grid;
   place-items: center;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 700;
   color: #fff;
   background: hsl(var(--hue) 90% 58%);
 }
 .pt-steps strong {
   display: block;
-  font-size: 14px;
+  font-size: 15px;
 }
 .pt-steps .muted {
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.6;
 }
 
@@ -1301,7 +1301,7 @@ resp = client.chat.completions.create(
   padding: var(--s2) var(--s3);
   border-bottom: 1px solid var(--border);
   background: var(--bg-elev-2);
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text-mute);
 }
 .pt-code-dots {
@@ -1320,7 +1320,7 @@ resp = client.chat.completions.create(
 .pt-code pre {
   margin: 0;
   padding: var(--s4) var(--s5);
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.8;
   /* 窄屏必须允许横向滚动代码，否则长行会把整页撑出横向滚动条 */
   overflow-x: auto;
@@ -1340,7 +1340,7 @@ resp = client.chat.completions.create(
   border-radius: var(--r);
   background: var(--bg-elev);
   border: 1px solid var(--border);
-  font-size: 13.5px;
+  font-size: 13px;
   line-height: 1.75;
   color: var(--text-dim);
 }
@@ -1351,7 +1351,7 @@ resp = client.chat.completions.create(
 }
 .pt-start-copy p {
   margin: 0 0 var(--s3);
-  font-size: 13.5px;
+  font-size: 13px;
 }
 .pt-start-copy ul {
   margin: 0;
@@ -1379,7 +1379,7 @@ resp = client.chat.completions.create(
 }
 .pt-err {
   margin-top: var(--s2);
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--danger);
 }
 
@@ -1387,7 +1387,7 @@ resp = client.chat.completions.create(
   padding: var(--s6) 0 var(--s4);
   border-top: 1px solid var(--border);
   text-align: center;
-  font-size: 12px;
+  font-size: 13px;
 }
 
 /* 窄屏：全部单列，速通卡移到文案下方 */
@@ -1441,7 +1441,7 @@ resp = client.chat.completions.create(
   width: 48px;
   height: 48px;
   border-radius: 14px;
-  font-size: 23px;
+  font-size: 28px;
   margin: 0 auto 14px;
 }
 
@@ -1478,7 +1478,7 @@ resp = client.chat.completions.create(
   min-width: 0;
 }
 .pt-brand-txt strong {
-  font-size: 13.5px;
+  font-size: 13px;
 }
 .pt-brand-txt span {
   font-size: 11px;
@@ -1494,7 +1494,7 @@ resp = client.chat.completions.create(
 }
 /* 侧边栏分组标题 */
 .pt-nav-group {
-  font-size: 10.5px;
+  font-size: 11px;
   letter-spacing: 0.12em;
   color: var(--text-mute);
   padding: 12px 12px 4px;
@@ -1525,7 +1525,7 @@ resp = client.chat.completions.create(
   font-weight: 600;
 }
 .pt-nav-ico {
-  font-size: 12px;
+  font-size: 13px;
   width: 16px;
   text-align: center;
   flex: none;
@@ -1555,23 +1555,23 @@ resp = client.chat.completions.create(
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 20px 22px;
-  margin-bottom: 14px;
+  margin-bottom: 16px;
   background:
     radial-gradient(600px 200px at 0% 0%, var(--accent-dim), transparent),
     linear-gradient(135deg, var(--bg-elev), var(--bg-elev-2));
 }
 .pt-hero h2 {
   margin: 0 0 6px;
-  font-size: 19px;
+  font-size: 20px;
 }
 .pt-hero p {
   margin: 0;
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--text-dim);
 }
 .pt-code-inline {
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: 11px;
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 4px;
@@ -1581,7 +1581,7 @@ resp = client.chat.completions.create(
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
-  margin-bottom: 14px;
+  margin-bottom: 16px;
 }
 .pt-stats .progress {
   margin-top: 8px;
@@ -1595,13 +1595,13 @@ resp = client.chat.completions.create(
 }
 .pt-page-head h2 {
   margin: 0;
-  font-size: 17px;
+  font-size: 20px;
 }
 .pt-page-head .muted {
-  font-size: 12px;
+  font-size: 13px;
 }
 .pt-status {
-  font-size: 11.5px;
+  font-size: 11px;
   padding: 1px 8px;
   border-radius: 999px;
   white-space: nowrap;
@@ -1641,7 +1641,7 @@ resp = client.chat.completions.create(
   font-weight: 600;
 }
 .pt-badge {
-  font-size: 10.5px;
+  font-size: 11px;
   padding: 1px 8px;
   border-radius: 999px;
   background: var(--bg-elev-2);
@@ -1670,7 +1670,7 @@ resp = client.chat.completions.create(
 }
 .pt-model-remark {
   margin-top: 8px;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--text-dim);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1703,7 +1703,7 @@ resp = client.chat.completions.create(
   border: none;
   background: transparent;
   color: var(--text-dim);
-  font-size: 12px;
+  font-size: 13px;
   border-radius: var(--radius-sm);
   cursor: pointer;
   text-align: left;
@@ -1732,7 +1732,7 @@ resp = client.chat.completions.create(
 }
 .pt-doc-head h3 {
   margin: 0;
-  font-size: 16px;
+  font-size: 15px;
 }
 .pt-doc-intro {
   color: var(--text-dim);
@@ -1803,7 +1803,7 @@ resp = client.chat.completions.create(
 }
 .pt-md :deep(code) {
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: 13px;
   background: var(--border);
   padding: 1px 5px;
   border-radius: 4px;
@@ -1852,12 +1852,12 @@ resp = client.chat.completions.create(
 .pt-doc-facts label {
   flex: none;
   width: 74px;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--text-mute);
 }
 .pt-doc-facts code {
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: 11px;
   background: var(--bg-elev-2);
   border: 1px solid var(--border);
   border-radius: 4px;
@@ -1865,7 +1865,7 @@ resp = client.chat.completions.create(
   overflow-wrap: anywhere;
 }
 .pt-snippet {
-  margin-bottom: 14px;
+  margin-bottom: 16px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   overflow: hidden;
@@ -1876,14 +1876,14 @@ resp = client.chat.completions.create(
   justify-content: space-between;
   padding: 6px 10px;
   background: var(--bg-elev-2);
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--text-dim);
 }
 .pt-copy {
   border: 1px solid var(--border);
   background: var(--bg-elev);
   color: var(--text-dim);
-  font-size: 10.5px;
+  font-size: 11px;
   border-radius: 4px;
   padding: 1px 8px;
   cursor: pointer;
@@ -1900,7 +1900,7 @@ resp = client.chat.completions.create(
 }
 .pt-snippet-code code {
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: 11px;
   line-height: 1.6;
   color: #cfe3e2;
   white-space: pre;
@@ -1909,7 +1909,7 @@ resp = client.chat.completions.create(
   margin: 0;
   padding-left: 18px;
   color: var(--text-dim);
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.8;
 }
 
@@ -1995,11 +1995,11 @@ resp = client.chat.completions.create(
 }
 .pt-chat .md :deep(code) {
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: 11px;
 }
 .pt-chat .md :deep(.md-table) {
   border-collapse: collapse;
-  font-size: 12px;
+  font-size: 13px;
   margin: 5px 0;
 }
 .pt-chat .md :deep(.md-table th),
@@ -2025,7 +2025,7 @@ resp = client.chat.completions.create(
 }
 .pt-err-cell {
   color: var(--danger);
-  font-size: 11.5px;
+  font-size: 11px;
   max-width: 220px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2217,7 +2217,7 @@ resp = client.chat.completions.create(
   }
   .pt-side-foot .btn {
     padding: 6px 9px;
-    font-size: 12px;
+    font-size: 13px;
   }
   /* 底部标签栏 */
   .pt-tabbar {
@@ -2244,7 +2244,7 @@ resp = client.chat.completions.create(
     border: none;
     background: transparent;
     color: var(--text-mute);
-    font-size: 10.5px;
+    font-size: 11px;
     border-radius: 10px;
     cursor: pointer;
     transition: color 0.15s, transform 0.15s;
@@ -2257,7 +2257,7 @@ resp = client.chat.completions.create(
     font-weight: 600;
   }
   .pt-tab-ico {
-    font-size: 16px;
+    font-size: 15px;
     line-height: 1.2;
     transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1);
   }
@@ -2268,7 +2268,7 @@ resp = client.chat.completions.create(
     padding: 15px 14px;
   }
   .pt-hero h2 {
-    font-size: 17px;
+    font-size: 20px;
   }
   /* 长接入点 URL 可断行，不横向撑破 */
   .pt-code-inline {
@@ -2287,7 +2287,7 @@ resp = client.chat.completions.create(
   }
   /* 编辑态：外链输入与公告输入 16px 防 iOS 聚焦缩放 */
   .pt-notice-input {
-    font-size: 16px;
+    font-size: 15px;
   }
   .pt-link-ops {
     flex-wrap: wrap;
@@ -2304,7 +2304,7 @@ resp = client.chat.completions.create(
   padding: 8px 18px;
   border-radius: 999px;
   border: 1px solid var(--border);
-  background: var(--bg-elev, var(--bg-soft, #fff));
+  background: var(--bg-elev);
   color: var(--text);
   font-size: 13px;
   box-shadow: var(--shadow, 0 8px 24px rgba(0, 0, 0, 0.12));
@@ -2317,7 +2317,7 @@ resp = client.chat.completions.create(
   }
 }
 .pt-notice {
-  margin-bottom: 14px;
+  margin-bottom: 16px;
 }
 .pt-notice-input {
   width: 100%;

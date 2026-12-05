@@ -153,7 +153,17 @@ func wbAccountFromMeta(p store.Provider) (wbAccount, bool) {
 
 // wbSaveAccount 把凭证写回渠道 Meta 并落库（刷新令牌后调用）。
 // 只更新凭证相关键，不动渠道其余配置；bumpGen 会让渠道缓存失效。
+//
+// 写前必须重读：SaveProvider 对 meta 是整列替换，而刷新要发一次 HTTP（最长 30s），
+// 调用方手里的快照可能是几十秒前的。不重读就把期间别人刚写的字段（另一条路径
+// 换好的新令牌、签到/心跳时间、代理绑定）一并覆盖回旧值——refresh token 被覆盖回
+// 已作废的旧值正是「续期成功一次、下一轮必掉」的典型成因。
 func wbSaveAccount(st *store.Store, p store.Provider, a wbAccount) error {
+	if st != nil && p.ID > 0 {
+		if fresh, err := st.GetProvider(p.ID); err == nil {
+			p = fresh
+		}
+	}
 	meta := p.Meta
 	if meta == nil {
 		meta = map[string]string{}

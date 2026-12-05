@@ -1,5 +1,34 @@
 // 与后端 internal/api 面板接口一一对应的类型与调用封装。
 
+import type { AgentStreamHandlers } from './agent/types'
+
+/** 意图路由：一条「意图 → 模型」规则 */
+export interface IntentRule {
+  name: string
+  description: string
+  model: string
+  tier?: string
+}
+
+/** 意图路由配置 */
+export interface IntentConfig {
+  enabled: boolean
+  judge_model: string
+  default_model: string
+  rules: IntentRule[]
+  prompt: string
+  max_chars: number
+}
+
+/** 意图路由可选模型清单 */
+export interface IntentOption {
+  name: string
+  tier?: string
+  capability: string
+  builtin: boolean
+  enabled?: boolean
+}
+
 /** workbuddy 渠道派生的授权摘要（不含任何令牌） */
 export interface WBAuthInfo {
   authorized: boolean
@@ -19,6 +48,10 @@ export interface WBAuthInfo {
   restricted_reason?: string
   /** 最近一次上线探测通过的时间 */
   verified_at?: string
+  /** 上游已作废 refresh token（invalid_grant: revoked），自动续期已停止，只能重新授权 */
+  auth_invalid?: boolean
+  auth_invalid_at?: string
+  auth_invalid_reason?: string
   /** 出口代理（口令已打码） */
   proxy?: string
 }
@@ -82,7 +115,7 @@ export interface WbAccountStage {
   nickname?: string
   uid?: string
   realm: 'cn' | 'global'
-  /** unauthorized 未授权 | restricted 已受限 | disabled 已停用 | trial 观察期 | active 在池 */
+  /** unauthorized 未授权 | restricted 已受限 | autolock 4028 风控锁定 | disabled 已停用 | trial 观察期 | active 在池 */
   stage: string
   enabled: boolean
   trial_until?: string
@@ -93,6 +126,9 @@ export interface WbAccountStage {
   verified_at?: string
   restricted_at?: string
   restricted_reason?: string
+  /** 4028 渠道风控自动锁定：到期自动恢复，渠道保持启用、令牌照常续期 */
+  auto_lock_until?: string
+  auto_lock_reason?: string
   last_checkin?: string
   checkin_today: boolean
   /** 上游本来没有签到活动（如国际版），已永久跳过自动签到 */
@@ -352,6 +388,10 @@ export interface Provider {
   remark: string
   /** 上游接口直接挂在根路径、没有 /v1 版本前缀（如 GitHub Models） */
   no_version_path?: boolean
+  /** 模型目录的相对路径（如 /api/web/llm/v2/model_catalog）；留空按协议默认 <base>/models */
+  models_path?: string
+  /** kind=account 时走哪家上游（autoclaw / dumate / qoder …） */
+  account_channel?: string
   /** 绑定的前向代理 id（proxies 表）；>0 时整渠道出口走中继 /p/<slug>，访问密钥由服务端注入，前端不感知 */
   forward_proxy_id?: number
   created_at: string
@@ -472,6 +512,35 @@ export interface WBAggResult {
 }
 
 /** 内置模型预设：选好渠道即开箱可用 */
+/** 免费模型实时识别结果 */
+export interface FreeModelView {
+  provider_id: number
+  provider_name: string
+  provider_kind: string
+  model_id: string
+  capability: string
+  context_length?: number
+  daily_limit?: number
+  free_reason: string
+}
+
+export interface FreeScanReport {
+  scanned: number
+  free_count: number
+  providers: { provider: { id: number; name: string; kind: string }; ok: boolean; error?: string; models: FreeModelView[] }[]
+  free_models: FreeModelView[]
+}
+
+export interface FreeImportReport {
+  provider: { id: number; name: string }
+  free_count: number
+  created_count: number
+  existed_count: number
+  created: string[]
+  existed: string[]
+  failed: string[]
+}
+
 export interface ModelPreset {
   id: string
   name: string
@@ -746,6 +815,8 @@ export interface Stats {
   prompt_tokens: number
   completion_tokens: number
   failed_calls: number
+  today_tokens: number
+  avg_daily_tokens: number
 }
 
 export interface OptionItem {
@@ -904,6 +975,129 @@ export interface Meta {
   runtime?: RuntimeInfo
   /** 内置的免费模型预设 */
   model_presets?: ModelPreset[]
+  /** 上游平台模板：一键填入入口地址与必需请求头 */
+  provider_presets?: ProviderPreset[]
+}
+
+/** 上游平台模板（逆向 / 聚合类上游的真实端点与客户端标识头） */
+export interface ProviderPreset {
+  id: string
+  name: string
+  kind: string
+  base_url: string
+  headers?: Record<string, string>
+  no_version_path?: boolean
+  /** 该平台要填什么凭据 */
+  credential: string
+  models?: string[]
+  models_path?: string
+  /** 账号类上游标识（kind=account 时使用） */
+  account_channel?: string
+  note?: string
+  signup_url?: string
+  /** 当前接不了（需要请求签名或自定义协议） */
+  unsupported?: boolean
+  unsupported_reason?: string
+  /** 站内登录方式：sms 短信 / device 设备码 / browser 网页内授权 / manual 粘贴凭据 */
+  login_mode?: 'sms' | 'device' | 'browser' | 'manual'
+  /** manual 模式下要粘贴的凭据字段 */
+  credential_fields?: PresetCredentialField[]
+
+  // ---- magpie 导入的厂商预设专用 ----
+  /** 厂商来源分类：vendor 官方 / relay 聚合 / local 本地 / remote 远程 / subscription 订阅账号（办公客户端类留空） */
+  vendor_kind?: 'vendor' | 'relay' | 'local' | 'remote' | 'subscription' | ''
+  /** 图标标识（claude-color / openai …） */
+  icon?: string
+  /** 添加面板短名 */
+  short?: string
+  /** 原生 Anthropic Messages 端点（同厂商亦支持 Claude 协议时） */
+  anthropic_url?: string
+  /** OpenAI Responses API 端点 */
+  responses_url?: string
+  /** 厂商官网 */
+  website?: string
+  /** 本地服务无需密钥 */
+  no_key?: boolean
+}
+
+export interface PresetCredentialField {
+  key: string
+  label: string
+  placeholder?: string
+  secret?: boolean
+  required?: boolean
+}
+
+/** 账号类渠道登录态（不含令牌） */
+export interface AccountState {
+  provider_id: number
+  name: string
+  enabled: boolean
+  channel: string
+  logged_in: boolean
+  can_refresh: boolean
+  user_id?: string
+  user_name?: string
+  expires_at?: string
+  expiring_soon?: boolean
+  need_relogin?: boolean
+  token_len?: number
+  // ---- 每日签到 ----
+  checkin_supported?: boolean
+  checkin_today?: boolean
+  last_checkin?: string
+  checkin_ok?: number
+  checkin_off?: boolean
+  checkin_off_why?: string
+  checkin_points?: number
+  checkin_detail?: string
+}
+
+/** 一键登录 start 返回：短信模式给提示，设备码模式给授权链接 */
+export interface AccountLoginStart {
+  channel: string
+  mode: 'sms' | 'device'
+  hint: string
+  auth_url?: string
+  user_code?: string
+  interval?: number
+  expires_in?: number
+}
+
+/** 网页内授权 start 返回：同源代理登录页地址（可 iframe 内嵌） */
+export interface BrowserLoginStart {
+  token: string
+  channel: string
+  name: string
+  proxy_url: string
+  start_url: string
+  hint: string
+  interval: number
+}
+
+/** AutoGLM 账号渠道的登录态（不含令牌） */
+export interface AutoClawState {
+  provider_id: number
+  name: string
+  enabled: boolean
+  logged_in: boolean
+  phone?: string
+  user_name?: string
+  user_id?: string
+  expires_at?: string
+  /** 访问令牌 30 分钟内到期 */
+  expiring_soon?: boolean
+  /** 只能重新收验证码登录 */
+  need_relogin?: boolean
+  // ---- 每日签到 ----
+  checkin_supported?: boolean
+  checkin_today?: boolean
+  last_checkin?: string
+  checkin_ok?: number
+  checkin_off?: boolean
+  checkin_off_why?: string
+  checkin_points?: number
+  checkin_detail?: string
 }
 
 export interface Overview {
@@ -1132,6 +1326,16 @@ export const api = {
   refetchMeta,
   getOverview: () => request<Overview>('/api/overview'),
 
+  // 意图路由
+  getIntent: () => request<{
+    config: IntentConfig
+    models: IntentOption[]
+    tiers: string[]
+  }>('/api/intent'),
+  saveIntent: (cfg: IntentConfig) => post<IntentConfig>('/api/intent', cfg),
+  resolveIntent: (payload: Record<string, unknown>) =>
+    post<{ requested_model: string; decision: Record<string, any> }>('/api/intent/resolve', payload),
+
   // 渠道
   listProviders: () => request<Provider[]>('/api/providers'),
   saveProvider: (p: Partial<Provider>) =>
@@ -1142,6 +1346,35 @@ export const api = {
     post<{ ok: boolean; affected: number; failed?: number[] }>('/api/providers/batch', { ids, action }),
   testProvider: (payload: { id?: number; kind?: string; base_url?: string; api_key?: string; no_version_path?: boolean }) =>
     post<{ results: ProbeResult[] }>('/api/providers/test', payload),
+
+  // AutoGLM 账号渠道：手机号 + 验证码登录，令牌由服务端代管
+  autoclawAccounts: () => request<{ accounts: AutoClawState[] }>('/api/autoclaw/accounts'),
+  autoclawSendCode: (id: number, phone: string) =>
+    post<{ ok: boolean }>(`/api/providers/${id}/autoclaw/send-code`, { phone }),
+  autoclawLogin: (id: number, phone: string, code: string) =>
+    post<AutoClawState>(`/api/providers/${id}/autoclaw/login`, { phone, code }),
+  autoclawRefresh: (id: number) => post<AutoClawState>(`/api/providers/${id}/autoclaw/refresh`, {}),
+  autoclawLogout: (id: number) => post<AutoClawState>(`/api/providers/${id}/autoclaw/logout`, {}),
+
+  // 账号类渠道：通用凭据管理 + 站内一键登录
+  accountAccounts: () => request<{ accounts: AccountState[] }>('/api/account/accounts'),
+  accountConnect: (id: number, fields: Record<string, string>) =>
+    post<AccountState>(`/api/providers/${id}/account/connect`, fields),
+  accountRefresh: (id: number) => post<AccountState>(`/api/providers/${id}/account/refresh`, {}),
+  accountLogout: (id: number) => post<AccountState>(`/api/providers/${id}/account/logout`, {}),
+  /** 手动触发一次每日签到（后台每 30 分钟也会自动补签） */
+  accountCheckin: (id: number) => post<{ status: string; detail: string; state: AccountState }>(
+    `/api/providers/${id}/account/checkin`, {},
+  ),
+  accountLoginStart: (id: number, phone?: string) =>
+    post<AccountLoginStart>(`/api/providers/${id}/account/login/start`, { phone: phone || '' }),
+  accountLoginPoll: (id: number, code?: string) =>
+    post<AccountState | { pending: boolean; hint: string }>(`/api/providers/${id}/account/login/poll`, { code: code || '' }),
+  // 网页内授权：代理官方登录页 + 捕获 Cookie + 换票
+  accountBrowserStart: (id: number) =>
+    post<BrowserLoginStart>(`/api/providers/${id}/account/browser/start`, {}),
+  accountBrowserPoll: (id: number) =>
+    post<AccountState | { pending: boolean; cookies: number; hint: string }>(`/api/providers/${id}/account/browser/poll`, {}),
 
   // WorkBuddy 官方网页 CLI 授权
   /** 上传官方 CLI 的凭据文件（workbuddy-<uid>.json）直接添加/更新渠道 */
@@ -1386,6 +1619,18 @@ export const api = {
   exportBackup: () => request<any>('/api/backup'),
   importBackup: (payload: any) => post<Record<string, number>>('/api/backup', payload),
 
+  // 免费模型实时识别与导入
+  /** 实时探测上游 /v1/models，返回被识别为免费的模型列表 */
+  fetchFreeModels: (params: { provider_id?: number; all?: boolean } = {}) => {
+    const q = new URLSearchParams()
+    if (params.provider_id) q.set('provider_id', String(params.provider_id))
+    if (params.all) q.set('all', '1')
+    return request<FreeScanReport>(`/api/free${q.size ? `?${q}` : ''}`)
+  },
+  /** 实时识别上游最新免费模型并批量入库（跳过已存在）；不传 provider_id 自动匹配 OpenRouter */
+  importFreeModels: (body: { provider_id?: number } = {}) =>
+    post<FreeImportReport>('/api/free/import', body),
+
   // 模型
   /** all=true 返回全量并附带 usable 标记；默认只返回可用模型（渠道至少可调通） */
   listModels: (params: { all?: boolean } = {}) =>
@@ -1464,15 +1709,10 @@ export const api = {
   // 注意：面板上的建模入口已换成「快速建模」（前端纯本地归组，零 token 消耗），
   // 这个接口保留给站内 agent 与 Open API(/open/v1/models/ai-create) 使用。
   aiCreateModel: (prompt: string) => post<AICreateResponse>('/api/models/ai-create', { prompt }),
-  // 站内 AI 智能体：主 AI 带工具循环，与用户同权限执行管理操作
-  agentChat: (messages: { role: string; content: string }[]) =>
-    post<{
-      reply: string
-      steps: { action: string; params?: Record<string, any>; ok: boolean; summary?: string; error?: string }[]
-      system_model: string
-      latency_ms: number
-    }>('/api/agent/chat', { messages }),
-  // 流式版：每步工具执行实时推送，最终回复单独推送（SSE，`data:` 行内带 type 字段）
+  // 站内 AI 智能体：主 AI 带工具循环，与用户同权限执行管理操作。
+  // 只保留流式入口——非流式那一版从来没被调用过（后端 /api/agent/chat 仍支持
+  // stream=false，供脚本直接 POST，不走这里）。
+  // 每步工具执行实时推送，最终回复单独推送（SSE，`data:` 行内带 type 字段）
   agentChatStream: (messages: { role: string; content: string }[], handlers: AgentStreamHandlers, signal?: AbortSignal) =>
     streamAgentChat(messages, handlers, signal),
   // 上游健康画像：每次真实调用的滚动累计，供展示与排障
@@ -1694,8 +1934,9 @@ export async function streamChat(
       signal,
     })
   } catch (e: any) {
-    if (e?.name === 'AbortError') return
-    handlers.onError?.(e?.message || '网络请求失败')
+    // 取消也要走 onDone：调用方靠它解除忙碌态。原先 AbortError 直接 return，
+    // 导致「点了停止后输入框永久停在停止按钮」——取消发生在等响应头阶段时必现。
+    if (e?.name !== 'AbortError') handlers.onError?.(e?.message || '网络请求失败')
     handlers.onDone?.()
     return
   }
@@ -1763,20 +2004,9 @@ export async function streamChat(
   handlers.onDone?.()
 }
 
-// 站内 AI 智能体的流式事件回调。
-export interface AgentStreamHandlers {
-  // 每完成一步工具（查/改/删）调用一次，step 与历史工具轨迹结构一致。
-  onStep?: (step: { action: string; ok: boolean; summary?: string; error?: string }) => void
-  // 最终回复（可能附带模型在 settings 字段里已热生效的设置变更；ask 为交互引导卡：秘钥输入/选项勾选）。
-  onReply?: (r: {
-    reply: string
-    system_model: string
-    latency_ms: number
-    ask?: { kind: string; label?: string; options?: string[]; multi?: boolean; placeholder?: string }
-  }) => void
-  onError?: (message: string) => void
-  onDone?: () => void
-}
+// 站内 AI 智能体的流式事件回调：类型定义在 agent/types.ts（与组件、富视图、持久化共用一份，
+// 免得后端加字段、前端类型落后）。这里重新导出，保持 api.ts 作为 HTTP 层门面的用法不变。
+export type { AgentStreamHandlers }
 
 // streamAgentChat 以 SSE 消费 /api/agent/chat（stream=true）：
 // 后端每步推 {type:"step"}，结束推 {type:"reply"}，异常推 {type:"error"}。
@@ -1794,8 +2024,9 @@ export async function streamAgentChat(
       signal,
     })
   } catch (e: any) {
-    if (e?.name === 'AbortError') return
-    handlers.onError?.(e?.message || '网络请求失败')
+    // 取消也要走 onDone：调用方靠它解除忙碌态。原先 AbortError 直接 return，
+    // 导致「点了停止后输入框永久停在停止按钮」——取消发生在等响应头阶段时必现。
+    if (e?.name !== 'AbortError') handlers.onError?.(e?.message || '网络请求失败')
     handlers.onDone?.()
     return
   }

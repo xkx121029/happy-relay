@@ -38,7 +38,7 @@ const stats = computed(() => {
   for (const a of accounts.value) {
     if (a.stage === 'active') s.active++
     else if (a.stage === 'trial') s.trial++
-    else if (a.stage === 'restricted') s.restricted++
+    else if (a.stage === 'restricted' || a.stage === 'autolock') s.restricted++
     else s.other++
   }
   return s
@@ -48,6 +48,7 @@ const stageMeta: Record<string, { label: string; cls: string }> = {
   active: { label: '在池', cls: 'ok' },
   trial: { label: '观察期', cls: 'warn' },
   restricted: { label: '账号受限', cls: 'danger' },
+  autolock: { label: '风控锁定', cls: 'warn' },
   disabled: { label: '已停用', cls: '' },
   unauthorized: { label: '未授权', cls: 'warn' },
 }
@@ -83,6 +84,12 @@ function steps(a: WbAccountStage): { label: string; state: StepState }[] {
   if (a.stage === 'restricted') {
     out.push({ label: '验证', state: 'failed' })
     out.push({ label: '在池', state: 'pending' })
+    return out
+  }
+  if (a.stage === 'autolock') {
+    // 4028 风控锁定：账号没被封，只是临时冷却，到期自动回池。
+    out.push({ label: '验证', state: 'done' })
+    out.push({ label: '在池', state: 'current' })
     return out
   }
   const verified = !!a.verified_at || a.stage === 'active'
@@ -192,7 +199,7 @@ async function doRename(a: WbAccountStage) {
     <div class="row" style="justify-content: space-between; align-items: flex-start">
       <div>
         <h3 class="card-title" style="margin: 0">账号养成进展</h3>
-        <div class="muted" style="font-size: 12px; margin-top: 4px">
+        <div class="muted" style="font-size: 13px; margin-top: 4px">
           在池 <b>{{ stats.active }}</b> · 观察期 <b>{{ stats.trial }}</b> ·
           受限 <b :style="stats.restricted ? 'color: var(--danger)' : ''">{{ stats.restricted }}</b>
           <template v-if="stats.other"> · 其它 {{ stats.other }}</template>
@@ -228,7 +235,7 @@ async function doRename(a: WbAccountStage) {
             </span>
             <span v-else class="badge" title="未配置出口代理：该账号的请求走服务器本机 IP">直连</span>
           </div>
-          <div class="row muted" style="gap: 10px; font-size: 11.5px">
+          <div class="row muted" style="gap: 10px; font-size: 11px">
             <span v-if="a.checkin_off" :title="a.checkin_off_why || '上游没有签到活动，已停止自动签到'">
               签到 无活动
             </span>
@@ -278,7 +285,7 @@ async function doRename(a: WbAccountStage) {
               </div>
             </template>
             <template v-else-if="a.stage === 'restricted'">
-              <div style="font-size: 11.5px" class="muted">
+              <div style="font-size: 11px" class="muted">
                 上游判定：{{ a.restricted_reason || '账号异常' }}
                 <span class="dim">（{{ rel(a.restricted_at) }}）</span>
               </div>
@@ -360,7 +367,7 @@ async function doRename(a: WbAccountStage) {
 }
 .wb-acct {
   padding: 10px 12px;
-  border: 1px solid rgba(127, 127, 127, 0.18);
+  border: 1px solid var(--line);
   border-radius: 10px;
 }
 .wb-steps {
@@ -374,7 +381,7 @@ async function doRename(a: WbAccountStage) {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 11.5px;
+  font-size: 11px;
   opacity: 0.55;
 }
 .wb-step i {
@@ -411,7 +418,7 @@ async function doRename(a: WbAccountStage) {
 .wb-line {
   width: 26px;
   height: 1px;
-  background: rgba(127, 127, 127, 0.35);
+  background: var(--line-strong);
 }
 .wb-line.done {
   background: var(--ok, #3fb950);
