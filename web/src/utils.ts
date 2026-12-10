@@ -81,11 +81,7 @@ export async function copyText(text: string): Promise<boolean> {
 }
 
 function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 }
 
 // renderMarkdown 是一个刻意保持简单的渲染器：代码块、标题、无序/有序列表、
@@ -124,7 +120,9 @@ export function renderMarkdown(src: string): string {
   }
   const flushQuote = () => {
     if (quote.length) {
-      out.push(`<blockquote class="md-quote">${quote.map((q) => `<p>${inline(q)}</p>`).join('')}</blockquote>`)
+      out.push(
+        `<blockquote class="md-quote">${quote.map((q) => `<p>${inline(q)}</p>`).join('')}</blockquote>`,
+      )
       quote = []
     }
   }
@@ -244,7 +242,10 @@ function inline(s: string): string {
   out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
   out = out.replace(/~~([^~]+)~~/g, '<del>$1</del>')
   out = out.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, '$1<em>$2</em>')
-  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>')
+  out = out.replace(
+    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    '<a href="$2" target="_blank" rel="noreferrer">$1</a>',
+  )
   return out
 }
 

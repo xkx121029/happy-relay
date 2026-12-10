@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import Modal from '../components/Modal.vue'
+import Select from '../components/Select.vue'
 import TemplateEditor from '../components/TemplateEditor.vue'
 import { api, type ModelConfig } from '../api'
 import { models, providers, state, toast } from '../store'
@@ -219,9 +220,9 @@ async function saveAsModel() {
           </div>
           <div class="field">
             <label>目标能力</label>
-            <select v-model="form.capability" class="select">
+            <Select v-model="form.capability" aria-label="目标能力">
               <option v-for="c in capOptions" :key="c.value" :value="c.value">{{ c.label }}</option>
-            </select>
+            </Select>
           </div>
         </div>
         <div class="field">
@@ -264,11 +265,11 @@ async function saveAsModel() {
           <div class="grid cols-2" style="gap: 0 14px">
             <div class="field">
               <label>能力</label>
-              <select v-model="draft.capability" class="select">
+              <Select v-model="draft.capability" aria-label="能力">
                 <option value="video">视频生成</option>
                 <option value="image">图片生成</option>
                 <option value="chat">文本对话</option>
-              </select>
+              </Select>
             </div>
             <div class="field">
               <label>备注</label>
@@ -303,9 +304,9 @@ async function saveAsModel() {
 
           <div class="field" style="margin-top: 16px">
             <label>挂载到渠道</label>
-            <select v-model.number="providerId" class="select">
+            <Select v-model.number="providerId" aria-label="挂载到渠道">
               <option v-for="p in providers" :key="p.id" :value="p.id">{{ p.name }}</option>
-            </select>
+            </Select>
           </div>
 
           <div class="row" style="justify-content: flex-end; gap: 8px">

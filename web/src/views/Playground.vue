@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import VendorLogo from '../components/VendorLogo.vue'
+import Select from '../components/Select.vue'
 import { api, streamChat, type Skill, type VideoTask } from '../api'
 import { models, providers, skills, state, toast } from '../store'
 import { capLabel, fmtTime, renderMarkdown } from '../utils'
@@ -894,10 +895,10 @@ async function run() {
               :kind="selModelInfo?.provider_kind"
               size="md"
             />
-            <select v-model="selModel" class="select">
+            <Select v-model="selModel" style="flex: 1; min-width: 0" aria-label="选择模型">
               <option v-if="!modelOptions.length" value="">（无可用{{ capLabel(capability) }}模型）</option>
               <option v-for="m in modelOptions" :key="m.name" :value="m.name">{{ m.label }}</option>
-            </select>
+            </Select>
           </div>
           <div v-if="selModel === 'auto'" class="hint">按任务难度自动挑选已启用的文本模型。</div>
           <div v-else-if="modelOptions.length" class="hint">
@@ -910,10 +911,10 @@ async function run() {
 
         <div v-if="upstreamOptions.length" class="field">
           <label>指定上游（可选）</label>
-          <select v-model="pinnedUpstream" class="select">
+          <Select v-model="pinnedUpstream" aria-label="指定上游">
             <option value="">自动（按模型配置顺序，失败自动切换）</option>
             <option v-for="u in upstreamOptions" :key="u.key" :value="u.key">{{ u.label }}</option>
-          </select>
+          </Select>
           <div class="hint">
             {{
               pinnedUpstream
@@ -963,10 +964,10 @@ async function run() {
               思考等级
               <span v-if="selReasoning?.always_on" class="rsn-note">该模型思考恒开，无法调整</span>
             </label>
-            <select v-model="reasoningEffort" class="select" :disabled="selReasoning?.always_on">
+            <Select v-model="reasoningEffort" aria-label="思考等级" :disabled="selReasoning?.always_on">
               <option value="">默认（{{ selReasoning?.default || '不指定' }}）</option>
               <option v-for="lv in reasoningChoices" :key="lv.id" :value="lv.id">{{ lv.label }}</option>
-            </select>
+            </Select>
             <div v-if="selReasoning?.granularity === 'toggle'" class="hint">
               这个上游只有思考开关，选「关闭」以外的任何档位都会被当作「开启」。
             </div>
@@ -1006,10 +1007,10 @@ async function run() {
               rows="3"
               :placeholder="p.placeholder"
             />
-            <select v-else-if="p.type === 'select'" v-model="skillParams[p.key]" class="select">
+            <Select v-else-if="p.type === 'select'" v-model="skillParams[p.key]" :aria-label="p.label || p.key">
               <option value="">（未选择）</option>
               <option v-for="o in p.options || []" :key="o" :value="o">{{ o }}</option>
-            </select>
+            </Select>
             <input
               v-else-if="p.type === 'number'"
               v-model="skillParams[p.key]"
@@ -1046,9 +1047,9 @@ async function run() {
               </div>
               <div class="field">
                 <label>音频格式</label>
-                <select v-model="speechFormat" class="select">
+                <Select v-model="speechFormat" aria-label="音频格式">
                   <option v-for="f in speechFormats" :key="f" :value="f">{{ f }}</option>
-                </select>
+                </Select>
               </div>
             </div>
             <div class="hint" style="margin-bottom: 12px">
@@ -1270,24 +1271,24 @@ async function run() {
             <div class="grid cols-3" style="gap: 0 14px">
               <div class="field">
                 <label>尺寸</label>
-                <select v-model="imageSizeMode" class="select">
+                <Select v-model="imageSizeMode" aria-label="尺寸">
                   <option v-for="s in sizePresets" :key="s" :value="s">{{ s }}（档位）</option>
                   <option value="custom">自定义</option>
-                </select>
+                </Select>
               </div>
               <div class="field">
                 <label>宽高比</label>
-                <select v-model="imageRatio" class="select" :disabled="imageSizeMode === 'custom'">
+                <Select v-model="imageRatio" aria-label="宽高比" :disabled="imageSizeMode === 'custom'">
                   <option v-for="r in ratios" :key="r" :value="r">{{ r }}</option>
-                </select>
+                </Select>
               </div>
               <div class="field">
                 <label>返回格式</label>
-                <select v-model="imageFormat" class="select">
+                <Select v-model="imageFormat" aria-label="返回格式">
                   <option value="">上游默认</option>
                   <option value="url">url</option>
                   <option value="b64_json">b64_json</option>
-                </select>
+                </Select>
               </div>
             </div>
 
@@ -1366,21 +1367,21 @@ async function run() {
             <div class="grid cols-3" style="gap: 0 14px">
               <div class="field">
                 <label>生成方式</label>
-                <select v-model="videoMode" class="select">
+                <Select v-model="videoMode" aria-label="生成方式">
                   <option v-for="m in videoModes" :key="m.value" :value="m.value">{{ m.label }}</option>
-                </select>
+                </Select>
               </div>
               <div class="field">
                 <label>时长</label>
-                <select v-model="videoDuration" class="select">
+                <Select v-model="videoDuration" aria-label="时长">
                   <option v-for="d in videoDurations" :key="d" :value="d">{{ d }} 秒</option>
-                </select>
+                </Select>
               </div>
               <div class="field">
                 <label>画幅</label>
-                <select v-model="videoRatio" class="select">
+                <Select v-model="videoRatio" aria-label="画幅">
                   <option v-for="r in videoRatios" :key="r" :value="r">{{ r }}</option>
-                </select>
+                </Select>
               </div>
             </div>
 

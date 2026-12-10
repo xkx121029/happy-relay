@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import Select from '../components/Select.vue'
 import { api, type UsageLog } from '../api'
 import { renderMarkdown } from '../utils'
 
@@ -893,9 +894,9 @@ resp = client.chat.completions.create(
           </div>
           <div class="card pt-chatcard">
             <div class="pt-chat-select">
-              <select v-model="chatModel" class="select" :disabled="chatBusy">
+              <Select v-model="chatModel" aria-label="选择模型" :disabled="chatBusy">
                 <option v-for="m in chatCapable" :key="m.name" :value="m.name">{{ m.name }}</option>
-              </select>
+              </Select>
             </div>
             <div ref="chatEl" class="pt-chat">
               <div v-if="!chatMsgs.length" class="muted" style="margin: auto; text-align: center">

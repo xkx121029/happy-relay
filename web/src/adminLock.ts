@@ -105,7 +105,9 @@ export function installAdminLock() {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url
     const sameOrigin = url.startsWith('/') || url.startsWith(location.origin)
     if (sameOrigin && url.includes('/api/')) {
-      const headers = new Headers(init.headers || (input instanceof Request ? (input as Request).headers : undefined))
+      const headers = new Headers(
+        init.headers || (input instanceof Request ? (input as Request).headers : undefined),
+      )
       const pw = currentAdminPassword()
       if (pw) headers.set('X-Admin-Password', pw)
       init = { ...init, headers }
@@ -131,7 +133,7 @@ export async function tryUnlock(password: string, remember: boolean): Promise<bo
     body: JSON.stringify({ password }),
   })
   if (!res.ok) return false
-  const data = await res.json().catch(() => ({} as any))
+  const data = await res.json().catch(() => ({}) as any)
   if (data.protected === false) {
     // 后端其实没开保护（密码已被清除），直接放行
     adminProtected.value = false

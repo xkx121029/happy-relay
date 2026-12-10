@@ -1,0 +1,10 @@
+{
+  "printWidth": 110,
+  "semi": false,
+  "singleQuote": true,
+  "trailingComma": "all",
+  "arrowParens": "always",
+  "bracketSpacing": true,
+  "vueIndentScriptAndStyle": false,
+  "ignorePatterns": ["dist/**", "node_modules/**"]
+}

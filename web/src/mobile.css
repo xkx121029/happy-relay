@@ -379,7 +379,8 @@ tr {
   }
 
   /* 调试台：模型下拉在 flex 行里允许收缩，长 label 省略而不是把 logo 挤没 */
-  .pg-model-row .select {
+  .pg-model-row .select,
+  .pg-model-row .sel {
     min-width: 0;
   }
 

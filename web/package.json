@@ -6,7 +6,11 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build && node scripts/prune-dist.mjs",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "lint": "oxlint src",
+    "lint:fix": "oxlint src --fix",
+    "format": "oxfmt \"src/**/*.ts\"",
+    "format:check": "oxfmt \"src/**/*.ts\" --check"
   },
   "dependencies": {
     "@types/qrcode": "^1.5.6",
@@ -16,6 +20,8 @@
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^5.2.1",
+    "oxfmt": "^0.82.0",
+    "oxlint": "^1.97.0",
     "typescript": "^5.7.2",
     "vite": "^6.0.7"
   }

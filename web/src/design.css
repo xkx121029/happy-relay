@@ -356,6 +356,176 @@ textarea.input, textarea { height: auto; padding: 9px 11px; line-height: 1.55; r
 }
 .input::placeholder, input::placeholder, textarea::placeholder { color: var(--text-mute); }
 
+/* ---------------- 7.5 选择器（v4.2） ----------------
+   原生下拉由系统绘制，深色下会弹出一张亮白列表，行高和长文本都不受控。
+   这里触发器沿用输入框语言，浮层用实色面板 + 同源投影，全部走设计令牌，
+   深浅两套主题无需单独配色。浮层本身由 Select.vue Teleport 到 body。 */
+.sel {
+  position: relative;
+  display: inline-block;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  vertical-align: middle;
+}
+.sel-trigger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 34px;
+  padding: 0 10px 0 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--dur) var(--ease), background var(--dur) var(--ease),
+              box-shadow var(--dur) var(--ease);
+}
+.sel-sm .sel-trigger { height: 30px; padding: 0 8px 0 9px; border-radius: var(--r-xs); }
+.sel-trigger:hover:not(:disabled) { border-color: var(--border-strong); background: var(--bg-hover); }
+.sel.is-open .sel-trigger,
+.sel-trigger:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  background: var(--surface-2);
+  box-shadow: 0 0 0 3px var(--accent-dim);
+}
+.sel.is-disabled .sel-trigger,
+.sel-trigger:disabled { opacity: .45; cursor: not-allowed; }
+.sel-value {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sel-value.is-ph { color: var(--text-mute); }
+.sel-chevron { flex: none; color: var(--text-mute); transition: transform var(--dur) var(--ease); }
+.sel.is-open .sel-chevron { transform: rotate(180deg); color: var(--text-dim); }
+.sel-clear {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  border-radius: 99px;
+  color: var(--text-mute);
+  font-size: 14px;
+  line-height: 1;
+  transition: background var(--dur), color var(--dur);
+}
+.sel-clear:hover { background: var(--surface-3); color: var(--text); }
+.sel-dot { flex: none; width: 6px; height: 6px; border-radius: 99px; background: var(--text-mute); }
+.sel-dot.is-ok { background: var(--ok); }
+.sel-dot.is-warn { background: var(--warn); }
+.sel-dot.is-danger { background: var(--danger); }
+.sel-dot.is-mute { background: var(--text-mute); opacity: .55; }
+.sel-dot.is-accent { background: var(--accent); }
+
+/* 浮层 */
+.sel-pop {
+  position: fixed;
+  z-index: 260;
+  display: flex;
+  flex-direction: column;
+  min-width: 160px;
+  padding: 0;
+  background: var(--bg-elev);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r);
+  box-shadow: var(--shadow), var(--top-sheen);
+  overflow: hidden;
+  --sel-dy: -5px;
+  animation: selPopIn .13s var(--ease-out);
+  transform-origin: top center;
+}
+.sel-pop.is-up { --sel-dy: 5px; transform-origin: bottom center; }
+@keyframes selPopIn {
+  from { opacity: 0; transform: translateY(var(--sel-dy)) scale(.985); }
+}
+.sel-search {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 10px;
+  height: 34px;
+  border-bottom: 1px solid var(--hairline);
+  color: var(--text-mute);
+  flex: none;
+}
+.sel-search input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: none;
+  outline: none;
+  background: transparent;
+  box-shadow: none;
+  padding: 0;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+}
+.sel-search input::placeholder { color: var(--text-mute); }
+.sel-list { flex: 1; overflow-y: auto; overscroll-behavior: contain; padding: 5px; }
+.sel-group {
+  padding: 8px 8px 3px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .07em;
+  text-transform: uppercase;
+  color: var(--text-mute);
+}
+.sel-opt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 9px;
+  border: none;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.sel-opt.is-on { background: var(--bg-hover); }
+.sel-opt.is-selected { color: var(--accent-text); font-weight: 600; background: var(--accent-dim); }
+.sel-opt.is-selected.is-on { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+.sel-opt.is-dis { opacity: .38; cursor: not-allowed; }
+.sel-opt.is-dis.is-on { background: transparent; }
+.sel-opt-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sel-pop.is-wrap .sel-opt { align-items: flex-start; padding-top: 7px; padding-bottom: 7px; }
+.sel-pop.is-wrap .sel-opt-label { white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.45; }
+.sel-opt-hint { flex: none; font-size: 11px; font-weight: 400; color: var(--text-mute); }
+/* 「使用自定义值」那一行：虚线分隔 + 等宽字体，跟上面的目录项区分开 */
+.sel-opt.is-create { border-top: 1px dashed var(--border); margin-top: 4px; padding-top: 7px; }
+.sel-opt.is-create .sel-opt-label { font-family: var(--mono, ui-monospace, monospace); }
+.sel-opt.is-create .sel-opt-hint { color: var(--accent-text); font-weight: 600; }
+.sel-check { flex: none; color: var(--accent); }
+.sel-empty { padding: 20px 10px; text-align: center; font-size: 13px; color: var(--text-mute); }
+
+@media (max-width: 640px) {
+  /* 与 .input 同样的移动端规则：字号到 15px，否则 iOS 聚焦会自动放大整页 */
+  .sel-trigger { height: 40px; font-size: 15px; }
+  .sel-opt { min-height: 40px; font-size: 15px; }
+  .sel-search { height: 40px; }
+  .sel-search input { font-size: 15px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sel-pop { animation: none; }
+  .sel-chevron { transition: none; }
+}
+
 /* ---------------- 8. 表格 ---------------- */
 .table-wrap {
   border: 1px solid var(--hairline);
@@ -592,10 +762,13 @@ textarea.input, textarea { height: auto; padding: 9px 11px; line-height: 1.55; r
 .uptime-avg { font-size: 11px; color: var(--text-mute); }
 
 /* ---------------- 14. 底部浮条 ---------------- */
+/* 窄屏专用：宽屏时 sticky 浮条会一直盖在排行榜/表格上（半透明底 + 文字重叠
+   会被误读成数字串位）。styles.css 里的 display:none 因先加载被本文件的
+   display:flex 覆盖，这里直接改成本文件的不显示，窄屏再由 mobile.css 打开。 */
 .floatbar {
   position: sticky;
   bottom: 12px;
-  display: flex;
+  display: none;
   align-items: center;
   gap: 14px;
   padding: 9px 14px;
@@ -779,7 +952,8 @@ textarea.input, textarea { height: auto; padding: 9px 11px; line-height: 1.55; r
   animation: maskIn var(--dur) var(--ease-out);
 }
 .cmd-box {
-  width: min(620px, 100%);
+  /* 2026-12-06 弹层面积统一放大 1.5 倍（620 → 930）。 */
+  width: min(930px, 100%);
   background: var(--bg-elev);
   border: 1px solid var(--border-strong);
   border-radius: var(--r-lg);
@@ -997,7 +1171,8 @@ textarea.input, textarea { height: auto; padding: 9px 11px; line-height: 1.55; r
   .xr-shell.rail-open .xr-rail { transform: translateX(0); }
   .xr-content { padding: 16px 14px 110px; }
   .grid.cols-3, .grid.cols-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .floatbar { bottom: 74px; }
+  /* 窄屏重新打开底部浮条（宽屏由上面的 display:none 收敛，避免遮挡内容） */
+  .floatbar { display: flex; bottom: 74px; }
   .topbar-search span { display: none; }
   .topbar-search { padding: 0 8px; }
 }

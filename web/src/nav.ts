@@ -29,26 +29,55 @@ export const NAV_GROUPS: NavGroupDef[] = [
     items: [
       { path: '/', label: '主页', desc: '常用操作、运行状态与接入流程', icon: 'grid' },
       { path: '/overview', label: '概览', desc: '调用统计与近期动态', icon: 'list' },
-      { path: '/agent', label: 'Agent', desc: '主模型指挥面板：自然语言查配置、建模型、改设置', icon: 'spark' },
+      {
+        path: '/agent',
+        label: 'Agent',
+        desc: '主模型指挥面板：自然语言查配置、建模型、改设置',
+        icon: 'spark',
+      },
       { path: '/playground', label: '调试台', desc: '直接在网页里对话、出图、出视频', icon: 'chat' },
     ],
   },
   {
     name: '接入',
     items: [
-      { path: '/connect', label: '全流程接入', desc: '账号授权 / API 密钥 / 免费内置 / 自定义，一步到位', icon: 'gift' },
-      { path: '/providers', label: '渠道', desc: '上游渠道的运营管理：启停、测试、健康与高级配置', icon: 'server' },
-      { path: '/catalog', label: '模型库', desc: '各渠道探测到的上游模型候选，先进库再引用', icon: 'box' },
+      {
+        path: '/connect',
+        label: '全流程接入',
+        desc: '账号授权 / API 密钥 / 免费内置 / 自定义，一步到位',
+        icon: 'gift',
+      },
+      {
+        path: '/providers',
+        label: '渠道',
+        desc: '上游渠道的运营管理：启停、测试、健康与高级配置',
+        icon: 'server',
+      },
+      {
+        path: '/catalog',
+        label: '模型库',
+        desc: '建模台：一键聚合多渠道同名模型，生成可故障转移的对外模型',
+        icon: 'box',
+      },
       { path: '/models', label: '模型', desc: '配置对外模型与映射', icon: 'chip' },
       { path: '/keys', label: '秘钥', desc: '分发给客户端的访问凭据', icon: 'key' },
-      { path: '/automation', label: '账号自动化', desc: '12 家授权渠道总览 · WorkBuddy 保活 · TRAE 签到', icon: 'wand' },
+      {
+        path: '/automation',
+        label: '账号自动化',
+        desc: '12 家授权渠道总览 · WorkBuddy 保活 · TRAE 签到',
+        icon: 'wand',
+      },
+      {
+        path: '/checkin',
+        label: '签到中心',
+        desc: 'WorkBuddy / TRAE / 账号渠道的每日签到统一管理',
+        icon: 'check',
+      },
     ],
   },
   {
     name: '网络',
-    items: [
-      { path: '/network', label: '网络代理', desc: '前向代理（/p/ 转发）与出口代理池', icon: 'globe' },
-    ],
+    items: [{ path: '/network', label: '网络代理', desc: '前向代理（/p/ 转发）与出口代理池', icon: 'globe' }],
   },
   {
     name: '系统',

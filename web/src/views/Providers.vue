@@ -3,13 +3,14 @@ import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import BatchBar from '../components/BatchBar.vue'
 import { useBatch } from '../batch'
 import Modal from '../components/Modal.vue'
+import Select from '../components/Select.vue'
 import AddProvider from '../components/AddProvider.vue'
 import PresetLogo from '../components/PresetLogo.vue'
 import { logoForName, logoForKind } from '../logo'
 import { api, type AutoClawState, type ProbeModel, type ProbeResult, type Provider, type ProviderHealth, type ProviderPreset, type RelayProxy, type WBCredImportResult } from '../api'
 import WbCreditsCard from '../components/WbCreditsCard.vue'
 import { confirmDialog, providers, state, toast } from '../store'
-import { capLabel, copyText, kindLabel, proxyHost, proxyScheme, strategyLabel } from '../utils'
+import { capLabel, copyText, kindLabel, proxyHost, proxyScheme, relative, strategyLabel } from '../utils'
 
 const loading = ref(true)
 const editing = ref(false)
@@ -1037,6 +1038,15 @@ onUnmounted(wbStopPoll)
                 >
                   前向代理 {{ forwardProxyTag(p) }}
                 </span>
+                <!-- 自动禁用：凭据失效/额度耗尽这类「不会自己好」的故障，
+                     渠道被摘出路由；巡检探通或点「恢复」后自动解除。 -->
+                <span
+                  v-if="p.auto_ban"
+                  class="badge danger"
+                  :title="`已自动禁用（${p.auto_ban.kind === 'quota' ? '额度耗尽' : '凭据失效'}）：${p.auto_ban.reason}（${relative(p.auto_ban.since)}）`"
+                >
+                  已自动禁用
+                </span>
               </div>
               <div v-if="p.remark" class="muted clamp-1 pr-remark" style="font-size: 11px">
                 {{ p.remark }}
@@ -1047,7 +1057,8 @@ onUnmounted(wbStopPoll)
             <td class="dim nowrap hide-sm">{{ strategyLabel(p.strategy) }}</td>
             <td class="num dim hide-sm">{{ p.model_count ?? 0 }}</td>
             <td>
-              <span v-if="health[p.id]?.open" class="badge danger" :title="health[p.id]?.last_error">
+              <span v-if="p.auto_ban" class="badge danger" :title="p.auto_ban.reason">已禁用</span>
+              <span v-else-if="health[p.id]?.open" class="badge danger" :title="health[p.id]?.last_error">
                 熔断 {{ health[p.id]?.remain_sec }}s
               </span>
               <span v-else-if="(health[p.id]?.fails ?? 0) > 0" class="badge warn">
@@ -1109,7 +1120,7 @@ onUnmounted(wbStopPoll)
                   </button>
                 </template>
                 <button v-else class="btn btn-sm btn-text" @click="testSaved(p)">获取模型</button>
-                <button v-if="health[p.id]?.open" class="btn btn-sm btn-text" @click="resetHealth(p)">
+                <button v-if="health[p.id]?.open || p.auto_ban" class="btn btn-sm btn-text" @click="resetHealth(p)">
                   恢复
                 </button>
                 <button class="btn btn-sm btn-text" @click="openEdit(p)">编辑</button>
@@ -1154,9 +1165,9 @@ onUnmounted(wbStopPoll)
         </div>
         <div class="field">
           <label>渠道类型</label>
-          <select v-model="form.kind" class="select">
+          <Select v-model="form.kind" aria-label="渠道类型">
             <option v-for="k in kinds" :key="k.value" :value="k.value">{{ k.label }}</option>
-          </select>
+          </Select>
           <div v-if="kinds.find((k) => k.value === form.kind)?.hint" class="hint">
             {{ kinds.find((k) => k.value === form.kind)?.hint }}
           </div>
@@ -1256,9 +1267,9 @@ onUnmounted(wbStopPoll)
       <div class="grid cols-2" style="gap: 0 18px">
         <div class="field">
           <label>调度策略</label>
-          <select v-model="form.strategy" class="select">
+          <Select v-model="form.strategy" aria-label="调度策略">
             <option v-for="s in strategies" :key="s.value" :value="s.value">{{ s.label }}</option>
-          </select>
+          </Select>
           <div class="hint">{{ strategies.find((s) => s.value === form.strategy)?.hint }}</div>
         </div>
         <div class="field">
@@ -1296,7 +1307,7 @@ onUnmounted(wbStopPoll)
           前向代理（中继自托管）
           <span class="dim" style="font-weight: 400; margin-left: 6px">可选</span>
         </label>
-        <select v-model.number="form.forward_proxy_id" class="select">
+        <Select v-model.number="form.forward_proxy_id" aria-label="前向代理" pop-width="460px" wrap>
           <option :value="0">不绑定（渠道走自己的 base_urls）</option>
           <option
             v-for="px in proxies"
@@ -1306,7 +1317,7 @@ onUnmounted(wbStopPoll)
           >
             {{ px.name }}（/p/{{ px.slug }} → {{ px.target_base }}）{{ px.enabled ? '' : '（已禁用）' }}
           </option>
-        </select>
+        </Select>
         <div class="dim" style="font-size: 11px; margin-top: 4px; line-height: 1.5">
           绑定后整渠道出口自动改写为
           <code>https://&lt;中继&gt;/p/{{ proxies.find((x) => x.id === form.forward_proxy_id)?.slug || 'slug' }}</code>，
@@ -1537,10 +1548,10 @@ onUnmounted(wbStopPoll)
       <template v-if="wbStep === 'idle'">
         <div class="field">
           <label>账号版本</label>
-          <select v-model="wbRealm" class="select">
+          <Select v-model="wbRealm" aria-label="账号版本">
             <option value="cn">国内版（codebuddy.cn）</option>
             <option value="global">国际版（workbuddy.ai）</option>
-          </select>
+          </Select>
           <div class="hint">选错版本会登录到另一个账号体系；重新授权会覆盖旧令牌。</div>
         </div>
         <div class="row" style="justify-content: flex-end; margin-top: 8px">

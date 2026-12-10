@@ -7,6 +7,7 @@
 // 现在按「先保内容、再保详情、最后保最近几条」分级降级，并把结果如实告知调用方。
 
 import type { AgentMsg } from './types'
+import { stripAgentMarkup } from './markup'
 
 /** 与历史版本保持同一个 key，升级后不丢已有会话。 */
 export const STORAGE_KEY = 'agent.chat.v1'
@@ -101,10 +102,12 @@ export function restoreChat(): AgentMsg[] {
   try {
     const arr = JSON.parse(raw)
     if (Array.isArray(arr)) {
-      return arr.filter(
-        (m): m is AgentMsg =>
-          !!m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string',
-      )
+      return arr
+        .filter(
+          (m): m is AgentMsg =>
+            !!m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string',
+        )
+        .map(scrubMarkup)
     }
   } catch {
     /* 落到下面统一清理 */
@@ -112,6 +115,21 @@ export function restoreChat(): AgentMsg[] {
   console.warn('[agent] 本地会话数据已损坏，已清空')
   clearChatStorage()
   return []
+}
+
+/**
+ * 恢复时顺带剥掉上游函数调用标记。
+ *
+ * 旧版本把关模型原生标记当最终答复存进了 localStorage（表现为刷新后仍是
+ * 一屏 <||DSML||>）。这里读的时候洗一次，既不丢对话，也不用手工清缓存。
+ */
+function scrubMarkup(m: AgentMsg): AgentMsg {
+  const content = stripAgentMarkup(m.content)
+  if (content === m.content) return m
+  return {
+    ...m,
+    content: content || '（模型这一轮只输出了不支持的调用标记，内容已丢弃）',
+  }
 }
 
 export function clearChatStorage(): void {

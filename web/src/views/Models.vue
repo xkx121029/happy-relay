@@ -1,255 +1,175 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import BatchBar from '../components/BatchBar.vue'
 import VendorLogo from '../components/VendorLogo.vue'
 import { useBatch } from '../batch'
 import Modal from '../components/Modal.vue'
+import Select from '../components/Select.vue'
 import TemplateEditor from '../components/TemplateEditor.vue'
+import { api, type Model, type ModelInput, type VideoPreset } from '../api'
+import { confirmDialog, models, providers, toast } from '../store'
+import { capLabel } from '../utils'
+import { reasoningSummary } from '../reasoning'
+import { useModelList } from './models/useModelList'
+import { useModelEditor } from './models/useModelEditor'
+import { useModelTest } from './models/useModelTest'
+import { useQuickAggregate, useMultimodalAggregate, useWBAggregate } from './models/useModelAggregate'
+import { useModelBench, useModelStatus, useUpstreamProfile } from './models/useModelInsight'
 import {
-  api,
-  type AggCreateItem,
-  type AggDeclareItem,
-  type CatalogModel,
-  type Model,
-  type ModelConfig,
-  type ModelInput,
-  type Provider,
-  type TemplateSpec,
-  type UpstreamStat,
-  type VideoPreset,
-  type WBAggOptions,
-  type WBAggPlan,
-  type WBAggResult,
-} from '../api'
-import { confirmDialog, models, providers, state, toast } from '../store'
-import { capLabel, prettyJSON } from '../utils'
-import { REASONING_LEVELS, reasoningLevelLabel, reasoningSummary } from '../reasoning'
-import { detectVendor, displayModelName, normalizeModelId, vendorByKey } from '../vendor'
+  MODALITY_OPTIONS,
+  REASONING_DIALECTS,
+  REASONING_MODES,
+  ROUTE_PREVIEW,
+  TIER_OPTIONS,
+  ctxText,
+} from './models/types'
 
-const loading = ref(true)
-const editing = ref(false)
-const saving = ref(false)
-const catalog = ref<CatalogModel[]>([])
+/* ------------------------------------------------------------------
+ * 页面逻辑按用途拆在 ./models/ 下的 composable 里，这里只做拼装：
+ *   useModelList      加载 / 筛选 / 分页 / 视图偏好
+ *   useModelEditor    编辑弹窗（表单、折叠区、校验、保存）
+ *   useModelTest      整模与单上游连通测试
+ *   useModelAggregate 一键聚合 / 多模态聚合 / WB 聚合
+ *   useModelInsight   上游画像 / 模型状态 / 智力测评
+ * ------------------------------------------------------------------ */
 
-interface ModelForm {
-  id: number
-  inputs: ModelInput[]
-  route_strategy: string
-  tier: string
-  image_mode: string
-  context_length: string
-  // ---------- 思考等级 ----------
-  // reasoningMode 是界面上三选一的开关：
-  //   auto    —— 按渠道类型 + 上游模型名自动识别（默认）
-  //   off     —— 显式声明该模型不支持思考
-  //   manual  —— 手动指定档位（覆盖识别结果）
-  reasoningMode: 'auto' | 'off' | 'manual'
-  reasoningLevels: string[]
-  reasoningDefault: string
-  reasoningDialect: string
-  // reasoningAlwaysOn 声明「思考关不掉」：上游不认任何关闭参数，别向客户端承诺 off。
-  // 典型场景是同一个上游模型名挂在两个账号上，其中一个账号强制思考。
-  reasoningAlwaysOn: boolean
-  name: string
-  capability: string
-  enabled: boolean
-  remark: string
-  system_prompt: string
-  defaultsText: string
-  rpm: string
-  tpm: string
-  price_in: string
-  price_out: string
-  price_image: string
-  config: ModelConfig
-}
+const list = useModelList()
+const {
+  loading,
+  catalog,
+  load,
+  usableFilter,
+  usableCount,
+  providerFilter,
+  viewMode,
+  shownModels,
+  page,
+  pageCount,
+  pagedModels,
+  catalogOf,
+} = list
 
-function blank(): ModelForm {
-  const first = providers.value[0]
-  return {
-    id: 0,
-    inputs: first ? [{ provider_id: first.id, upstream_name: '', input_modalities: [] }] : [],
-    route_strategy: 'failover',
-    tier: '',
-    image_mode: '',
-    context_length: '',
-    reasoningMode: 'auto',
-    reasoningLevels: [],
-    reasoningDefault: '',
-    reasoningDialect: '',
-    reasoningAlwaysOn: false,
-    name: '',
-    capability: 'chat',
-    enabled: true,
-    remark: '',
-    system_prompt: '',
-    defaultsText: '{}',
-    rpm: '',
-    tpm: '',
-    price_in: '',
-    price_out: '',
-    price_image: '',
-    config: { chat: {}, image: {}, video: {}, video_query: {} },
-  }
-}
+const editor = useModelEditor(load)
+const {
+  editing,
+  saving,
+  form,
+  capabilities,
+  presets,
+  editingSpec,
+  defaultLevelOptions,
+  currentContext,
+  folds,
+  needChat,
+  needImage,
+  needVideo,
+  folded,
+  hasTemplates,
+  reasoningFoldSummary,
+  limitsFoldSummary,
+  routeFoldSummary,
+  nameEl,
+  upstreamEl,
+  defaultsEl,
+  addInput,
+  moveInput,
+  onProviderChange,
+  openCreate,
+  openEdit,
+  save,
+} = editor
 
-const form = reactive<ModelForm>(blank())
+const test = useModelTest()
+const { testResults, testModel, testTip, upTestState, upTestTip, inputLabel, testUpstream } = test
 
-const capabilities = computed(
-  () =>
-    state.meta?.capabilities || [
-      { value: 'chat', label: '文本对话' },
-      { value: 'image', label: '图片生成' },
-      { value: 'video', label: '视频生成' },
-      { value: 'embedding', label: '文本向量' },
-    ],
-)
-
-const presets = computed<VideoPreset[]>(() => state.meta?.video_presets || [])
-
-const tierOptions = [
-  { value: '', label: '自动（按模型名推断）' },
-  { value: 'light', label: '轻量 · 短问答' },
-  { value: 'standard', label: '标准 · 日常任务' },
-  { value: 'pro', label: '强力 · 复杂推理' },
-]
-
-// ---------- 思考等级 ----------
-const reasoningModes = [
-  { value: 'auto' as const, label: '自动识别' },
-  { value: 'off' as const, label: '不支持思考' },
-  { value: 'manual' as const, label: '手动指定' },
-]
-const reasoningDialects = [
-  { value: 'reasoning_effort', label: 'reasoning_effort（OpenAI / GPT-5 / o 系列）' },
-  { value: 'thinking_toggle', label: 'thinking 开关（GLM-4.5+ / 混元）' },
-  { value: 'anthropic_thinking', label: 'thinking 预算（Claude）' },
-  { value: 'gemini_thinking', label: 'thinkingBudget（Gemini）' },
-]
-
-// editingSpec 是正在编辑的模型当前被识别出的思考能力，用于回显判定依据。
-const editingSpec = computed(() => models.value.find((m) => m.id === form.id)?.reasoning)
-
-// 默认档位的可选项跟着「支持的档位」走，避免选出模型不接受的档。
-const defaultLevelOptions = computed(() => {
-  const allowed =
-    form.reasoningMode === 'manual' && form.reasoningLevels.length
-      ? form.reasoningLevels
-      : editingSpec.value?.levels || REASONING_LEVELS.map((l) => l.id)
-  // 声明恒开后 off 不可能生效，别让它出现在默认值里。
-  return REASONING_LEVELS.filter(
-    (l) => allowed.includes(l.id) && !(form.reasoningAlwaysOn && l.id === 'off')
-  ).map((l) => ({
-    id: l.id,
-    label: reasoningLevelLabel(l.id),
-  }))
+const quick = useQuickAggregate({
+  catalog,
+  providers,
+  models,
+  onDone: async () => {
+    // 新模型的渠道可能还没配密钥（usable=false），默认筛选会把它藏起来，
+    // 用户会以为没生成成功——这里直接切到「全部」，让结果立刻可见。
+    usableFilter.value = 'all'
+    await load()
+  },
 })
+const {
+  quickOpen,
+  quickBuilding,
+  quickGroups,
+  quickVendor,
+  quickCap,
+  quickOnlyMulti,
+  quickModel,
+  quickVendors,
+  quickShown,
+  quickCapOptions,
+  openQuick,
+  toggleQuickAll,
+  applyQuick,
+} = quick
 
-// 勾上「恒开」就把 off 从选择里摘掉：留着它只会让人以为还能关。
-watch(
-  () => form.reasoningAlwaysOn,
-  (on) => {
-    if (!on) return
-    form.reasoningLevels = form.reasoningLevels.filter((l) => l !== 'off')
-    if (form.reasoningDefault === 'off') form.reasoningDefault = ''
-  }
-);
+const multiAgg = useMultimodalAggregate(load)
+const { aggOpen, aggLoading, aggApplying, aggPlan, aggSelDeclares, aggSelCreates, aggSelCount, openAggregate, applyAggregate } =
+  multiAgg
 
-// currentContext 展示该模型当前生效的上下文窗口：
-// 优先用表单里填写的值，其次是模型库探测值（都没填时后端还会按模型名推断）。
-const currentContext = computed(() => {
-  const typed = Number(form.context_length)
-  if (typed > 0) return Math.round(typed)
-  return models.value.find((m) => m.id === form.id)?.catalog_context_length || 0
+const wbAgg = useWBAggregate(async () => {
+  usableFilter.value = 'all'
+  await load()
 })
+const {
+  wbAggOpen,
+  wbAggLoading,
+  wbAggApplying,
+  wbAggOptions,
+  wbAggProviders,
+  wbAggModels,
+  wbAggName,
+  wbAggPlan,
+  wbAggErr,
+  wbCatalogRefreshing,
+  openWBAgg,
+  previewWBAgg,
+  applyWBAgg,
+  toggleWBAggAllProviders,
+  toggleWBAggAllModels,
+  refreshWBCatalog,
+} = wbAgg
 
-const boundProviders = computed<Provider[]>(() =>
-  form.inputs
-    .map((i) => providers.value.find((p) => p.id === i.provider_id))
-    .filter((p): p is Provider => !!p),
-)
+const profile = useUpstreamProfile()
+const { profileOpen, profileLoading, profileList, profileCounts, openProfile, rateText, rateClass, healthLabel, healthClass } =
+  profile
 
-const hasTemplateProvider = computed(() => boundProviders.value.some((p) => p.kind === 'template'))
-const needChat = computed(() => hasTemplateProvider.value && form.capability === 'chat')
-const needImage = computed(() => hasTemplateProvider.value && form.capability === 'image')
-const needVideo = computed(() => form.capability === 'video')
+const status = useModelStatus()
+const {
+  statusOpen,
+  statusLoading,
+  statusModel,
+  statusRoute,
+  statusStats,
+  statusErr,
+  openStatus,
+  balanceText,
+  pctText,
+  pctClass,
+  latText,
+} = status
 
-function catalogOf(providerID: number): CatalogModel[] {
-  return catalog.value.filter((c) => c.provider_id === providerID && c.enabled)
-}
+const strategyText = editor.strategyText
+const tierName = editor.tierLabelByValue
 
-async function load() {
-  loading.value = true
-  try {
-    // 拉全量（含 usable 标记），由前端做「可用/不可用」筛选与统计；
-    // 其余页面（调试台、秘钥等）默认拿到的就是已过滤的可用列表。
-    const [p, m, c] = await Promise.all([
-      api.listProviders(),
-      api.listModels({ all: true }),
-      api.listCatalog(),
-    ])
-    providers.value = p
-    models.value = m
-    catalog.value = c
-  } catch (e: any) {
-    toast(e.message || '加载失败', 'error')
-  } finally {
-    loading.value = false
-  }
-}
+const bench = useModelBench()
+const { benchOpen, benchBusy, benchErr, systemModel, benchModels, benchAvgScore, benchScoreClass, openBench } = bench
+const runBench = (name: string) => bench.runBench(name, tierName)
+const runBenchAll = () => bench.runBenchAll(tierName)
 
-// 可用性筛选：默认只看可用的，调不通的模型不混在列表里误导人；
-// 切到「不可用」或「全部」可以管理它们（配好渠道后自动恢复可用）。
-const usableFilter = ref<'usable' | 'unusable' | 'all'>('usable')
-const usableCount = computed(() => models.value.filter((m) => m.usable !== false).length)
+/* ---------------- 页面级 UI 态 ---------------- */
+const moreOpen = ref(false)
+const tierOptions = TIER_OPTIONS
+const reasoningModes = REASONING_MODES
+const reasoningDialects = REASONING_DIALECTS
 
-// 上游筛选：只看绑定了某个渠道的模型（按模型的上游输入匹配，含多上游模型）。
-const providerFilter = ref(0) // 0 = 全部上游
-function modelProviderIDs(m: Model): number[] {
-  if (m.inputs?.length) return m.inputs.map((i) => i.provider_id)
-  return m.provider_ids?.length ? m.provider_ids : []
-}
-
-// 视图切换：卡片(块布局) / 列表。记到 localStorage，刷新不丢。
-const VM_KEY = 'relay.ui.models.view'
-const viewMode = ref<'block' | 'list'>('block')
-try {
-  const saved = localStorage.getItem(VM_KEY)
-  if (saved === 'block' || saved === 'list') viewMode.value = saved
-} catch {
-  /* localStorage 不可用时忽略 */
-}
-watch(viewMode, (v) => {
-  try {
-    localStorage.setItem(VM_KEY, v)
-  } catch {
-    /* ignore */
-  }
-})
-
-const shownModels = computed(() => {
-  let list = models.value
-  if (usableFilter.value === 'unusable') list = list.filter((m) => m.usable === false)
-  else if (usableFilter.value === 'usable') list = list.filter((m) => m.usable !== false)
-  if (providerFilter.value > 0) {
-    const pid = providerFilter.value
-    list = list.filter((m) => modelProviderIDs(m).includes(pid))
-  }
-  return list
-})
-
-// ---------- 分页：批量选择的全选只作用于当前页 ----------
-const PAGE_SIZE = 50
-const page = ref(1)
-const pageCount = computed(() => Math.max(1, Math.ceil(shownModels.value.length / PAGE_SIZE)))
-const pagedModels = computed(() =>
-  shownModels.value.slice((page.value - 1) * PAGE_SIZE, page.value * PAGE_SIZE),
-)
-watch([usableFilter, providerFilter], () => {
-  page.value = 1
-})
-
-// ---------- 批量操作（全选=当前筛选视图的当前页） ----------
+/* ---------------- 批量操作（全选=当前筛选视图的当前页） ---------------- */
 const bat = useBatch(
   () => pagedModels.value.map((m: Model) => m.id),
   (ids, action) => api.batchModels(ids, action),
@@ -258,212 +178,27 @@ const bat = useBatch(
 
 onMounted(load)
 
-function ensureSpecs() {
-  if (hasTemplateProvider.value && form.capability === 'chat' && !form.config.chat) form.config.chat = {}
-  if (hasTemplateProvider.value && form.capability === 'image' && !form.config.image) form.config.image = {}
-  if (form.capability === 'video') {
-    if (!form.config.video) form.config.video = {}
-    if (!form.config.video_query) form.config.video_query = {}
-  }
-}
-
-watch([hasTemplateProvider, () => form.capability], ensureSpecs)
-
-function addInput() {
-  if (!providers.value.length) {
-    toast('请先在「渠道」里创建上游', 'error')
-    return
-  }
-  const used = new Set(form.inputs.map((i) => i.provider_id))
-  const next = providers.value.find((p) => !used.has(p.id)) || providers.value[0]
-  form.inputs.push({ provider_id: next.id, upstream_name: '', input_modalities: [] })
-}
-
-function moveInput(index: number, delta: number) {
-  const target = index + delta
-  if (target < 0 || target >= form.inputs.length) return
-  const arr = form.inputs
-  const tmp = arr[index]
-  arr[index] = arr[target]
-  arr[target] = tmp
-}
-
-function onProviderChange(input: ModelInput) {
-  // 换了渠道，上游模型名一般也要换，交给用户重新选。
-  input.upstream_name = ''
-}
-
-function openCreate() {
-  if (!providers.value.length) {
-    toast('请先在「渠道」里创建上游', 'error')
-    return
-  }
-  Object.assign(form, blank())
-  form.config = { chat: {}, image: {}, video: {}, video_query: {} }
-  ensureSpecs()
-  editing.value = true
-}
-
-function openEdit(m: Model) {
-  let inputs: ModelInput[] = []
-  if (m.inputs && m.inputs.length) {
-    inputs = m.inputs.map((i) => ({
-      provider_id: i.provider_id,
-      upstream_name: i.upstream_name || m.upstream_name,
-      input_modalities: i.input_modalities ? [...i.input_modalities] : [],
-    }))
-  } else if (m.provider_ids && m.provider_ids.length) {
-    inputs = m.provider_ids.map((id) => ({ provider_id: id, upstream_name: m.upstream_name, input_modalities: [] }))
-  }
-  Object.assign(form, {
-    id: m.id,
-    inputs,
-    route_strategy: m.config?.route_strategy || 'failover',
-    tier: m.config?.tier || '',
-    image_mode: m.config?.image_mode || '',
-    context_length: m.config?.context_length ? String(m.config.context_length) : '',
-    reasoningMode: m.config?.reasoning_disabled
-      ? 'off'
-      : m.config?.reasoning_levels?.length || m.config?.reasoning_always_on
-        ? 'manual'
-        : 'auto',
-    reasoningLevels: [...(m.config?.reasoning_levels || [])],
-    reasoningDefault: m.config?.reasoning_default || '',
-    reasoningDialect: m.config?.reasoning_dialect || '',
-    reasoningAlwaysOn: !!m.config?.reasoning_always_on,
-    name: m.name,
-    capability: m.capability,
-    enabled: m.enabled,
-    remark: m.remark,
-    system_prompt: m.config?.system_prompt || '',
-    defaultsText:
-      m.config?.defaults && Object.keys(m.config.defaults).length ? prettyJSON(m.config.defaults) : '{}',
-    rpm: m.config?.rpm ? String(m.config.rpm) : '',
-    tpm: m.config?.tpm ? String(m.config.tpm) : '',
-    price_in: m.config?.price_in ? String(m.config.price_in) : '',
-    price_out: m.config?.price_out ? String(m.config.price_out) : '',
-    price_image: m.config?.price_image ? String(m.config.price_image) : '',
-    config: {
-      chat: m.config?.chat ? JSON.parse(JSON.stringify(m.config.chat)) : undefined,
-      image: m.config?.image ? JSON.parse(JSON.stringify(m.config.image)) : undefined,
-      video: m.config?.video ? JSON.parse(JSON.stringify(m.config.video)) : undefined,
-      video_query: m.config?.video_query ? JSON.parse(JSON.stringify(m.config.video_query)) : undefined,
-    },
-  })
-  ensureSpecs()
-  editing.value = true
-}
-
-function isSpecEmpty(s?: TemplateSpec | null): boolean {
-  if (!s) return true
-  const hasBody = !!s.body && Object.keys(s.body).length > 0
-  const hasResp =
-    !!s.response &&
-    Object.values(s.response).some((v) => v && (typeof v !== 'object' || Object.keys(v as any).length > 0))
-  return !s.path && !hasBody && !hasResp
-}
-
-function parseObject(text: string): { ok: boolean; value?: Record<string, any> } {
-  const t = text.trim()
-  if (!t) return { ok: true }
-  try {
-    const v = JSON.parse(t)
-    if (v === null || typeof v !== 'object' || Array.isArray(v)) return { ok: false }
-    return { ok: true, value: v }
-  } catch {
-    return { ok: false }
-  }
-}
-
-async function save() {
-  if (!form.name.trim()) {
-    toast('请填写对外模型名', 'error')
-    return
-  }
-  const inputs = form.inputs
-    .filter((i) => i.provider_id > 0 && i.upstream_name.trim())
-    .map((i) => ({
-      provider_id: i.provider_id,
-      upstream_name: i.upstream_name.trim(),
-      // 模态留空 = 交给后端按模型名自动推断；声明了才覆盖。
-      input_modalities: i.input_modalities?.length ? i.input_modalities : undefined,
-    }))
-  if (!inputs.length) {
-    toast('请至少配置一个上游（渠道 + 上游模型名）', 'error')
-    return
-  }
-  const parsed = parseObject(form.defaultsText)
-  if (!parsed.ok) {
-    toast('默认参数必须是合法的 JSON 对象', 'error')
-    return
-  }
-
-  const config: ModelConfig = {}
-  if (form.system_prompt.trim()) config.system_prompt = form.system_prompt.trim()
-  if (parsed.value && Object.keys(parsed.value).length) config.defaults = parsed.value
-  if (inputs.length > 1) config.route_strategy = form.route_strategy
-  if (form.tier) config.tier = form.tier
-  if (form.capability === 'image' && form.image_mode) config.image_mode = form.image_mode
-  // 上下文窗口：留空表示交给模型库探测值与启发式推断。
-  const ctx = Number(form.context_length)
-  if (ctx > 0) config.context_length = Math.round(ctx)
-  // 思考等级：默认全部留空，交给服务端按渠道类型 + 上游模型名识别。
-  if (form.reasoningMode === 'off') {
-    config.reasoning_disabled = true
-  } else if (form.reasoningMode === 'manual') {
-    // 恒开时 off 必须从档位里去掉，否则等于承诺一个做不到的档位。
-    const levels = form.reasoningAlwaysOn
-      ? form.reasoningLevels.filter((l) => l !== 'off')
-      : form.reasoningLevels
-    if (levels.length) config.reasoning_levels = [...levels]
-    if (form.reasoningDefault && !(form.reasoningAlwaysOn && form.reasoningDefault === 'off')) {
-      config.reasoning_default = form.reasoningDefault
-    }
-    if (form.reasoningDialect) config.reasoning_dialect = form.reasoningDialect
-    if (form.reasoningAlwaysOn) config.reasoning_always_on = true
-  } else if (form.reasoningDefault) {
-    // 自动识别档位、只调默认值：这是最常见的用法（识别对了，只想默认开高一点）。
-    config.reasoning_default = form.reasoningDefault
-  }
-  // 限速与单价：留空或 0 表示不设限 / 不计费。
-  const rpm = Number(form.rpm)
-  if (rpm > 0) config.rpm = rpm
-  const tpm = Number(form.tpm)
-  if (tpm > 0) config.tpm = tpm
-  const priceIn = Number(form.price_in)
-  if (priceIn > 0) config.price_in = priceIn
-  const priceOut = Number(form.price_out)
-  if (priceOut > 0) config.price_out = priceOut
-  const priceImage = Number(form.price_image)
-  if (priceImage > 0) config.price_image = priceImage
-  if (needChat.value && !isSpecEmpty(form.config.chat)) config.chat = form.config.chat!
-  if (needImage.value && !isSpecEmpty(form.config.image)) config.image = form.config.image!
-  if (needVideo.value && !isSpecEmpty(form.config.video)) config.video = form.config.video!
-  if (needVideo.value && !isSpecEmpty(form.config.video_query))
-    config.video_query = form.config.video_query!
-
-  saving.value = true
-  try {
-    await api.saveModel({
-      id: form.id || undefined,
-      inputs,
-      upstream_name: inputs[0].upstream_name,
-      name: form.name.trim(),
-      capability: form.capability,
-      config,
-      enabled: form.enabled,
-      remark: form.remark.trim(),
+/* ---------------- 上游模型候选（Select 用） ---------------- */
+/**
+ * 这个字段既要从渠道目录里挑，也要能填目录里没有的模型名，所以配 creatable。
+ * 按能力分组：一个渠道目录里对话 / 图片 / 视频模型混在一起，几百条不给分组很难找。
+ */
+function upstreamOptions(providerID: number) {
+  const rank: Record<string, number> = { chat: 0, image: 1, video: 2, embedding: 3 }
+  const seen = new Set<string>()
+  return catalogOf(providerID)
+    .slice()
+    .sort((a, b) => (rank[a.capability] ?? 9) - (rank[b.capability] ?? 9) || a.model_id.localeCompare(b.model_id))
+    .flatMap((c) => {
+      if (seen.has(c.model_id)) return [] // 同渠道同模型多处登记只留一条
+      seen.add(c.model_id)
+      return [
+        { value: c.model_id, label: c.model_id, group: capLabel(c.capability), hint: ctxText(c.context_length) },
+      ]
     })
-    toast('模型已保存')
-    editing.value = false
-    await load()
-  } catch (e: any) {
-    toast(e.message || '保存失败', 'error')
-  } finally {
-    saving.value = false
-  }
 }
 
+/* ---------------- 删除 ---------------- */
 async function remove(m: Model) {
   const ok = await confirmDialog({
     title: '删除模型',
@@ -480,6 +215,7 @@ async function remove(m: Model) {
   }
 }
 
+/* ---------------- 展示用纯函数 ---------------- */
 function applyPreset(preset: VideoPreset) {
   form.capability = 'video'
   form.config.video = preset.video ? JSON.parse(JSON.stringify(preset.video)) : {}
@@ -506,12 +242,6 @@ function inputSummary(m: Model) {
 // 支持对应模态的上游。因此把「纯文本模型」排在前面、「多模态模型」排在后面，
 // 一个对外模型名就能同时服务两类请求，并保留渠道内故障转移。
 
-const MODALITY_OPTIONS = [
-  { value: 'text', label: '文本' },
-  { value: 'image', label: '图片' },
-  { value: 'audio', label: '音频' },
-]
-
 function toggleInputModality(inp: ModelInput, v: string) {
   const set = new Set(inp.input_modalities || [])
   if (set.has(v)) set.delete(v)
@@ -522,9 +252,7 @@ function toggleInputModality(inp: ModelInput, v: string) {
 function modalityLabel(inp: ModelInput): string {
   const list = inp.input_modalities || []
   if (!list.length) return '自动推断'
-  return list
-    .map((v) => MODALITY_OPTIONS.find((o) => o.value === v)?.label || v)
-    .join('+')
+  return list.map((v) => MODALITY_OPTIONS.find((o) => o.value === v)?.label || v).join('+')
 }
 
 // aggregationNote 生成模型列表里的聚合路由说明；没有声明模态时返回空串。
@@ -548,517 +276,18 @@ function inputCount(m: Model): number {
   return m.provider_ids?.length || 1
 }
 
-// ---------- 多模态自动聚合 ----------
-// 扫描模型库，把「能读图但没被利用起来」的视觉上游自动变成聚合配置：
-// 已被模型引用的 → 补声明模态；没被引用的 → 新建聚合模型（视觉主上游 + 纯文本故障转移）。
-// 先出计划、前端勾选、再应用，避免一键改一堆。
-
-const aggOpen = ref(false)
-const aggLoading = ref(false)
-const aggApplying = ref(false)
-const aggPlan = ref<{ declares: AggDeclareItem[]; creates: AggCreateItem[] } | null>(null)
-const aggSelDeclares = ref<Record<string, boolean>>({})
-const aggSelCreates = ref<Record<string, boolean>>({})
-
-const aggSelCount = computed(
-  () =>
-    Object.values(aggSelDeclares.value).filter(Boolean).length +
-    Object.values(aggSelCreates.value).filter(Boolean).length,
-)
-
-async function openAggregate() {
-  aggOpen.value = true
-  aggLoading.value = true
-  try {
-    const plan = await api.autoAggregate({})
-    aggPlan.value = plan
-    aggSelDeclares.value = Object.fromEntries(plan.declares.map((d) => [d.key, true]))
-    aggSelCreates.value = Object.fromEntries(plan.creates.map((c) => [c.key, true]))
-  } catch (e: any) {
-    toast(e.message || '生成聚合计划失败', 'error')
-    aggOpen.value = false
-  } finally {
-    aggLoading.value = false
-  }
-}
-
-async function applyAggregate() {
-  if (!aggPlan.value) return
-  const declares = aggPlan.value.declares.filter((d) => aggSelDeclares.value[d.key]).map((d) => d.key)
-  const creates = aggPlan.value.creates.filter((c) => aggSelCreates.value[c.key]).map((c) => c.key)
-  if (!declares.length && !creates.length) {
-    toast('请至少勾选一项', 'error')
-    return
-  }
-  aggApplying.value = true
-  try {
-    const res = await api.autoAggregate({ apply: true, declares, creates })
-    toast(`已应用 ${res.applied ?? 0} 项聚合配置`)
-    aggOpen.value = false
-    await load()
-  } catch (e: any) {
-    toast(e.message || '应用失败', 'error')
-  } finally {
-    aggApplying.value = false
-  }
-}
-
 function modalityText(list: string[]): string {
   return list.map((v) => MODALITY_OPTIONS.find((o) => o.value === v)?.label || v).join('+')
 }
-
-// ---------- 上游健康画像 ----------
-// 每次真实调用的滚动累计（成功率 / EWMA 延迟 / 连续失败），重启不丢。
-// 路由自学习的数据来源：连续失败 >= 3 的上游会被自动排到尝试队列尾部。
-
-const profileOpen = ref(false)
-const profileLoading = ref(false)
-const profileList = ref<UpstreamStat[]>([])
-
-async function openProfile() {
-  profileOpen.value = true
-  profileLoading.value = true
-  try {
-    profileList.value = await api.upstreamStats()
-  } catch (e: any) {
-    toast(e.message || '加载画像失败', 'error')
-  } finally {
-    profileLoading.value = false
-  }
-}
-
-function rateText(s: UpstreamStat): string {
-  if (s.success_rate === undefined || s.success_rate < 0) return '—'
-  return s.success_rate.toFixed(1) + '%'
-}
-
-function rateClass(s: UpstreamStat): string {
-  const r = s.success_rate ?? -1
-  if (r < 0) return ''
-  if (r >= 95) return 'ok'
-  if (r >= 70) return ''
-  return 'danger'
-}
-
-function healthLabel(s: UpstreamStat): string {
-  if (s.consec_fails >= 3) return '连续失败 ' + s.consec_fails + ' 次'
-  if (s.consec_fails > 0) return '最近失败 ' + s.consec_fails + ' 次'
-  if (s.ok_count > 0) return '正常'
-  return '新上游'
-}
-
-function healthClass(s: UpstreamStat): string {
-  if (s.consec_fails >= 3) return 'danger'
-  if (s.consec_fails > 0) return 'warn'
-  if (s.ok_count > 0) return 'ok'
-  return 'brand'
-}
-
-// ---------- 快速建模：按模型名自动识别 + 一键匹配上游 ----------
-// 不再让用户写自然语言提示词（"帮我把 XX 的模型整合成 YY"），也不消耗 token：
-// 直接把模型库里的候选按「归一化模型名」分组 —— 同一个模型在不同渠道上的写法
-// 会收敛到一组（meta/llama-3.1-70b-instruct 与 llama-3.1-70b 视为同族），
-// 一组就是一个建议的对外模型，组里的每条记录就是一条匹配好的上游。
-// 用户只需要挑厂商（预设点）、勾几组、点生成。
-
-interface QuickUpstream {
-  provider_id: number
-  provider_name: string
-  provider_kind: string
-  upstream_name: string
-  input_modalities: string[]
-  context_length: number
-}
-
-interface QuickGroup {
-  key: string
-  /** 建议的对外模型名 */
-  name: string
-  capability: string
-  vendor: string
-  upstreams: QuickUpstream[]
-  /** 同名对外模型已存在时指向它，生成动作退化为「补齐上游」 */
-  existing?: Model
-  selected: boolean
-}
-
-const quickOpen = ref(false)
-const quickBuilding = ref(false)
-const quickGroups = ref<QuickGroup[]>([])
-const quickVendor = ref('') // '' = 全部厂商
-const quickCap = ref('chat')
-const quickOnlyMulti = ref(false)
-
-const quickModel = computed(() => {
-  const list = quickGroups.value.filter((g) => g.selected)
-  const creates = list.filter((g) => !g.existing).length
-  const updates = list.filter((g) => g.existing).length
-  return { total: list.length, creates, updates }
-})
-
-// 厂商预设点：带 logo、带组数，点一下就把列表筛到这一家。
-const quickVendors = computed(() => {
-  const map = new Map<string, { key: string; label: string; count: number }>()
-  for (const g of quickGroups.value) {
-    const vendor = vendorByKey(g.vendor)
-    const hit = map.get(vendor.key)
-    if (hit) hit.count++
-    else map.set(vendor.key, { key: vendor.key, label: vendor.label, count: 1 })
-  }
-  return [...map.values()].sort((a, b) => b.count - a.count)
-})
-
-const quickShown = computed(() => {
-  let list = quickGroups.value.filter((g) => g.capability === quickCap.value)
-  if (quickVendor.value) list = list.filter((g) => g.vendor === quickVendor.value)
-  if (quickOnlyMulti.value) list = list.filter((g) => g.upstreams.length >= 2)
-  // 多上游的排前面：一眼就能看到「哪些模型能真的做故障转移」。
-  return [...list].sort((a, b) => b.upstreams.length - a.upstreams.length || a.name.localeCompare(b.name))
-})
-
-const quickCapOptions = computed(() => {
-  const keys = [...new Set(quickGroups.value.map((g) => g.capability))]
-  const order = ['chat', 'image', 'video', 'embedding', 'speech', 'transcription']
-  return order.filter((k) => keys.includes(k)).map((k) => ({ value: k, label: capLabel(k), count: quickGroups.value.filter((g) => g.capability === k).length }))
-})
-
-async function openQuick() {
-  quickOpen.value = true
-  quickBuilding.value = true
-  try {
-    if (!catalog.value.length) catalog.value = await api.listCatalog()
-    if (!providers.value.length) providers.value = await api.listProviders()
-    buildQuickGroups()
-  } catch (e: any) {
-    toast(e.message || '读取模型库失败', 'error')
-  } finally {
-    quickBuilding.value = false
-  }
-}
-
-function buildQuickGroups() {
-  const enabledProviders = new Map(providers.value.filter((p) => p.enabled).map((p) => [p.id, p]))
-  const buckets = new Map<string, QuickGroup>()
-  for (const c of catalog.value) {
-    if (!c.enabled) continue
-    const p = enabledProviders.get(c.provider_id)
-    if (!p) continue
-    const key = `${c.capability}::${normalizeModelId(c.model_id)}`
-    if (!key.endsWith('::')) {
-      let g = buckets.get(key)
-      if (!g) {
-        g = {
-          key,
-          name: c.model_id,
-          capability: c.capability,
-          vendor: detectVendor(c.model_id, p.name, p.kind).key,
-          upstreams: [],
-          selected: false,
-        }
-        g.name = displayModelName(c.model_id)
-        buckets.set(key, g)
-      }
-      // 建议名取「最干净」的写法：不带组织前缀、长度短的优先，
-      // 最后统一去掉 org/ 前缀（对外模型名不需要 org 信息）。
-      if (nameScore(c.model_id) < nameScore(g.name)) g.name = displayModelName(c.model_id)
-      if (!g.upstreams.some((u) => u.provider_id === c.provider_id && u.upstream_name === c.model_id)) {
-        g.upstreams.push({
-          provider_id: c.provider_id,
-          provider_name: p.name,
-          provider_kind: p.kind,
-          upstream_name: c.model_id,
-          input_modalities: c.input_modalities || [],
-          context_length: c.context_length || 0,
-        })
-      }
-    }
-  }
-
-  const groups = [...buckets.values()]
-  // 已存在的同名对外模型：标记出来，生成时只补上游、不重复创建。
-  const byName = new Map(models.value.map((m) => [m.name.toLowerCase(), m]))
-  for (const g of groups) {
-    g.existing = byName.get(g.name.toLowerCase())
-    const missing = g.existing
-      ? g.upstreams.filter(
-          (u) => !g.existing!.inputs?.some((i) => i.provider_id === u.provider_id && i.upstream_name === u.upstream_name),
-        ).length
-      : g.upstreams.length
-    // 默认只勾「多上游聚合」和「已有同名模型但缺上游」这两种有明确收益的；
-    // 单上游模型默认不建——一口气生成几十个单上游模型等于把模型页塞满，
-    // 需要的话打开「包含单上游模型」再手动全选。
-    g.selected = g.capability === 'chat' && (g.upstreams.length >= 2 || (g.existing && missing > 0))
-  }
-  groups.sort((a, b) => b.upstreams.length - a.upstreams.length || a.name.localeCompare(b.name))
-  quickGroups.value = groups
-  quickVendor.value = ''
-  if (!quickCapOptions.value.some((o) => o.value === quickCap.value)) {
-    quickCap.value = quickCapOptions.value[0]?.value || 'chat'
-  }
-}
-
-// nameScore 越小越"干净"：没有组织前缀、没有版本尾巴、名字短的优先当对外名。
-function nameScore(name: string): number {
-  let s = 0
-  if (name.includes('/')) s += 100
-  if (/-(instruct|chat|preview|latest)$/i.test(name)) s += 20
-  return s + name.length / 100
-}
-
-function quickInputs(g: QuickGroup): ModelInput[] {
-  return g.upstreams.map((u) => ({
-    provider_id: u.provider_id,
-    upstream_name: u.upstream_name,
-    input_modalities: u.input_modalities,
-  }))
-}
-
-function toggleQuickAll(on: boolean) {
-  for (const g of quickShown.value) g.selected = on
-}
-
-async function applyQuick() {
-  const picked = quickGroups.value.filter((g) => g.selected)
-  if (!picked.length) {
-    toast('先勾选要生成的模型', 'error')
-    return
-  }
-  quickBuilding.value = true
-  let created = 0
-  let merged = 0
-  for (const g of picked) {
-    try {
-      if (g.existing) {
-        // 补齐上游：保留用户已有的顺序与备注，只把缺的接在末尾。
-        const inputs = [...(g.existing.inputs || [])]
-        for (const u of g.upstreams) {
-          if (!inputs.some((i) => i.provider_id === u.provider_id && i.upstream_name === u.upstream_name)) {
-            inputs.push({ provider_id: u.provider_id, upstream_name: u.upstream_name, input_modalities: u.input_modalities })
-          }
-        }
-        await api.saveModel({ ...g.existing, inputs })
-        merged++
-      } else {
-        await api.saveModel({
-          id: 0,
-          name: g.name,
-          upstream_name: g.upstreams[0]?.upstream_name || '',
-          capability: g.capability,
-          enabled: true,
-          remark: '',
-          inputs: quickInputs(g),
-          config: {
-            route_strategy: 'failover',
-            context_length: Math.max(0, ...g.upstreams.map((u) => u.context_length)),
-          },
-        } as any)
-        created++
-      }
-    } catch (e: any) {
-      toast(`「${g.name}」生成失败：${e.message || '未知错误'}`, 'error')
-    }
-  }
-  quickBuilding.value = false
-  if (created || merged) {
-    toast(`已生成 ${created} 个模型${merged ? `，补齐 ${merged} 个已有模型的上游` : ''}`)
-    quickOpen.value = false
-    // 新模型的渠道可能还没配密钥（usable=false），默认筛选会把它藏起来，
-    // 用户会以为没生成成功——这里直接切到「全部」，让结果立刻可见。
-    usableFilter.value = 'all'
-    await load()
-  }
-}
-
-// ---------- WorkBuddy 渠道聚合建模 ----------
-// 一个对外模型 = N 个 WB 渠道 × M 个上游模型；以后新渠道授权成功会自动接进来。
-const wbAggOpen = ref(false)
-const wbAggLoading = ref(false)
-const wbAggApplying = ref(false)
-const wbAggOptions = ref<WBAggOptions>({ providers: [], models: [] })
-const wbAggProviders = ref<number[]>([])
-const wbAggModels = ref<string[]>([])
-const wbAggName = ref('HY4')
-const wbAggPlan = ref<WBAggPlan | null>(null)
-const wbAggErr = ref('')
-
-async function openWBAgg() {
-  wbAggOpen.value = true
-  wbAggLoading.value = true
-  wbAggPlan.value = null
-  wbAggErr.value = ''
-  try {
-    const o = await api.wbAggregateOptions()
-    wbAggOptions.value = o
-    wbAggProviders.value = o.providers.filter((p) => p.enabled).map((p) => p.id)
-    // 默认勾「支持渠道数最多」的 4 个模型，正好对应常见的 4 个上游模型打通全部渠道。
-    wbAggModels.value = o.models.slice(0, 4).map((m) => m.model_id)
-    await previewWBAgg()
-  } catch (e: any) {
-    wbAggErr.value = e.message || '读取 WorkBuddy 渠道 / 模型库失败'
-  } finally {
-    wbAggLoading.value = false
-  }
-}
-
-function wbAggPayload(apply: boolean) {
-  return {
-    name: wbAggName.value.trim(),
-    provider_ids: wbAggProviders.value,
-    upstream_names: wbAggModels.value,
-    apply,
-  }
-}
-
-async function previewWBAgg() {
-  wbAggPlan.value = null
-  wbAggErr.value = ''
-  if (!wbAggName.value.trim() || !wbAggProviders.value.length || !wbAggModels.value.length) return
-  try {
-    wbAggPlan.value = (await api.wbAggregate(wbAggPayload(false))) as WBAggPlan
-  } catch (e: any) {
-    wbAggErr.value = e.message || '生成计划失败'
-  }
-}
-
-async function applyWBAgg() {
-  wbAggApplying.value = true
-  try {
-    const res = (await api.wbAggregate(wbAggPayload(true))) as WBAggResult
-    toast(
-      res.created
-        ? `已创建对外模型「${res.model.name}」，接入 ${res.added} 条上游`
-        : `已向「${res.model.name}」追加 ${res.added} 条上游`,
-    )
-    wbAggOpen.value = false
-    usableFilter.value = 'all'
-    await load()
-  } catch (e: any) {
-    toast(e.message || '聚合建模失败', 'error')
-  } finally {
-    wbAggApplying.value = false
-  }
-}
-
-function toggleWBAggAllProviders(on: boolean) {
-  wbAggProviders.value = on
-    ? wbAggOptions.value.providers.filter((p) => p.enabled).map((p) => p.id)
-    : []
-  previewWBAgg()
-}
-
-function toggleWBAggAllModels(on: boolean) {
-  wbAggModels.value = on ? wbAggOptions.value.models.map((m) => m.model_id) : []
-  previewWBAgg()
-}
-
-// 立即重拉官方目录，并让新上架的模型马上出现在候选里（保留已勾选的项）。
-const wbCatalogRefreshing = ref(false)
-async function refreshWBCatalog() {
-  wbCatalogRefreshing.value = true
-  try {
-    const res = await api.wbCatalogRefresh()
-    toast(
-      `模型库已刷新：${res.providers} 个渠道成功、新增/更新 ${res.changed} 条` +
-        (res.failed ? `，${res.failed} 个渠道失败` : ''),
-    )
-    const o = await api.wbAggregateOptions()
-    wbAggOptions.value = o
-    wbAggModels.value = wbAggModels.value.filter((id) => o.models.some((m) => m.model_id === id))
-    wbAggProviders.value = wbAggProviders.value.filter((id) => o.providers.some((p) => p.id === id))
-    await previewWBAgg()
-  } catch (e: any) {
-    toast(e.message || '刷新模型库失败', 'error')
-  } finally {
-    wbCatalogRefreshing.value = false
-  }
-}
-
-// ---------- 一键连通测试 ----------
-// 走调试台入口对模型发一条最小请求，验证「对外模型 → 上游 → 密钥」整条链路，
-// 并回显实际命中的渠道与耗时。仅支持 chat（image 会真实出图、花钱，留去调试台试）。
-const testResults = ref<
-  Record<string, { state: 'running' | 'ok' | 'fail'; ms?: number; provider?: string; error?: string }>
->({})
-
-async function testModel(m: Model) {
-  const cur = testResults.value[m.name]
-  if (cur?.state === 'running') return
-  if (m.capability !== 'chat') {
-    toast('一键测试目前只支持文本模型，其他能力请去调试台手动试', 'error')
-    return
-  }
-  testResults.value = { ...testResults.value, [m.name]: { state: 'running' } }
-  const started = performance.now()
-  try {
-    const res = await api.playgroundChat({
-      model: m.name,
-      stream: false,
-      messages: [{ role: 'user', content: 'ping' }],
-      max_tokens: 8,
-    })
-    testResults.value = {
-      ...testResults.value,
-      [m.name]: {
-        state: 'ok',
-        ms: Math.round(performance.now() - started),
-        provider: res?.provider || '',
-      },
-    }
-  } catch (e: any) {
-    testResults.value = {
-      ...testResults.value,
-      [m.name]: {
-        state: 'fail',
-        ms: Math.round(performance.now() - started),
-        error: e.message || '测试失败',
-      },
-    }
-  }
-}
-
-function testTip(m: Model): string {
-  const r = testResults.value[m.name]
-  if (!r) return '发一条 ping 验证整条链路'
-  if (r.state === 'running') return '测试中…'
-  if (r.state === 'ok') return `命中 ${r.provider || '上游'} · ${r.ms} ms`
-  return r.error || '测试失败'
-}
-
-// ---------- 指定上游测试：上游列里的每个 chip 可单独点击测连通 ----------
-// 跳过调度/熔断/画像直打该渠道，逐上游排查「哪个号不通」。
-const upTestResults = ref<Record<string, { state: 'running' | 'ok' | 'fail'; ms?: number; error?: string }>>({})
 
 function modelInputs(m: Model): ModelInput[] {
   if (m.inputs?.length) return m.inputs
   return (m.provider_ids || []).map((id) => ({ provider_id: id, upstream_name: m.upstream_name }))
 }
 
-function upTestKey(m: Model, inp: ModelInput): string {
-  return `${m.id}:${inp.provider_id}:${inp.upstream_name}`
-}
-
-function upTestState(m: Model, inp: ModelInput) {
-  return upTestResults.value[upTestKey(m, inp)]
-}
-
-function upTestTip(m: Model, inp: ModelInput): string {
-  const r = upTestState(m, inp)
-  const label = inputLabel(inp)
-  if (!r) return `单独测试上游「${label}」`
-  if (r.state === 'running') return `正在测试「${label}」…`
-  if (r.state === 'ok') return `「${label}」测试通过（${r.ms} ms）`
-  return `「${label}」测试失败：${r.error || '未知错误'}`
-}
-
-function inputLabel(inp: ModelInput): string {
-  const pname = providers.value.find((p) => p.id === inp.provider_id)?.name || `#${inp.provider_id}`
-  return inp.upstream_name ? `${pname} · ${inp.upstream_name}` : pname
-}
-
 // ---------- 列表卡片：上游链折叠 ----------
 // 一个聚合模型可能挂十几二十个上游，全平铺会把每一行撑成一堵墙。
 // 默认只展示前 3 个（足够看出主备关系），其余折叠成「+N」，点开再看全量。
-const ROUTE_PREVIEW = 3
 const expandedModels = reactive(new Set<number>())
 
 function providerName(id: number): string {
@@ -1105,90 +334,12 @@ function aggShort(m: Model): string {
   return `多模态聚合 · ${parts} 条路由规则`
 }
 
-async function testUpstream(m: Model, inp: ModelInput) {
-  const key = upTestKey(m, inp)
-  if (upTestResults.value[key]?.state === 'running') return
-  upTestResults.value = { ...upTestResults.value, [key]: { state: 'running' } }
-  const started = performance.now()
-  try {
-    const res = await api.testModelUpstream(m.id, inp.provider_id)
-    const ms = Math.round(performance.now() - started)
-    upTestResults.value = { ...upTestResults.value, [key]: { state: 'ok', ms } }
-    toast(`「${inputLabel(inp)}」测试通过（${ms} ms）`, 'success')
-  } catch (e: any) {
-    const ms = Math.round(performance.now() - started)
-    upTestResults.value = { ...upTestResults.value, [key]: { state: 'fail', ms, error: e.message || '测试失败' } }
-    toast(`「${inputLabel(inp)}」测试失败：${e.message || '未知错误'}`, 'error')
-  }
-}
-
 function tierLabel(m: Model) {
   const t = m.config?.tier
   if (!t) return '自动'
   return tierName(t)
 }
-
-function tierName(t: string) {
-  return ({ light: '轻量', standard: '标准', pro: '强力' })[t] || t
-}
-
-// ---------- 智力测评 ----------
-
-// 主模型当考官：三道固定题（数学 / 逻辑 / 指令遵循）考每个文本模型，
-// 主模型按参考答案打 0-100 分，档位随分数写回，auto 同档位内优先选高分模型。
-const benchOpen = ref(false)
-const benchBusy = ref('') // 正在测评的模型名；'__all__' 表示全部测评中
-const benchErr = ref<Record<string, string>>({})
-const systemModel = computed(() => state.meta?.settings?.system_model || '')
-
-// 被测对象：启用且可用的文本模型，排除 auto（是规则不是模型）与主模型（考官本人）。
-const benchModels = computed(() =>
-  models.value.filter(
-    (m) =>
-      m.enabled &&
-      m.usable !== false &&
-      m.capability === 'chat' &&
-      m.name !== 'auto' &&
-      m.name !== systemModel.value,
-  ),
-)
-
-function openBench() {
-  if (!systemModel.value) {
-    toast('请先在「设置 → 通用 → 系统级 AI 模型」里指定主模型，由它担任考官', 'error')
-    return
-  }
-  benchErr.value = {}
-  benchOpen.value = true
-}
-
-async function runBench(name: string) {
-  benchErr.value = { ...benchErr.value, [name]: '' }
-  try {
-    const r = await api.benchmarkModel(name)
-    // 测评产物就地写进本地列表，省一次整页刷新。
-    const m = models.value.find((x) => x.name === name)
-    if (m) m.config = { ...m.config, tier: r.tier, intelligence: r.score }
-    toast(`「${name}」测评完成：${r.score} 分（${tierName(r.tier)}）`)
-  } catch (e: any) {
-    benchErr.value = { ...benchErr.value, [name]: e.message || '测评失败' }
-  }
-}
-
-async function runBenchAll() {
-  if (!benchModels.value.length) return
-  benchBusy.value = '__all__'
-  try {
-    for (const m of benchModels.value) {
-      benchBusy.value = m.name
-      await runBench(m.name)
-    }
-  } finally {
-    benchBusy.value = ''
-  }
-}
 </script>
-
 <template>
   <div>
     <div class="page-head">
@@ -1200,23 +351,35 @@ async function runBenchAll() {
         </p>
       </div>
       <div class="row">
-        <button class="btn btn-sm" :disabled="loading" @click="load">刷新</button>
-        <RouterLink class="btn btn-sm" to="/builtin">内置模型</RouterLink>
-        <button class="btn btn-sm" @click="openBench">智力测评</button>
-        <button class="btn btn-sm" @click="openAggregate">多模态自动聚合</button>
         <button
           class="btn btn-ai btn-sm"
-          @click="openWBAgg"
-          title="选 WorkBuddy 渠道 × 上游模型，聚合成一个对外模型；新渠道授权成功后会自动接入"
+          @click="openQuick"
+          title="读模型库：同名模型自动归组，一组就是一个对外模型，组内每条记录是一条已匹配的上游"
         >
-          WB 聚合建模
-        </button>
-        <button class="btn btn-sm" @click="openProfile">上游画像</button>
-        <button class="btn btn-ai btn-sm" @click="openQuick" title="按模型名自动识别厂商与同族上游，一键生成对外模型">
-          快速建模
+          一键聚合
         </button>
         <button class="btn btn-primary btn-sm" @click="openCreate">新建模型</button>
+        <button class="btn btn-sm btn-ghost" @click="moreOpen = !moreOpen">
+          更多操作 {{ moreOpen ? '▴' : '▾' }}
+        </button>
       </div>
+    </div>
+
+    <!-- 二级工具条：低频但要用的入口，别和数据筛挤在同一行 -->
+    <div v-if="moreOpen" class="more-bar">
+      <button class="btn btn-sm btn-ghost" :disabled="loading" @click="load">刷新</button>
+      <RouterLink class="btn btn-sm btn-ghost" to="/builtin">内置模型</RouterLink>
+      <button class="btn btn-sm btn-ghost" @click="openBench">智力测评</button>
+      <button class="btn btn-sm btn-ghost" @click="openAggregate">多模态自动聚合</button>
+      <button
+        class="btn btn-sm btn-ghost"
+        @click="openWBAgg"
+        title="选 WorkBuddy 渠道 × 上游模型，聚合成一个对外模型；新渠道授权成功后会自动接入"
+      >
+        WB 聚合建模
+      </button>
+      <button class="btn btn-sm btn-ghost" @click="openProfile">上游画像</button>
+      <RouterLink class="btn btn-sm btn-ghost" to="/catalog">去模型库聚合</RouterLink>
     </div>
 
     <div class="toolbar">
@@ -1242,10 +405,10 @@ async function runBenchAll() {
         >
           全部
         </button>
-        <select v-model.number="providerFilter" class="select" style="width: 190px" title="按绑定渠道筛选模型">
+        <Select v-model.number="providerFilter" style="width: 190px" aria-label="按绑定渠道筛选模型">
           <option :value="0">全部上游（{{ models.length }}）</option>
           <option v-for="p in providers" :key="p.id" :value="p.id">{{ p.name }}</option>
-        </select>
+        </Select>
         <div class="view-toggle" role="group" aria-label="视图切换">
           <button type="button" :class="{ active: viewMode === 'block' }" @click="viewMode = 'block'" title="卡片 / 块布局">
             <span class="vt-ico">▦</span> 卡片
@@ -1391,6 +554,7 @@ async function runBenchAll() {
                 </span>
               </div>
               <div class="mc-actions">
+                <button class="btn btn-sm btn-text" title="查看模型状态与智能优选排序" @click="openStatus(m)">状态</button>
                 <button
                   class="btn btn-sm btn-text"
                   :disabled="testResults[m.name]?.state === 'running'"
@@ -1456,6 +620,7 @@ async function runBenchAll() {
             <span v-else class="badge ok"><span class="dot" />可用</span>
           </div>
           <div class="mr-actions">
+            <button class="btn btn-sm btn-text" title="查看模型状态与智能优选排序" @click="openStatus(m)">状态</button>
             <button class="btn btn-sm btn-text" :disabled="testResults[m.name]?.state === 'running'" :title="testTip(m)" @click="testModel(m)">
               {{ testResults[m.name]?.state === 'running' ? '测…' : '测试' }}
             </button>
@@ -1502,285 +667,379 @@ async function runBenchAll() {
     <Modal
       v-if="editing"
       wide
-      :title="form.id ? '编辑模型' : '新建模型'"
-      subtitle="可以配置多个上游，按顺序尝试，失败自动切换。"
+      :title="form.id ? `编辑模型 · ${form.name || '未命名'}` : '新建模型'"
+      subtitle="填名字、接渠道，两件事就能调用。其余选项按需展开。"
       @close="editing = false"
     >
-      <div class="grid cols-2" style="gap: 0 18px">
-        <div class="field">
-          <label>对外模型名</label>
-          <input v-model="form.name" class="input code" placeholder="gpt-4o-mini" />
-        </div>
-        <div class="field">
-          <label>能力</label>
-          <select v-model="form.capability" class="select">
-            <option v-for="c in capabilities" :key="c.value" :value="c.value">{{ c.label }}</option>
-          </select>
-          <div class="hint">{{ capabilities.find((c) => c.value === form.capability)?.endpoint }}</div>
-        </div>
-      </div>
+      <div class="ef-split">
+        <!-- ============ 左栏（窄）：只放名字与渠道 ============ -->
+        <div class="ef-left">
+          <div class="ef-col-h">基础</div>
+          <!-- 身份：一眼填完的必填项 -->
+          <div class="ef-core">
+            <div class="field ef-core-name">
+              <label>对外模型名 <span class="muted" style="font-weight: 400; font-size: 11px">必填</span></label>
+              <input
+                ref="nameEl"
+                v-model="form.name"
+                class="input code ef-name-input"
+                placeholder="gpt-4o-mini"
+              />
+              <div class="hint">客户端请求里填的 model 名。</div>
+            </div>
+            <div class="grid cols-2" style="gap: 0 10px">
+              <div class="field">
+                <label>能力</label>
+                <Select v-model="form.capability" aria-label="能力">
+                  <option v-for="c in capabilities" :key="c.value" :value="c.value">{{ c.label }}</option>
+                </Select>
+              </div>
+              <div class="field">
+                <label>状态</label>
+                <label class="switch" style="height: 34px">
+                  <input v-model="form.enabled" type="checkbox" />
+                  <span class="track" />
+                  <span>{{ form.enabled ? '已启用' : '已停用' }}</span>
+                </label>
+              </div>
+            </div>
+            <div class="field ef-remark">
+              <input v-model="form.remark" class="input" placeholder="备注（可选）" />
+            </div>
+          </div>
 
-      <div class="field">
-        <label>上游列表（按顺序尝试，失败自动切换）</label>
-        <div
-          v-for="(inp, i) in form.inputs"
-          :key="i"
-          class="upstream-row"
-        >
-          <div class="row" style="align-items: center; gap: 8px; flex-wrap: nowrap">
-            <span class="badge brand">{{ i + 1 }}</span>
-            <select
+          <!-- 渠道：必经路径，直接可见，不折叠 -->
+          <div ref="upstreamEl" class="ef-sec">
+            <div class="ef-sec-h">
+              <span>上游渠道</span>
+              <span class="grow" />
+              <button class="btn btn-sm btn-ghost" @click="addInput">+ 添加</button>
+            </div>
+        <div v-if="!form.inputs.length" class="dlg-empty" style="padding: 22px">
+          <div class="big">还没有绑定任何渠道</div>
+          <div class="desc">至少接一个上游，这个模型才能响应调用。</div>
+          <button class="btn btn-primary btn-sm" @click="addInput">+ 添加第一个上游</button>
+        </div>
+        <div v-for="(inp, i) in form.inputs" :key="i" class="ef-up-row">
+          <span class="ef-up-idx">{{ i + 1 }}</span>
+          <div class="ef-up-main">
+            <Select
               v-model.number="inp.provider_id"
-              class="select"
-              style="flex: 1; min-width: 120px"
+              aria-label="上游渠道"
+              style="width: 100%"
               @change="onProviderChange(inp)"
             >
               <option v-for="p in providers" :key="p.id" :value="p.id">{{ p.name }}</option>
-            </select>
-            <input
+            </Select>
+            <Select
               v-model="inp.upstream_name"
-              class="input code"
-              style="flex: 1.4; min-width: 140px"
-              :list="`cat-${i}`"
-              placeholder="上游模型名（可从模型库选）"
+              :options="upstreamOptions(inp.provider_id)"
+              creatable
+              aria-label="上游模型名"
+              placeholder="上游模型名"
+              empty-text="该渠道目录为空，直接输入模型名即可"
+              style="width: 100%; margin-top: 6px"
             />
-            <datalist :id="`cat-${i}`">
-              <option v-for="c in catalogOf(inp.provider_id)" :key="c.id" :value="c.model_id" />
-            </datalist>
-            <button class="btn btn-sm btn-ghost" :disabled="i === 0" @click="moveInput(i, -1)">上移</button>
-            <button
-              class="btn btn-sm btn-ghost"
-              :disabled="i === form.inputs.length - 1"
-              @click="moveInput(i, 1)"
-            >
-              下移
+            <div class="ef-up-tools">
+              <input
+                v-model.number="inp.weight"
+                type="number"
+                step="0.1"
+                min="0.1"
+                max="10"
+                class="input"
+                style="width: 76px; flex: none"
+                placeholder="权重"
+                aria-label="智能调度权重"
+                title="智能调度权重：智能优选里有效延迟=均延迟÷权重。>1 更容易被选中，<1 是惩罚；留空=1 不干预。不影响主备顺序。"
+              />
+              <span class="grow" />
+              <button
+                class="btn btn-sm btn-ghost"
+                :disabled="i === 0"
+                aria-label="上移"
+                title="上移（越靠前越先被尝试）"
+                @click="moveInput(i, -1)"
+              >↑</button>
+              <button
+                class="btn btn-sm btn-ghost"
+                :disabled="i === form.inputs.length - 1"
+                aria-label="下移"
+                title="下移"
+                @click="moveInput(i, 1)"
+              >↓</button>
+              <button
+                class="btn btn-sm btn-ghost"
+                style="color: var(--danger)"
+                aria-label="移除"
+                title="移除该上游"
+                @click="form.inputs.splice(i, 1)"
+              >✕</button>
+            </div>
+            <div class="ef-up-mod">
+              <span class="hint" style="flex: none">模态</span>
+              <span
+                v-for="mo in MODALITY_OPTIONS"
+                :key="mo.value"
+                class="modality-chip"
+                :class="{ active: inp.input_modalities?.includes(mo.value) }"
+                @click="toggleInputModality(inp, mo.value)"
+              >{{ mo.label }}</span>
+            </div>
+          </div>
+        </div>
+        <div v-if="form.inputs.length" class="ef-left-note">
+          排在前面的先被尝试。声明模态可把纯文本与多模态上游聚合成一个对外模型。
+        </div>
+      </div>
+        </div>
+
+        <!-- ============ 右栏（宽）：进阶配置 ============ -->
+        <div class="ef-right">
+          <div class="ef-col-h">
+            进阶配置
+            <span class="ef-col-sub">不配也能用，按需展开</span>
+          </div>
+
+          <!-- 进阶：默认收起，摘要行显示当前状态 -->
+          <div class="ef-fold">
+            <button type="button" :class="folded('route')" @click="folds.route = !folds.route">
+              <span class="ef-chev">›</span>
+              <span>路由与调度</span>
+              <span class="ef-fold-sum">{{ routeFoldSummary }}</span>
             </button>
-            <button class="btn btn-sm btn-ghost" style="color: var(--danger)" @click="form.inputs.splice(i, 1)">
-              移除
+            <div v-show="folds.route" class="ef-fold-body">
+              <div class="grid" :class="form.capability === 'image' ? 'cols-3' : 'cols-2'" style="gap: 0 14px">
+                <div class="field">
+                  <label>自动切换策略</label>
+                  <Select v-model="form.route_strategy" aria-label="自动切换策略" :disabled="form.inputs.length < 2">
+                    <option value="failover">主备（按顺序，失败切换）</option>
+                    <option value="round_robin">轮询（依次轮流使用）</option>
+                    <option value="random">随机</option>
+                  </Select>
+                </div>
+                <div class="field">
+                  <label>渠道重试上限（0=跟随全局）</label>
+                  <input
+                    v-model="form.failover_max_providers"
+                    class="input"
+                    type="number"
+                    min="0"
+                    max="200"
+                    placeholder="0（不限）"
+                  />
+                  <div class="hint">上游报错时最多换多少个渠道；全部试完才汇总报错。留空跟随全局设置。</div>
+                </div>
+                <div class="field">
+                  <label>档位（供 auto 挑选）</label>
+                  <Select v-model="form.tier" aria-label="档位">
+                    <option v-for="t in tierOptions" :key="t.value" :value="t.value">{{ t.label }}</option>
+                  </Select>
+                </div>
+                <div v-if="form.capability === 'image'" class="field">
+                  <label>图片请求模式</label>
+                  <Select v-model="form.image_mode" aria-label="图片请求模式">
+                    <option value="">标准（参数放顶层）</option>
+                    <option value="extra_body">extra_body（Agnes 等）</option>
+                  </Select>
+                </div>
+              </div>
+              <div class="field">
+                <label>上下文窗口（token）</label>
+                <input
+                  v-model="form.context_length"
+                  class="input"
+                  type="number"
+                  min="0"
+                  placeholder="留空自动推断"
+                />
+                <div class="hint">
+                  留空时依次回退到模型库探测值、按模型名推断。
+                  <template v-if="currentContext > 0">当前生效约 {{ currentContext.toLocaleString() }} tokens。</template>
+                  <template v-else>当前无法确定，将不做长度校验。</template>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="ef-fold">
+            <button type="button" :class="folded('reasoning')" @click="folds.reasoning = !folds.reasoning">
+              <span class="ef-chev">›</span>
+              <span>思考等级</span>
+              <span class="ef-fold-sum">{{ reasoningFoldSummary }}</span>
             </button>
+            <div v-show="folds.reasoning" class="ef-fold-body">
+              <div class="field">
+                <label>识别方式</label>
+                <div class="rsn-row">
+                  <button
+                    v-for="mode in reasoningModes"
+                    :key="mode.value"
+                    type="button"
+                    class="rsn-mode"
+                    :class="{ active: form.reasoningMode === mode.value }"
+                    @click="form.reasoningMode = mode.value"
+                  >
+                    {{ mode.label }}
+                  </button>
+                </div>
+                <div class="hint">
+                  <template v-if="form.reasoningMode === 'auto'">
+                    按渠道类型与上游模型名自动识别。当前识别：
+                    <b>{{ reasoningSummary(editingSpec) || '不支持思考' }}</b>
+                    <template v-if="editingSpec?.source">（{{ editingSpec.source }}）</template>
+                  </template>
+                  <template v-else-if="form.reasoningMode === 'off'">
+                    显式声明不支持思考：对外不返回 reasoning 字段。
+                  </template>
+                  <template v-else>只暴露下面勾选的档位，客户端传其它档位会收敛到最接近的一档。</template>
+                </div>
+              </div>
+              <template v-if="form.reasoningMode !== 'off'">
+                <div class="field">
+                  <label>{{ form.reasoningMode === 'manual' ? '支持的档位' : '默认档位' }}</label>
+                  <div v-if="form.reasoningMode === 'manual'" class="rsn-levels">
+                    <label
+                      v-for="lv in REASONING_LEVELS"
+                      :key="lv.id"
+                      class="rsn-chip"
+                      :class="{ on: form.reasoningLevels.includes(lv.id), off: form.reasoningAlwaysOn && lv.id === 'off' }"
+                    >
+                      <input
+                        v-model="form.reasoningLevels"
+                        type="checkbox"
+                        :value="lv.id"
+                        class="row-check"
+                        :disabled="form.reasoningAlwaysOn && lv.id === 'off'"
+                      />
+                      <span>{{ lv.label }}</span>
+                    </label>
+                  </div>
+                  <label v-if="form.reasoningMode === 'manual'" class="rsn-sub">默认档位</label>
+                  <Select v-model="form.reasoningDefault" aria-label="默认思维档位">
+                    <option value="">不指定（用识别出的默认档）</option>
+                    <option v-for="lv in defaultLevelOptions" :key="lv.id" :value="lv.id">{{ lv.label }}</option>
+                  </Select>
+                </div>
+                <template v-if="form.reasoningMode === 'manual'">
+                  <div class="field">
+                    <label>思考开关</label>
+                    <label class="rsn-chip" :class="{ on: form.reasoningAlwaysOn }" style="width: fit-content">
+                      <input v-model="form.reasoningAlwaysOn" type="checkbox" class="row-check" />
+                      <span>思考恒开（关不掉）</span>
+                    </label>
+                  </div>
+                  <div class="field">
+                    <label>上游方言（一般不用改）</label>
+                    <Select v-model="form.reasoningDialect" aria-label="上游方言">
+                      <option value="">按渠道类型自动决定</option>
+                      <option v-for="d in reasoningDialects" :key="d.value" :value="d.value">{{ d.label }}</option>
+                    </Select>
+                  </div>
+                </template>
+              </template>
+            </div>
           </div>
-          <div class="modality-row">
-            <span class="hint" style="flex: none">输入模态：</span>
-            <span
-              v-for="mo in MODALITY_OPTIONS"
-              :key="mo.value"
-              class="modality-chip"
-              :class="{ active: inp.input_modalities?.includes(mo.value) }"
-              @click="toggleInputModality(inp, mo.value)"
-            >{{ mo.label }}</span>
-            <span class="hint">{{ modalityLabel(inp) }}</span>
+
+          <div class="ef-fold">
+            <button type="button" :class="folded('limits')" @click="folds.limits = !folds.limits">
+              <span class="ef-chev">›</span>
+              <span>系统提示 · 默认参数 · 限速计费</span>
+              <span class="ef-fold-sum">{{ limitsFoldSummary }}</span>
+            </button>
+            <div v-show="folds.limits" class="ef-fold-body">
+              <div class="field">
+                <label>系统提示（可选）</label>
+                <textarea v-model="form.system_prompt" class="textarea" rows="2" placeholder="会自动加在对话最前面" />
+              </div>
+              <div class="field">
+                <label>默认参数（JSON）</label>
+                <textarea
+                  ref="defaultsEl"
+                  v-model="form.defaultsText"
+                  class="textarea code"
+                  rows="3"
+                  placeholder='{"temperature": 0.7}'
+                />
+              </div>
+              <div class="dlg-h">限速与计费（可选）</div>
+              <div class="grid cols-2" style="gap: 0 14px">
+                <div class="field">
+                  <label>每分钟请求上限 RPM</label>
+                  <input v-model="form.rpm" class="input" type="number" min="0" placeholder="0 = 不限制" />
+                </div>
+                <div class="field">
+                  <label>每分钟 Token 上限 TPM</label>
+                  <input v-model="form.tpm" class="input" type="number" min="0" placeholder="0 = 不限制" />
+                </div>
+                <div class="field">
+                  <label>输入单价（每 1K token）</label>
+                  <input v-model="form.price_in" class="input" type="number" min="0" step="0.0001" placeholder="0 = 不计费" />
+                </div>
+                <div class="field">
+                  <label>输出单价（每 1K token）</label>
+                  <input v-model="form.price_out" class="input" type="number" min="0" step="0.0001" placeholder="0 = 不计费" />
+                </div>
+                <div class="field">
+                  <label>缓存命中单价（每 1K token）</label>
+                  <input v-model="form.price_cache_read" class="input" type="number" min="0" step="0.0001" placeholder="0 = 不计这部分" />
+                </div>
+                <div class="field" style="margin-bottom: 0">
+                  <label>图片单价（每张）</label>
+                  <input v-model="form.price_image" class="input" type="number" min="0" step="0.0001" placeholder="0 = 不计费" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 请求模板：只在这一步真的需要时出现 -->
+          <div v-if="hasTemplates" class="ef-fold">
+            <button type="button" :class="folded('template')" @click="folds.template = !folds.template">
+              <span class="ef-chev">›</span>
+              <span>请求模板</span>
+              <span class="ef-fold-sum">自定义渠道 · 视频</span>
+            </button>
+            <div v-show="folds.template" class="ef-fold-body">
+              <div v-if="presets.length && form.capability === 'video'" class="field">
+                <label>视频模板预设</label>
+                <div class="chips">
+                  <span v-for="p in presets" :key="p.name" class="chip" :title="p.description" @click="applyPreset(p)">
+                    {{ p.name }}
+                  </span>
+                </div>
+              </div>
+              <template v-if="needChat">
+                <TemplateEditor v-if="form.config.chat" :spec="form.config.chat" label="对话模板（自定义渠道）" />
+              </template>
+              <template v-if="needImage">
+                <TemplateEditor v-if="form.config.image" :spec="form.config.image" label="图片模板（自定义渠道）" />
+              </template>
+              <template v-if="needVideo">
+                <TemplateEditor v-if="form.config.video" :spec="form.config.video" label="视频提交模板" show-response />
+                <TemplateEditor
+                  v-if="form.config.video_query"
+                  :spec="form.config.video_query"
+                  label="视频查询模板（异步任务需要）"
+                  show-response
+                />
+              </template>
+            </div>
           </div>
         </div>
-        <div v-if="!form.inputs.length" class="hint">还没有上游，请点击下面的按钮添加。</div>
-        <button class="btn btn-sm" @click="addInput">+ 添加上游</button>
-        <div class="hint">
-          下拉里带出的是模型库里该渠道探测到的模型；也可以直接手填。同一个模型在不同渠道上的上游名可以不同。
-          为每个上游声明输入模态后，可把纯文本模型和多模态模型聚合成一个对外模型：纯文本请求路由到纯文本上游，带图/带音频请求自动路由到声明了对应模态的上游。
-        </div>
       </div>
-
-      <div class="grid" :class="form.capability === 'image' ? 'cols-3' : 'cols-2'" style="gap: 0 14px">
-        <div class="field">
-          <label>自动切换策略</label>
-          <select v-model="form.route_strategy" class="select" :disabled="form.inputs.length < 2">
-            <option value="failover">主备（按顺序，失败切换）</option>
-            <option value="round_robin">轮询（依次轮流使用）</option>
-            <option value="random">随机</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>档位（供 auto 自动模型挑选）</label>
-          <select v-model="form.tier" class="select">
-            <option v-for="t in tierOptions" :key="t.value" :value="t.value">{{ t.label }}</option>
-          </select>
-        </div>
-        <div v-if="form.capability === 'image'" class="field">
-          <label>图片请求模式</label>
-          <select v-model="form.image_mode" class="select">
-            <option value="">标准（参数放顶层）</option>
-            <option value="extra_body">extra_body（Agnes 等）</option>
-          </select>
-          <div class="hint">
-            Agnes Image 2.1 Flash 要求 response_format 与参考图放在 extra_body 里，选这一项即可兼容。
-          </div>
-        </div>
-      </div>
-
-      <!-- 思考等级：默认自动识别，识别不准时才手动覆盖 -->
-      <div class="field">
-        <label>思考等级</label>
-        <div class="rsn-row">
-          <button
-            v-for="mode in reasoningModes"
-            :key="mode.value"
-            type="button"
-            class="rsn-mode"
-            :class="{ active: form.reasoningMode === mode.value }"
-            @click="form.reasoningMode = mode.value"
-          >
-            {{ mode.label }}
-          </button>
-        </div>
-        <div class="hint">
-          <template v-if="form.reasoningMode === 'auto'">
-            按渠道类型与上游模型名自动识别。当前识别：
-            <b>{{ reasoningSummary(editingSpec) || '不支持思考' }}</b>
-            <template v-if="editingSpec?.source">（{{ editingSpec.source }}）</template>
-          </template>
-          <template v-else-if="form.reasoningMode === 'off'">
-            显式声明该模型不支持思考：对外不返回 reasoning 字段，客户端会隐藏思考强度入口。
-          </template>
-          <template v-else>
-            手动指定：对外只暴露下面勾选的档位，客户端传入其它档位会被收敛到最接近的一档。
-          </template>
-        </div>
-      </div>
-      <div v-if="form.reasoningMode !== 'off'" class="field">
-        <label>{{ form.reasoningMode === 'manual' ? '支持的档位' : '默认档位' }}</label>
-        <div v-if="form.reasoningMode === 'manual'" class="rsn-levels">
-          <label
-            v-for="lv in REASONING_LEVELS"
-            :key="lv.id"
-            class="rsn-chip"
-            :class="{ on: form.reasoningLevels.includes(lv.id), off: form.reasoningAlwaysOn && lv.id === 'off' }"
-          >
-            <input
-              v-model="form.reasoningLevels"
-              type="checkbox"
-              :value="lv.id"
-              class="row-check"
-              :disabled="form.reasoningAlwaysOn && lv.id === 'off'"
-            />
-            <span>{{ lv.label }}</span>
-          </label>
-        </div>
-        <label v-if="form.reasoningMode === 'manual'" class="rsn-sub">默认档位</label>
-        <select v-model="form.reasoningDefault" class="select">
-          <option value="">不指定（用识别出的默认档）</option>
-          <option v-for="lv in defaultLevelOptions" :key="lv.id" :value="lv.id">{{ lv.label }}</option>
-        </select>
-        <div class="hint">
-          客户端在请求里传 <code>reasoning_effort</code> 时以客户端为准；没传时用这里的默认档。
-          中转站会把它翻译成上游真正认识的参数（OpenAI 的 reasoning_effort、Claude 的 thinking
-          预算、Gemini 的 thinkingBudget、GLM/混元的思考开关）。
-        </div>
-      </div>
-      <div v-if="form.reasoningMode === 'manual'" class="field">
-        <label>思考开关</label>
-        <label class="rsn-chip" :class="{ on: form.reasoningAlwaysOn }" style="width: fit-content">
-          <input v-model="form.reasoningAlwaysOn" type="checkbox" class="row-check" />
-          <span>思考恒开（关不掉）</span>
-        </label>
-        <div class="hint">
-          同一个上游模型挂在两个账号上时，可能一个能关、一个强制思考。勾上后对外不再提供
-          <code>off</code>，也不会向上游注入任何思考参数。
-        </div>
-      </div>
-      <div v-if="form.reasoningMode === 'manual'" class="field">
-        <label>上游方言（一般不用改）</label>
-        <select v-model="form.reasoningDialect" class="select">
-          <option value="">按渠道类型自动决定</option>
-          <option v-for="d in reasoningDialects" :key="d.value" :value="d.value">{{ d.label }}</option>
-        </select>
-        <div class="hint">只有自建上游的参数形状和公开模型不一致时才需要指定。</div>
-      </div>
-
-      <div class="field">
-        <label>上下文窗口（token）</label>
-        <input
-          v-model="form.context_length"
-          class="input"
-          type="number"
-          min="0"
-          placeholder="留空自动推断"
-        />
-        <div class="hint">
-          用于调用前的容量校验与 auto 路由。留空时依次回退到模型库探测值、按上游模型名推断。
-          <template v-if="currentContext > 0">
-            当前生效约 {{ currentContext.toLocaleString() }} tokens。
-          </template>
-          <template v-else>当前无法确定，将不做长度校验。</template>
-        </div>
-      </div>
-
-      <div class="field">
-        <label>系统提示（可选）</label>
-        <textarea v-model="form.system_prompt" class="textarea" rows="2" placeholder="会自动加在对话最前面" />
-      </div>
-
-      <div class="field">
-        <label>默认参数（JSON）</label>
-        <textarea v-model="form.defaultsText" class="textarea code" rows="3" placeholder='{"temperature": 0.7}' />
-      </div>
-
-      <h4 style="margin: 18px 0 8px; font-size: 13px; opacity: 0.85">限速与计费（可选）</h4>
-      <div class="grid cols-2" style="gap: 0 14px">
-        <div class="field">
-          <label>每分钟请求上限 RPM</label>
-          <input v-model="form.rpm" class="input" type="number" min="0" placeholder="0 = 不限制" />
-        </div>
-        <div class="field">
-          <label>每分钟 Token 上限 TPM</label>
-          <input v-model="form.tpm" class="input" type="number" min="0" placeholder="0 = 不限制" />
-        </div>
-        <div class="field">
-          <label>输入单价（每 1K token）</label>
-          <input v-model="form.price_in" class="input" type="number" min="0" step="0.0001" placeholder="0 = 不计费" />
-        </div>
-        <div class="field">
-          <label>输出单价（每 1K token）</label>
-          <input v-model="form.price_out" class="input" type="number" min="0" step="0.0001" placeholder="0 = 不计费" />
-        </div>
-        <div class="field" style="margin-bottom: 0">
-          <label>图片单价（每张）</label>
-          <input v-model="form.price_image" class="input" type="number" min="0" step="0.0001" placeholder="0 = 不计费" />
-        </div>
-      </div>
-      <div class="hint" style="margin-top: 6px">
-        RPM / TPM 用于按对外模型维度限流（超出返回 429）；单价用于估算每次调用成本并记进调用日志。
-      </div>
-
-      <div v-if="presets.length && form.capability === 'video'" class="field">
-        <label>视频模板预设</label>
-        <div class="chips">
-          <span v-for="p in presets" :key="p.name" class="chip" :title="p.description" @click="applyPreset(p)">
-            {{ p.name }}
-          </span>
-        </div>
-      </div>
-
-      <template v-if="needChat">
-        <TemplateEditor v-if="form.config.chat" :spec="form.config.chat" label="对话模板（自定义渠道）" />
-      </template>
-      <template v-if="needImage">
-        <TemplateEditor v-if="form.config.image" :spec="form.config.image" label="图片模板（自定义渠道）" />
-      </template>
-      <template v-if="needVideo">
-        <TemplateEditor v-if="form.config.video" :spec="form.config.video" label="视频提交模板" show-response />
-        <TemplateEditor
-          v-if="form.config.video_query"
-          :spec="form.config.video_query"
-          label="视频查询模板（异步任务需要）"
-          show-response
-        />
-      </template>
-
-      <div class="field">
-        <label>备注</label>
-        <input v-model="form.remark" class="input" placeholder="可选说明" />
-      </div>
-
-      <label class="switch">
-        <input v-model="form.enabled" type="checkbox" />
-        <span class="track" />
-        <span>启用该模型</span>
-      </label>
 
       <template #footer>
-        <button class="btn" @click="editing = false">取消</button>
-        <button class="btn btn-primary" :disabled="saving" @click="save">
-          {{ saving ? '保存中…' : '保存' }}
-        </button>
+        <div class="dlg-foot">
+          <span class="dlg-note">
+            {{ form.inputs.length }} 个上游 · {{ form.enabled ? '已启用' : '已停用' }}
+          </span>
+          <div class="dlg-acts">
+            <button class="btn" @click="editing = false">取消</button>
+            <button class="btn btn-primary" :disabled="saving" @click="save">
+              {{ saving ? '保存中…' : '保存' }}
+            </button>
+          </div>
+        </div>
       </template>
     </Modal>
 
@@ -1792,7 +1051,13 @@ async function runBenchAll() {
       :subtitle="`考官：主模型「${systemModel}」。三道固定题（数学 / 逻辑 / 指令遵循）按表现打 0-100 分，档位随分数自动标记：≥75 强力、≥45 标准、其余轻量。`"
       @close="benchOpen = false"
     >
-      <div class="row" style="margin-bottom: 12px">
+      <div class="kpi-strip">
+        <span class="kpi-chip">待测 <b>{{ benchModels.filter((m) => !m.config?.intelligence).length }}</b> 个</span>
+        <span class="kpi-chip">已测 <b>{{ benchModels.filter((m) => m.config?.intelligence).length }}</b> 个</span>
+        <span class="kpi-chip">平均分 <b>{{ benchAvgScore }}</b></span>
+      </div>
+
+      <div class="row" style="margin-bottom: 10px">
         <button
           class="btn btn-primary btn-sm"
           :class="{ 'is-loading': benchBusy === '__all__' }"
@@ -1801,98 +1066,117 @@ async function runBenchAll() {
         >
           {{ benchBusy === '__all__' ? '测评中…' : `全部测评（${benchModels.length} 个）` }}
         </button>
-        <span class="muted" style="font-size: 13px">逐个串行执行，耗时取决于各模型的响应速度</span>
+        <span class="dlg-note">逐个串行执行，耗时取决于各模型的响应速度</span>
       </div>
+
       <div
         v-for="m in benchModels"
         :key="m.id"
-        class="row preset-row"
-        style="align-items: center; gap: 10px"
+        class="pick-card"
+        style="cursor: default"
       >
         <div style="flex: 1; min-width: 0">
           <div class="row" style="gap: 8px">
             <span class="mono" style="font-weight: 600">{{ m.name }}</span>
             <span class="badge">{{ tierLabel(m) }}</span>
-            <span v-if="m.config?.intelligence" class="badge brand">{{ m.config.intelligence }} 分</span>
-            <span v-else class="badge">未测评</span>
           </div>
           <div v-if="benchErr[m.name]" class="hint err" style="margin-top: 4px">{{ benchErr[m.name] }}</div>
         </div>
-        <button
-          class="btn btn-sm"
-          :class="{ 'is-loading': benchBusy === m.name }"
-          :disabled="!!benchBusy"
-          @click="runBench(m.name)"
-        >
-          {{ benchBusy === m.name ? '测评中…' : '测评' }}
-        </button>
+        <div class="row" style="gap: 8px; flex: none; align-items: center">
+          <div v-if="m.config?.intelligence" class="bench-score" :title="`${m.config.intelligence} 分`">
+            <i :style="{ width: Math.min(100, m.config.intelligence) + '%' }" />
+          </div>
+          <span v-if="m.config?.intelligence" class="badge" :class="benchScoreClass(m.config.intelligence)">
+            {{ m.config.intelligence }} 分
+          </span>
+          <span v-else class="badge">未测评</span>
+          <button
+            class="btn btn-sm"
+            :class="{ 'is-loading': benchBusy === m.name }"
+            :disabled="!!benchBusy"
+            @click="runBench(m.name)"
+          >
+            {{ benchBusy === m.name ? '测评中…' : m.config?.intelligence ? '重测' : '测评' }}
+          </button>
+        </div>
       </div>
+
       <template #footer>
-        <span class="muted" style="font-size: 13px">
-          测评会真实调用：每个模型作答 3 次 + 主模型评分 3 次，注意免费额度消耗。
-        </span>
-        <button class="btn" @click="benchOpen = false">关闭</button>
+        <div class="dlg-foot">
+          <span class="dlg-note">测评会真实调用：每个模型作答 3 次 + 主模型评分 3 次，注意免费额度消耗。</span>
+          <div class="dlg-acts">
+            <button class="btn" @click="benchOpen = false">关闭</button>
+          </div>
+        </div>
       </template>
     </Modal>
 
     <Modal v-if="aggOpen" wide title="多模态自动聚合" subtitle="扫描模型库里的视觉上游，自动生成聚合配置计划。" @close="aggOpen = false">
-      <div v-if="aggLoading" class="card empty">
+      <div v-if="aggLoading" class="dlg-empty">
         <div class="big">正在扫描模型库…</div>
+        <div class="desc">按模态标注找出视觉上游，再比对现有模型的声明，通常几秒内完成。</div>
       </div>
       <template v-else>
-        <div v-if="!aggPlan?.declares.length && !aggPlan?.creates.length" class="card empty">
+        <div v-if="!aggPlan?.declares.length && !aggPlan?.creates.length" class="dlg-empty">
           <div class="big">没有可自动聚合的内容</div>
-          <div>模型库里的视觉上游都已被引用，或还没有探测到带模态信息的视觉模型。先去「渠道」页探测、或到「模型库」确认模态标注。</div>
+          <div class="desc">模型库里的视觉上游都已被引用，或还没有探测到带模态信息的视觉模型。先去「渠道」页探测、或到「模型库」确认模态标注。</div>
         </div>
 
         <template v-else>
           <div v-if="aggPlan?.declares.length" class="field">
-            <div class="field-label">补声明模态（{{ aggPlan.declares.length }}）</div>
-            <div class="hint" style="margin-bottom: 8px">这些模型的上游在模型库里标注了图片输入，但模型配置没声明、名字也推断不出来，补上后带图请求才能路由过去。</div>
-            <div v-for="d in aggPlan.declares" :key="d.key" class="agg-item">
-              <label class="row" style="gap: 8px; cursor: pointer">
-                <input v-model="aggSelDeclares[d.key]" type="checkbox" />
-                <span class="mono">{{ d.model_name }}</span>
-                <span class="muted">上游</span>
-                <span class="mono">{{ d.provider_name }} · {{ d.upstream_name }}</span>
-                <span class="badge brand">声明 {{ modalityText(d.modalities) }}</span>
-              </label>
+            <div class="dlg-h">
+              补声明模态
+              <span class="cnt">{{ aggPlan.declares.length }}</span>
             </div>
+            <div class="hint" style="margin-bottom: 8px">这些模型的上游在模型库里标注了图片输入，但模型配置没声明、名字也推断不出来，补上后带图请求才能路由过去。</div>
+            <label v-for="d in aggPlan.declares" :key="d.key" class="pick-card" :class="{ selected: aggSelDeclares[d.key] }">
+              <input v-model="aggSelDeclares[d.key]" type="checkbox" style="margin-top: 3px" />
+              <span>
+                <span class="mono" style="font-weight: 600">{{ d.model_name }}</span>
+                <span class="badge brand" style="margin-left: 8px">声明 {{ modalityText(d.modalities) }}</span>
+                <div class="muted" style="font-size: 13px; margin-top: 2px">
+                  上游：<span class="mono">{{ d.provider_name }} · {{ d.upstream_name }}</span>
+                </div>
+              </span>
+            </label>
           </div>
 
           <div v-if="aggPlan?.creates.length" class="field">
-            <div class="field-label">新建聚合模型（{{ aggPlan.creates.length }}）</div>
-            <div class="hint" style="margin-bottom: 8px">视觉上游还没被任何模型使用。新建后：纯文本请求走同渠道纯文本上游（更省更快），带图请求自动路由到视觉主上游。</div>
-            <div v-for="c in aggPlan.creates" :key="c.key" class="agg-item">
-              <label class="row" style="gap: 8px; cursor: pointer; align-items: flex-start">
-                <input v-model="aggSelCreates[c.key]" type="checkbox" style="margin-top: 3px" />
-                <span>
-                  <span class="mono" style="font-weight: 600">{{ c.name }}</span>
-                  <span class="badge warn" style="margin-left: 6px">视觉主上游</span>
-                  <div class="muted" style="font-size: 13px; margin-top: 2px">
-                    {{ c.provider_name }} · <span class="mono">{{ c.upstream_name }}</span>（{{ modalityText(c.modalities) }}）
-                  </div>
-                  <div v-if="c.failovers.length" class="muted" style="font-size: 13px">
-                    纯文本故障转移：<span class="mono">{{ c.failovers.join(', ') }}</span>
-                  </div>
-                </span>
-              </label>
+            <div class="dlg-h">
+              新建聚合模型
+              <span class="cnt">{{ aggPlan.creates.length }}</span>
             </div>
+            <div class="hint" style="margin-bottom: 8px">视觉上游还没被任何模型使用。新建后：纯文本请求走同渠道纯文本上游（更省更快），带图请求自动路由到视觉主上游。</div>
+            <label v-for="c in aggPlan.creates" :key="c.key" class="pick-card" :class="{ selected: aggSelCreates[c.key] }">
+              <input v-model="aggSelCreates[c.key]" type="checkbox" style="margin-top: 3px" />
+              <span>
+                <span class="mono" style="font-weight: 600">{{ c.name }}</span>
+                <span class="badge warn" style="margin-left: 8px">视觉主上游</span>
+                <div class="muted" style="font-size: 13px; margin-top: 2px">
+                  {{ c.provider_name }} · <span class="mono">{{ c.upstream_name }}</span>（{{ modalityText(c.modalities) }}）
+                </div>
+                <div v-if="c.failovers.length" class="muted" style="font-size: 13px">
+                  纯文本故障转移：<span class="mono">{{ c.failovers.join(', ') }}</span>
+                </div>
+              </span>
+            </label>
           </div>
         </template>
       </template>
       <template #footer>
-        <span class="muted" style="font-size: 13px">
-          已选 {{ aggSelCount }} 项 · 只改这里列出的内容，不动其它配置
-        </span>
-        <button class="btn" @click="aggOpen = false">取消</button>
-        <button
-          class="btn btn-primary"
-          :disabled="aggLoading || aggApplying || !aggSelCount"
-          @click="applyAggregate"
-        >
-          {{ aggApplying ? '应用中…' : '应用勾选项' }}
-        </button>
+        <div class="dlg-foot">
+          <span class="dlg-note">已选 {{ aggSelCount }} 项 · 只改这里列出的内容，不动其它配置</span>
+          <div class="dlg-acts">
+            <button class="btn" @click="aggOpen = false">取消</button>
+            <button
+              class="btn btn-primary"
+              :disabled="aggLoading || aggApplying || !aggSelCount"
+              @click="applyAggregate"
+            >
+              {{ aggApplying ? '应用中…' : '应用勾选项' }}
+            </button>
+          </div>
+        </div>
       </template>
     </Modal>
 
@@ -1903,65 +1187,82 @@ async function runBenchAll() {
       subtitle="每次真实调用的滚动累计。连续失败 ≥3 次的上游会被路由自动降权（排到尝试队列尾部），重启不丢。"
       @close="profileOpen = false"
     >
-      <div v-if="profileLoading" class="card empty"><div class="big">加载中…</div></div>
-      <div v-else-if="!profileList.length" class="card empty">
+      <div v-if="profileLoading" class="dlg-empty">
+        <div class="big">加载中…</div>
+      </div>
+      <div v-else-if="!profileList.length" class="dlg-empty">
         <div class="big">还没有画像数据</div>
-        <div>发起一次真实调用后这里会开始积累。跑得越久画像越准，路由越懂得避开常挂的上游。</div>
+        <div class="desc">发起一次真实调用后这里会开始积累。跑得越久画像越准，路由越懂得避开常挂的上游。</div>
       </div>
-      <div v-else class="table-wrap">
-        <table class="table">
-          <thead>
-            <tr>
-              <th>渠道 / 上游</th>
-              <th>状态</th>
-              <th class="num">成功 / 失败</th>
-              <th class="num">成功率</th>
-              <th class="num">平均延迟</th>
-              <th>最近错误</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="s in profileList" :key="s.provider_id + '::' + s.upstream_name">
-              <td>
-                <div class="row" style="gap: 6px; align-items: center">
-                  <span class="mono clamp-1">{{ s.upstream_name }}</span>
-                  <span v-if="s.provider_kind === 'workbuddy'" class="badge brand" style="font-weight: 400">WorkBuddy</span>
-                </div>
-                <div class="muted" style="font-size: 11px">{{ s.provider_name || '渠道 #' + s.provider_id }}</div>
-              </td>
-              <td><span class="badge" :class="healthClass(s)"><span class="dot" />{{ healthLabel(s) }}</span></td>
-              <td class="num nowrap">
-                <span style="color: var(--ok)">{{ s.ok_count }}</span>
-                <span class="muted"> / </span>
-                <span :style="s.fail_count ? 'color: var(--danger)' : ''">{{ s.fail_count }}</span>
-              </td>
-              <td class="num nowrap">
-                <span :class="rateClass(s)">{{ rateText(s) }}</span>
-              </td>
-              <td class="num muted nowrap">
-                {{ s.avg_latency_ms ? Math.round(s.avg_latency_ms) + ' ms' : '—' }}
-              </td>
-              <td class="dim clamp-1" :title="s.last_error">{{ s.last_error || '—' }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+      <template v-else>
+        <div class="kpi-strip">
+          <span class="kpi-chip">正常 <b>{{ profileCounts.ok }}</b></span>
+          <span class="kpi-chip">观察（最近失败） <b>{{ profileCounts.warn }}</b></span>
+          <span class="kpi-chip">异常（连续失败） <b>{{ profileCounts.bad }}</b></span>
+          <span v-if="profileCounts.fresh" class="kpi-chip">新上游 <b>{{ profileCounts.fresh }}</b></span>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>渠道 / 上游</th>
+                <th>状态</th>
+                <th class="num">成功 / 失败</th>
+                <th class="num">成功率</th>
+                <th class="num">平均延迟</th>
+                <th>最近错误</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="s in profileList" :key="s.provider_id + '::' + s.upstream_name">
+                <td>
+                  <div class="row" style="gap: 6px; align-items: center">
+                    <span class="mono clamp-1">{{ s.upstream_name }}</span>
+                    <span v-if="s.provider_kind === 'workbuddy'" class="badge brand" style="font-weight: 400">WorkBuddy</span>
+                  </div>
+                  <div class="muted" style="font-size: 11px">{{ s.provider_name || '渠道 #' + s.provider_id }}</div>
+                </td>
+                <td><span class="badge" :class="healthClass(s)"><span class="dot" />{{ healthLabel(s) }}</span></td>
+                <td class="num nowrap">
+                  <span style="color: var(--ok)">{{ s.ok_count }}</span>
+                  <span class="muted"> / </span>
+                  <span :style="s.fail_count ? 'color: var(--danger)' : ''">{{ s.fail_count }}</span>
+                </td>
+                <td class="num nowrap">
+                  <span :class="rateClass(s)">{{ rateText(s) }}</span>
+                </td>
+                <td class="num muted nowrap">
+                  {{ s.avg_latency_ms ? Math.round(s.avg_latency_ms) + ' ms' : '—' }}
+                </td>
+                <td class="dim clamp-1" :title="s.last_error">{{ s.last_error || '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </template>
       <template #footer>
-        <span class="muted" style="font-size: 13px">共 {{ profileList.length }} 个上游 · 数据随调用实时累计</span>
-        <button class="btn btn-sm" :disabled="profileLoading" @click="openProfile">刷新</button>
-        <button class="btn" @click="profileOpen = false">关闭</button>
+        <div class="dlg-foot">
+          <span class="dlg-note">共 {{ profileList.length }} 个上游 · 数据随调用实时累计</span>
+          <div class="dlg-acts">
+            <button class="btn btn-sm" :disabled="profileLoading" @click="openProfile">刷新</button>
+            <button class="btn" @click="profileOpen = false">关闭</button>
+          </div>
+        </div>
       </template>
     </Modal>
 
-    <!-- 快速建模：识别模型名 → 匹配同族上游 → 一键生成，不消耗 token -->
+    <!-- 一键聚合：识别模型名 → 匹配同族上游 → 生成对外模型，不消耗 token -->
     <Modal
       v-if="quickOpen"
       wide
-      title="快速建模"
+      title="一键聚合"
       subtitle="直接读模型库：同名模型自动归到一组，一组就是一个对外模型，组内每条记录是一条已匹配的上游。勾选后一键生成。"
       @close="quickOpen = false"
     >
-      <div v-if="quickBuilding" class="card empty"><div class="big">正在识别模型库…</div></div>
+      <div v-if="quickBuilding" class="dlg-empty">
+        <div class="big">正在识别模型库…</div>
+        <div class="desc">按归一化模型名自动分组，同名模型在不同渠道的写法会收敛成一组。</div>
+      </div>
 
       <template v-else-if="quickGroups.length">
         <!-- 厂商预设点：点一下只看这家 -->
@@ -2042,22 +1343,24 @@ async function runBenchAll() {
         </div>
       </template>
 
-      <div v-else class="card empty">
+      <div v-else class="dlg-empty">
         <div class="big">模型库里还没有可用候选</div>
-        <div>先在「渠道」页探测并导入模型，或给 WorkBuddy 渠道完成授权后点「拉取模型」。</div>
+        <div class="desc">先在「渠道」页探测并导入模型，或给 WorkBuddy 渠道完成授权后点「拉取模型」。</div>
         <div class="empty-cta">
           <RouterLink class="btn btn-sm" to="/providers">去渠道页</RouterLink>
         </div>
       </div>
 
       <template #footer>
-        <span class="muted" style="font-size: 13px">
-          对外模型名取该组里最干净的写法，上游名一律保留原始 id（调用要原样传给上游）
-        </span>
-        <button class="btn" @click="quickOpen = false">关闭</button>
-        <button class="btn btn-primary" :disabled="quickBuilding || !quickModel.total" @click="applyQuick">
-          {{ quickBuilding ? '生成中…' : `一键生成（${quickModel.total}）` }}
-        </button>
+        <div class="dlg-foot">
+          <span class="dlg-note">对外模型名取该组里最干净的写法，上游名一律保留原始 id（调用要原样传给上游）</span>
+          <div class="dlg-acts">
+            <button class="btn" @click="quickOpen = false">关闭</button>
+            <button class="btn btn-primary" :disabled="quickBuilding || !quickModel.total" @click="applyQuick">
+              {{ quickBuilding ? '生成中…' : `一键生成（${quickModel.total}）` }}
+            </button>
+          </div>
+        </div>
       </template>
     </Modal>
 
@@ -2069,77 +1372,77 @@ async function runBenchAll() {
       subtitle="选若干 WorkBuddy 渠道 + 若干上游模型，笛卡尔积合成一个对外模型；调用这个模型名即可在所有渠道、所有上游之间故障转移。以后新渠道授权成功会自动接进来。"
       @close="wbAggOpen = false"
     >
-      <div v-if="wbAggLoading" class="card empty"><div class="big">正在读取渠道与模型库…</div></div>
+      <div v-if="wbAggLoading" class="dlg-empty">
+        <div class="big">正在读取渠道与模型库…</div>
+      </div>
 
       <template v-else>
-        <div class="card" style="padding: 12px; margin-bottom: 12px">
-          <div class="field-label">对外模型名</div>
-          <input v-model="wbAggName" class="input code" placeholder="例如 HY4" @change="previewWBAgg" />
+        <div class="dlg-h">
+          对外模型名
+          <span class="grow" />
+        </div>
+        <div class="card" style="padding: 12px; margin-bottom: 4px">
+          <input v-model="wbAggName" class="input code" style="font-size: 15px; font-weight: 600" placeholder="例如 HY4" @change="previewWBAgg" />
           <div class="muted" style="font-size: 13px; margin-top: 6px">
             同名模型已存在时只追加缺失的上游，原有模型、渠道、配置全部保留。
           </div>
         </div>
 
         <div class="row" style="gap: 12px; align-items: flex-start; flex-wrap: wrap">
-          <div class="card" style="flex: 1; min-width: 260px; padding: 12px">
-            <div class="row" style="justify-content: space-between; margin-bottom: 8px">
-              <strong>WorkBuddy 渠道（{{ wbAggProviders.length }} / {{ wbAggOptions.providers.length }}）</strong>
-              <div class="row" style="gap: 6px">
-                <button class="btn btn-sm btn-ghost" @click="toggleWBAggAllProviders(true)">全选</button>
-                <button class="btn btn-sm btn-ghost" @click="toggleWBAggAllProviders(false)">清空</button>
-              </div>
+          <div style="flex: 1; min-width: 260px">
+            <div class="dlg-h">
+              WorkBuddy 渠道
+              <span class="cnt">{{ wbAggProviders.length }} / {{ wbAggOptions.providers.length }}</span>
+              <span class="grow" />
+              <button class="btn btn-sm btn-ghost" @click="toggleWBAggAllProviders(true)">全选</button>
+              <button class="btn btn-sm btn-ghost" @click="toggleWBAggAllProviders(false)">清空</button>
             </div>
             <div style="max-height: 280px; overflow: auto">
               <label
                 v-for="p in wbAggOptions.providers"
                 :key="p.id"
-                class="row"
-                :style="{
-                  gap: '8px', padding: '8px 10px', marginBottom: '6px', cursor: 'pointer',
-                  border: '1px solid ' + (wbAggProviders.includes(p.id) ? 'var(--accent)' : 'var(--border)'),
-                  borderRadius: 'var(--r-sm)', background: 'var(--surface-2)'
-                }"
+                class="pick-card"
+                :class="{ selected: wbAggProviders.includes(p.id) }"
               >
-                <input v-model="wbAggProviders" type="checkbox" class="row-check" :value="p.id" @change="previewWBAgg" />
+                <input v-model="wbAggProviders" type="checkbox" class="row-check" :value="p.id" style="margin-top: 3px" @change="previewWBAgg" />
                 <span class="mono" style="flex: 1">{{ p.name }}</span>
                 <span class="badge" :class="p.authorized ? 'ok' : ''">{{ p.authorized ? '已授权' : '未授权' }}</span>
                 <span v-if="!p.enabled" class="badge">停用</span>
               </label>
-              <div v-if="!wbAggOptions.providers.length" class="muted" style="font-size: 13px">还没有 WorkBuddy 渠道</div>
+              <div v-if="!wbAggOptions.providers.length" class="dlg-empty" style="padding: 20px">
+                <div class="desc" style="margin-bottom: 0">还没有 WorkBuddy 渠道</div>
+              </div>
             </div>
           </div>
 
-          <div class="card" style="flex: 1; min-width: 260px; padding: 12px">
-            <div class="row" style="justify-content: space-between; margin-bottom: 8px">
-              <strong>上游模型（{{ wbAggModels.length }} / {{ wbAggOptions.models.length }}）</strong>
-              <div class="row" style="gap: 6px">
-                <button class="btn btn-sm btn-ghost" @click="toggleWBAggAllModels(true)">全选</button>
-                <button class="btn btn-sm btn-ghost" @click="toggleWBAggAllModels(false)">清空</button>
-              </div>
+          <div style="flex: 1; min-width: 260px">
+            <div class="dlg-h">
+              上游模型
+              <span class="cnt">{{ wbAggModels.length }} / {{ wbAggOptions.models.length }}</span>
+              <span class="grow" />
+              <button class="btn btn-sm btn-ghost" @click="toggleWBAggAllModels(true)">全选</button>
+              <button class="btn btn-sm btn-ghost" @click="toggleWBAggAllModels(false)">清空</button>
             </div>
             <div style="max-height: 280px; overflow: auto">
               <label
                 v-for="mo in wbAggOptions.models"
                 :key="mo.model_id"
-                class="row"
-                :style="{
-                  gap: '8px', padding: '8px 10px', marginBottom: '6px', cursor: 'pointer',
-                  border: '1px solid ' + (wbAggModels.includes(mo.model_id) ? 'var(--accent)' : 'var(--border)'),
-                  borderRadius: 'var(--r-sm)', background: 'var(--surface-2)'
-                }"
+                class="pick-card"
+                :class="{ selected: wbAggModels.includes(mo.model_id) }"
               >
-                <input v-model="wbAggModels" type="checkbox" class="row-check" :value="mo.model_id" @change="previewWBAgg" />
+                <input v-model="wbAggModels" type="checkbox" class="row-check" :value="mo.model_id" style="margin-top: 3px" @change="previewWBAgg" />
                 <span class="mono" style="flex: 1">{{ mo.model_id }}</span>
                 <span class="badge">{{ mo.providers }} 渠道</span>
               </label>
-              <div v-if="!wbAggOptions.models.length" class="muted" style="font-size: 13px">
-                模型库为空：先给 WorkBuddy 渠道完成授权并拉取模型
+              <div v-if="!wbAggOptions.models.length" class="dlg-empty" style="padding: 20px">
+                <div class="desc" style="margin-bottom: 0">模型库为空：先给 WorkBuddy 渠道完成授权并拉取模型</div>
               </div>
             </div>
           </div>
         </div>
 
-        <div class="card" style="padding: 12px; margin-top: 12px">
+        <div class="dlg-h">预览</div>
+        <div class="card" style="padding: 12px">
           <div v-if="wbAggErr" class="badge danger">{{ wbAggErr }}</div>
           <div v-else-if="wbAggPlan">
             <strong class="mono">{{ wbAggPlan.name }}</strong>：
@@ -2155,23 +1458,180 @@ async function runBenchAll() {
       </template>
 
       <template #footer>
-        <span class="muted" style="font-size: 13px">组合上限 1000 条；上游模型名按原样传给上游</span>
-        <button
-          class="btn btn-sm"
-          :disabled="wbCatalogRefreshing || wbAggLoading || wbAggApplying"
-          @click="refreshWBCatalog"
-        >
-          {{ wbCatalogRefreshing ? '刷新中…' : '刷新模型库' }}
-        </button>
-        <button class="btn" @click="wbAggOpen = false">关闭</button>
-        <button
-          class="btn btn-primary"
-          :disabled="wbAggLoading || wbAggApplying || !wbAggName.trim() || !wbAggProviders.length || !wbAggModels.length || !!wbAggErr"
-          @click="applyWBAgg"
-        >
-          {{ wbAggApplying ? '应用中…' : '应用聚合建模' }}
-        </button>
+        <div class="dlg-foot">
+          <span class="dlg-note">组合上限 1000 条；上游模型名按原样传给上游</span>
+          <div class="dlg-acts">
+            <button
+              class="btn btn-sm"
+              :disabled="wbCatalogRefreshing || wbAggLoading || wbAggApplying"
+              @click="refreshWBCatalog"
+            >
+              {{ wbCatalogRefreshing ? '刷新中…' : '刷新模型库' }}
+            </button>
+            <button class="btn" @click="wbAggOpen = false">关闭</button>
+            <button
+              class="btn btn-primary"
+              :disabled="wbAggLoading || wbAggApplying || !wbAggName.trim() || !wbAggProviders.length || !wbAggModels.length || !!wbAggErr"
+              @click="applyWBAgg"
+            >
+              {{ wbAggApplying ? '应用中…' : '应用聚合建模' }}
+            </button>
+          </div>
+        </div>
+      </template>
+    </Modal>
+
+    <!-- 模型状态面板：干跑调度管线，展示模型状态 + 智能优选排序 + 各目标画像 -->
+    <Modal
+      v-if="statusOpen"
+      wide
+      :title="`模型状态 · ${statusModel?.name || ''}`"
+      subtitle="干跑真实调度管线：可用性过滤 → 策略排序 → WB 余额加权 → 再平衡 → 画像降权 → 两级熔断过滤。会话亲和与轮询游标随请求动态变化，此处为当次预演结果。"
+      @close="statusOpen = false"
+    >
+      <div v-if="statusLoading" class="dlg-empty">
+        <div class="big">正在预演调度…</div>
+        <div class="desc">干跑一遍真实选路管线，不消耗 token。</div>
+      </div>
+      <div v-else-if="statusErr" class="dlg-empty">
+        <div class="big">加载失败</div>
+        <div class="desc">{{ statusErr }}</div>
+      </div>
+      <template v-else-if="statusRoute">
+        <!-- 概要指标 -->
+        <div class="ms-kpis">
+          <div class="ms-kpi"><span class="ms-k">调度策略</span><span class="ms-v">{{ strategyText(statusRoute.strategy) }}</span></div>
+          <div class="ms-kpi"><span class="ms-k">再平衡</span><span class="ms-v">{{ balanceText(statusRoute.balance_mode) }}</span></div>
+          <div class="ms-kpi">
+            <span class="ms-k">上游目标</span>
+            <span class="ms-v">{{ statusRoute.targets.filter((t) => t.tried).length }} / {{ statusRoute.targets.length }} 接流量</span>
+          </div>
+          <div v-if="statusStats" class="ms-kpi">
+            <span class="ms-k">7 天调用</span>
+            <span class="ms-v">{{ statusStats.calls.toLocaleString() }} 次 · 失败 {{ statusStats.failed }}</span>
+          </div>
+          <div v-if="statusStats" class="ms-kpi">
+            <span class="ms-k">7 天均延迟</span>
+            <span class="ms-v">{{ latText(statusStats.avg_latency_ms) }}</span>
+          </div>
+          <div v-if="statusStats" class="ms-kpi">
+            <span class="ms-k">7 天 tokens</span>
+            <span class="ms-v">{{ statusStats.tokens.toLocaleString() }}</span>
+          </div>
+        </div>
+
+        <div v-if="statusRoute.excluded_note" class="ms-note danger-text">
+          {{ statusRoute.excluded_note }}
+        </div>
+
+        <!-- 智能优选排序结果 -->
+        <div class="dlg-h">
+          智能优选排序
+          <span class="cnt">当前实际尝试顺序</span>
+        </div>
+        <div v-if="!statusRoute.targets.length" class="hint">没有可用目标：{{ statusRoute.excluded_note || '所有绑定渠道均不可用' }}</div>
+        <div v-else class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th style="width: 56px">顺序</th>
+                <th>渠道 · 上游模型</th>
+                <th>状态</th>
+                <th class="num">绑定序</th>
+                <th class="num">成功 / 失败</th>
+                <th class="num">成功率</th>
+                <th class="num">均延迟</th>
+                <th>最近错误</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="t in statusRoute.targets" :key="t.provider_id + '::' + t.upstream_name" :class="{ 'is-off': !t.tried }">
+                <td>
+                  <span class="badge" :class="t.tried ? (t.final_rank === 1 ? 'brand' : '') : 'danger'">
+                    {{ t.tried ? '#' + t.final_rank : '剔除' }}
+                  </span>
+                </td>
+                <td>
+                  <div class="row" style="gap: 6px; align-items: center">
+                    <span class="mono clamp-1">{{ t.upstream_name }}</span>
+                    <span v-if="t.provider_kind === 'workbuddy'" class="badge brand" style="font-weight: 400">WB</span>
+                    <span
+                      v-if="t.weight && t.weight !== 1"
+                      class="badge"
+                      :class="t.weight > 1 ? 'ok' : 'warn'"
+                      :title="`手动调度权重 ×${t.weight}：智能优选里有效延迟=均延迟÷权重`"
+                    >
+                      ×{{ t.weight }}
+                    </span>
+                  </div>
+                  <div class="muted" style="font-size: 11px">{{ t.provider_name || '渠道 #' + t.provider_id }}</div>
+                </td>
+                <td>
+                  <div class="row" style="gap: 4px; flex-wrap: wrap">
+                    <span v-if="t.tried && t.final_rank === 1" class="badge ok"><span class="dot" />首选</span>
+                    <span v-if="t.demoted" class="badge warn" title="连续失败 ≥3 次且近 10 分钟仍在失败：排到队尾但不剔除">画像降权</span>
+                    <span v-if="t.sunk" class="badge warn" title="WorkBuddy 余额耗尽：沉底兜底">余额沉底</span>
+                    <span v-if="t.wb_credit !== undefined" class="badge" :class="t.wb_credit > 0 ? 'brand' : 'danger'" title="WorkBuddy 剩余积分">
+                      余额 {{ t.wb_credit }}
+                    </span>
+                    <span v-if="t.consec_fails > 0" class="badge warn">连败 {{ t.consec_fails }}</span>
+                  </div>
+                  <div v-if="t.blocked" class="hint err">{{ t.blocked }}</div>
+                </td>
+                <td class="num muted">{{ t.config_rank }}</td>
+                <td class="num nowrap">
+                  <span style="color: var(--ok)">{{ t.ok_count }}</span>
+                  <span class="muted"> / </span>
+                  <span :style="t.fail_count ? 'color: var(--danger)' : ''">{{ t.fail_count }}</span>
+                </td>
+                <td class="num nowrap" :class="pctClass(t)">{{ pctText(t) }}</td>
+                <td class="num muted nowrap">{{ latText(t.avg_latency_ms) }}</td>
+                <td class="dim clamp-1" :title="t.last_error">{{ t.last_error || '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- 被可用性过滤排除的绑定渠道 -->
+        <template v-if="statusRoute.excluded?.length">
+          <div class="dlg-h">
+            被可用性过滤排除的绑定渠道
+            <span class="cnt">{{ statusRoute.excluded.length }}</span>
+          </div>
+          <div class="row" style="gap: 6px; flex-wrap: wrap">
+            <span
+              v-for="x in statusRoute.excluded"
+              :key="x.provider_id"
+              class="badge danger"
+              :title="x.reason"
+            >
+              {{ x.provider_name || '#' + x.provider_id }} · {{ x.reason }}
+            </span>
+          </div>
+        </template>
+      </template>
+      <template #footer>
+        <div class="dlg-foot">
+          <span class="dlg-note">熔断 / 画像 / 余额实时变化，可刷新重看</span>
+          <div class="dlg-acts">
+            <button class="btn btn-sm" :disabled="statusLoading" @click="statusModel && openStatus(statusModel)">刷新</button>
+            <button class="btn" @click="statusOpen = false">关闭</button>
+          </div>
+        </div>
       </template>
     </Modal>
   </div>
 </template>
+
+<style scoped>
+/* 二级工具条：低频入口收进来，一级只留「一键聚合 / 新建模型」两个动作。 */
+.more-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r);
+  background: var(--surface-2);
+}
+</style>

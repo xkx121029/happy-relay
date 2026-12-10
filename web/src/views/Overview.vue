@@ -6,6 +6,8 @@ import { capLabel, fmtNumber, fmtTime, relative } from '../utils'
 import { prefs, toast } from '../store'
 import WbCreditsCard from '../components/WbCreditsCard.vue'
 import WbLifecycleCard from '../components/WbLifecycleCard.vue'
+import ModelRankList, { type RankRow } from '../components/ModelRankList.vue'
+import ModelTrendChart, { type TrendSeries } from '../components/ModelTrendChart.vue'
 
 const router = useRouter()
 const data = ref<Overview | null>(null)
@@ -60,6 +62,73 @@ interface UptimeRow {
 }
 
 const uptimeRows = ref<UptimeRow[]>([])
+
+/* ---------------- 调用概览：排行 + 折线 ---------------- */
+
+// 排行数据直接复用 /api/stats 的 by_model（已按调用量倒序）。
+const rankRows = computed<RankRow[]>(() =>
+  (report.value?.by_model || []).map((m) => ({
+    name: m.model,
+    calls: m.calls,
+    failed: m.failed,
+    tokens: m.tokens,
+    avgLatency: m.avg_latency_ms,
+  })),
+)
+
+// 折线图有两种口径：调用次数 / Token。同一份数据两个视图，切换不重新请求。
+const trendMetric = ref<'calls' | 'tokens'>('calls')
+
+const trendLabels = computed(() => {
+  const days = report.value?.days || 14
+  const out: string[] = []
+  for (let i = days - 1; i >= 0; i--) {
+    const d = new Date()
+    d.setDate(d.getDate() - i)
+    out.push(`${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`)
+  }
+  return out
+})
+
+// 后端只返回有数据的天，这里按 labels 全量补齐（缺天记 0），
+// 否则中间断一天折线就会把两天连成直线，看不出真实的空窗。
+const trendSeries = computed<TrendSeries[]>(() => {
+  const points = report.value?.model_daily || []
+  if (!points.length) return []
+  const days = report.value?.days || 14
+  const dayKeys = trendLabels.value
+  // 以日期起算点还原完整日期串（后端给的是 2006-01-02）。
+  const start = new Date()
+  start.setDate(start.getDate() - (days - 1))
+  start.setHours(0, 0, 0, 0)
+
+  const byModel = new Map<string, number[]>()
+  for (const p of points) {
+    if (!byModel.has(p.model)) byModel.set(p.model, Array.from({ length: days }, () => 0))
+    const idx = dayKeys.indexOf(p.date.slice(5, 10))
+    if (idx >= 0) {
+      const arr = byModel.get(p.model)!
+      arr[idx] = trendMetric.value === 'calls' ? p.calls : p.tokens
+    }
+  }
+  // 总量大的排前面，配色顺序也就稳定（第一色永远是主力模型）。
+  return [...byModel.entries()]
+    .map(([name, values]) => ({ name, values }))
+    .sort((a, b) => b.values.reduce((x, y) => x + y, 0) - a.values.reduce((x, y) => x + y, 0))
+})
+
+const trendHasData = computed(() => trendSeries.value.some((s) => s.values.some((v) => v > 0)))
+
+function fmtTrend(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
+  if (n >= 1000) return `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}K`
+  return String(Math.round(n))
+}
+
+function pickModel(name: string) {
+  router.push({ path: '/models' })
+  toast(`已跳转到模型页，搜索「${name}」可查看配置`, 'info')
+}
 
 // 渠道列表刷新频率远低于调用数据：全量加载时缓存一次，轻量刷新（自动刷新 tick）直接复用，
 // 避免每个 tick 都把整个 providers 列表再拉一遍。
@@ -354,30 +423,49 @@ const rateLevel = computed(() =>
         </div>
 
         <div class="card">
-          <h3 class="card-title">模型用量 · 近 14 天</h3>
-          <div v-if="report?.by_model?.length" class="table-wrap">
-            <table class="table">
-              <thead>
-                <tr>
-                  <th>模型</th>
-                  <th class="num">调用</th>
-                  <th class="num">失败</th>
-                  <th class="num">Token</th>
-                  <th class="num">均耗</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="m in report.by_model" :key="m.model">
-                  <td class="mono clamp-1">{{ m.model }}</td>
-                  <td class="num">{{ m.calls }}</td>
-                  <td class="num" :style="m.failed ? 'color: var(--danger)' : ''">{{ m.failed }}</td>
-                  <td class="num muted">{{ fmtNumber(m.tokens) }}</td>
-                  <td class="num muted nowrap">{{ Math.round(m.avg_latency_ms) }} ms</td>
-                </tr>
-              </tbody>
-            </table>
+          <h3 class="card-title">模型调用排行 · 近 14 天</h3>
+          <ModelRankList :rows="rankRows" :limit="8" :on-click="pickModel" @pick="pickModel" />
+        </div>
+      </div>
+
+      <!-- 各模型调用趋势：一张折线看清主力模型的使用节奏与异常日 -->
+      <div class="card">
+        <div class="row" style="justify-content: space-between; margin-bottom: 4px">
+          <div>
+            <h3 class="card-title" style="margin: 0">各模型调用趋势 · 近 14 天</h3>
+            <p class="muted" style="margin: 3px 0 0; font-size: 11px">
+              只画调用量最高的 8 个模型；悬停查看当日明细。
+            </p>
           </div>
-          <div v-else class="empty"><div class="big">近 14 天暂无数据</div></div>
+          <div class="seg" role="group" aria-label="趋势口径">
+            <button
+              type="button"
+              class="seg-item"
+              :class="{ active: trendMetric === 'calls' }"
+              @click="trendMetric = 'calls'"
+            >
+              调用次数
+            </button>
+            <button
+              type="button"
+              class="seg-item"
+              :class="{ active: trendMetric === 'tokens' }"
+              @click="trendMetric = 'tokens'"
+            >
+              Token
+            </button>
+          </div>
+        </div>
+        <ModelTrendChart
+          v-if="trendHasData"
+          :labels="trendLabels"
+          :series="trendSeries"
+          :height="260"
+          :format="fmtTrend"
+        />
+        <div v-else class="empty">
+          <div class="big">近 14 天暂无调用</div>
+          <div>发起调用后这里会出现各模型的逐日趋势。</div>
         </div>
       </div>
 

@@ -16,6 +16,7 @@ import { providers, toast } from '../store'
 import {
   EMBED_DEVICE,
   OAUTH_CHANNELS,
+  PASTE_COOKIE_FALLBACK,
   importModels,
   modeOf,
   type ImportStat,
@@ -72,11 +73,16 @@ interface Wizard {
   browserHint: string
   fields: Record<string, string>
   apiKey: string
+  pasteURL: string
+  pasteCookie: string
   result?: ImportStat
 }
 
 const wizard = ref<Wizard | null>(null)
 let wTimer: ReturnType<typeof setInterval> | undefined
+
+// browser 模式的「官方站直登 + 粘贴 Cookie」兜底（如 raccoon 的阿里云人机验证绑定官方域名）。
+const pasteFallback = computed(() => PASTE_COOKIE_FALLBACK[props.preset.id] || null)
 
 function stopWTimer() {
   if (wTimer) {
@@ -112,6 +118,8 @@ function open() {
     browserHint: '',
     fields,
     apiKey: '',
+    pasteURL: '',
+    pasteCookie: '',
   }
 }
 open()
@@ -226,6 +234,7 @@ function startWCountdown(w: Wizard) {
 function startDevicePoll(w: Wizard, x: Provider) {
   stopWTimer()
   w.polling = true
+  let errs = 0
   wTimer = setInterval(async () => {
     const cur = wizard.value
     if (!cur || cur !== w) {
@@ -234,17 +243,24 @@ function startDevicePoll(w: Wizard, x: Provider) {
     }
     try {
       const r = await api.accountLoginPoll(x.id, '')
+      errs = 0
       if ('pending' in r && r.pending) return
       stopWTimer()
       w.polling = false
       accountStates.value[x.id] = r as AccountState
       await afterAuth(w, x)
     } catch (e: any) {
-      if (e.message?.includes('expired')) {
+      const msg = e.message || ''
+      // 会话失效（过期 / 被重新发起 / 服务重启）是终点：明确告知，不再空转。
+      // 之前这类错误被静默吞掉，用户只看到「等待授权」无限转圈（minimax 事故）。
+      if (/过期|失效|expired|会话/.test(msg)) {
         stopWTimer()
         w.polling = false
-        w.err = '授权已过期，请重新开始'
+        w.err = '登录会话已失效，请关闭后重新发起授权' + (msg ? `（${msg}）` : '')
+        return
       }
+      // 其他错误继续重试，但连续失败要让用户看见。
+      if (++errs >= 4) w.err = '检测异常，仍在重试：' + msg
     }
   }, w.interval * 1000)
 }
@@ -271,6 +287,72 @@ async function wizardBrowserConfirm() {
   }
 }
 
+// device：用户把授权后的 127.0.0.1 回调链接粘回来，服务端直接换票。
+// codearts 授权完成后浏览器跳打不开的回环地址是官方桌面客户端的行为，
+// 自动轮询若没绑上 ticket，手动粘链接是确定性兜底（官方同款 STS 流程）。
+async function wizardPasteCode() {
+  const w = wizard.value
+  const x = currentProvider()
+  if (!w || !x || !w.pasteURL.trim()) return
+  w.busy = true
+  w.err = ''
+  try {
+    const r = await api.accountLoginCode(x.id, w.pasteURL.trim())
+    if ('pending' in r && (r as any).pending) {
+      w.err = '服务端返回 pending，链接可能不对'
+      return
+    }
+    stopWTimer()
+    w.polling = false
+    w.pasteURL = ''
+    accountStates.value[x.id] = r as AccountState
+    await afterAuth(w, x)
+  } catch (e: any) {
+    w.err = e.message || '提交失败'
+  } finally {
+    w.busy = false
+  }
+}
+
+// browser 兜底：官方站直登后把登录态 Cookie 粘回来（raccoon 的人机验证绑定
+// 官方域名，代理域名下滑块注定不过——见 accountShared.PASTE_COOKIE_FALLBACK）。
+// 接受三种粘贴：主 Cookie 裸值 / 带 Cookie 名的值 / document.cookie 整段输出。
+// 服务端会先试 Refresh 换票，换不动就直接拿 xhx_token 当 Bearer 探测模型。
+async function wizardPasteCookie() {
+  const w = wizard.value
+  if (!w || !pasteFallback.value) return
+  let ck = w.pasteCookie.trim()
+  if (!ck) {
+    w.err = '请先粘贴 Cookie'
+    return
+  }
+  const names = [pasteFallback.value.cookieName, ...(pasteFallback.value.altNames || [])]
+  const hasNamed = names.some((n) => new RegExp(`(?:^|;\\s*)${n}=`).test(ck))
+  if (!hasNamed && !ck.includes('=')) {
+    // 裸值 → 包成主 Cookie 名。
+    ck = `${pasteFallback.value.cookieName}=${ck}`
+  }
+  w.busy = true
+  w.err = ''
+  try {
+    const x = await ensureProvider(w)
+    await api.accountConnect(x.id, { cookie: ck })
+    // 先试换票：桌面客户端那套 raccoon_refresh_token 能换出 access_token；
+    // 网页版只有 xhx_token 时换票大概率失败——容忍失败，凭据本身可能直接可用。
+    try {
+      await api.accountRefresh(x.id)
+    } catch { /* 换票失败不阻断，模型探测会给出真实结论 */ }
+    stopWTimer()
+    w.polling = false
+    w.pasteCookie = ''
+    await afterAuth(w, x)
+  } catch (e: any) {
+    w.err = e.message || '提交失败：请确认粘贴的是登录后的 Cookie'
+  } finally {
+    w.busy = false
+  }
+}
+
 function startBrowserPoll(w: Wizard, x: Provider) {
   stopWTimer()
   w.polling = true
@@ -287,7 +369,15 @@ function startBrowserPoll(w: Wizard, x: Provider) {
       w.polling = false
       accountStates.value[x.id] = r as AccountState
       await afterAuth(w, x)
-    } catch { /* 临时错误继续轮询 */ }
+    } catch (e: any) {
+      const msg = e.message || ''
+      // 会话失效是终点，明确告知；其余临时错误继续轮询。
+      if (/过期|失效|expired|会话/.test(msg)) {
+        stopWTimer()
+        w.polling = false
+        w.err = '登录会话已失效，请关闭后重新发起授权' + (msg ? `（${msg}）` : '')
+      }
+    }
   }, w.interval * 1000)
 }
 
@@ -382,6 +472,21 @@ async function wizardRecheck() {
   w.busy = true
   w.err = ''
   try {
+    // 设备码流程先做最后一次凭据收集：用户在授权页点完确认后立刻点
+    // 「已完成授权」，轮询 tick 可能还没跑，不收凭据就直接拉模型必然 401
+    // （minimax「登录后读不到授权」的根因）。
+    if (w.mode === 'device' && w.deviceStarted) {
+      try {
+        const r = await api.accountLoginPoll(x.id, '')
+        if (!('pending' in r && r.pending)) {
+          stopWTimer()
+          w.polling = false
+          accountStates.value[x.id] = r as AccountState
+        }
+      } catch {
+        /* 会话不存在 / 已被后台完成器收集：直接尝试拉模型 */
+      }
+    }
     w.result = await importModels(x)
   } catch (e: any) {
     w.err = e.message || '拉取失败'
@@ -451,6 +556,11 @@ const wizardLoggedIn = computed(() => {
   const x = currentProvider()
   return !!x && (wizard.value?.mode === 'key' || !!acStates.value[x.id]?.logged_in || !!accountStates.value[x.id]?.logged_in)
 })
+
+// 授权完成后官方会把浏览器重定向到 127.0.0.1 回环的渠道（桌面客户端行为）。
+// 这些渠道在 wait 步骤额外展示「粘贴回调链接」兜底输入框。
+const LOOPBACK_AUTH = new Set(['codearts'])
+const isLoopbackAuth = computed(() => LOOPBACK_AUTH.has(props.preset.id))
 </script>
 
 <template>
@@ -553,9 +663,25 @@ const wizardLoggedIn = computed(() => {
           referrerpolicy="no-referrer"
           allow="clipboard-write"
         ></iframe>
+        <div class="hint wz-iframe-tip">人机验证滑块、微信扫码等组件在弹窗内可能不工作——点下面按钮在新标签打开同一登录页（登录态照常抓取），完成后回本页等自动继续。新标签里地址栏仍是本站域名属正常：登录页经本站代理转发，登录态才能被自动捕获，页面内容就是官方登录页。</div>
+        <button v-if="wizard.browserURL" class="btn btn-sm" @click="openAuth(wizard.browserURL)">在新标签打开登录页 ↗</button>
         <div class="account-poll-status">
           <span class="account-spinner" :class="{ active: wizard.polling }"></span>
           {{ wizard.polling ? '正在等待登录态…（登录后自动继续）' : '检测已暂停' }}
+        </div>
+        <!-- 官方站直登 + 粘贴 Cookie 兜底：raccoon 的阿里云人机验证绑定官方域名，
+             经代理打开时滑块注定验证不过（上游风控，代理侧无法伪装）。 -->
+        <div v-if="pasteFallback" class="wz-paste">
+          <div class="hint wz-paste-tip">
+            <b>滑块 / 扫码过不去？走官方站兜底：</b>点「打开官方登录站」，在官方页面正常登录（人机验证在官方域名下没问题），然后 {{ pasteFallback.howto }}
+          </div>
+          <div class="login-code-row">
+            <input v-model="wizard.pasteCookie" class="input code" type="password" :placeholder="`${pasteFallback.cookieName} 的值（或整段 document.cookie 输出）`" spellcheck="false" @keyup.enter="wizardPasteCookie" />
+            <button class="btn btn-sm" :disabled="wizard.busy || !wizard.pasteCookie.trim()" @click="wizardPasteCookie">
+              {{ wizard.busy ? '提交中…' : '提交凭据' }}
+            </button>
+          </div>
+          <button class="btn btn-sm" @click="openAuth(pasteFallback.site)">打开官方登录站 ↗</button>
         </div>
       </template>
       <template v-else>
@@ -571,12 +697,23 @@ const wizardLoggedIn = computed(() => {
           <div class="hint wz-iframe-tip">在上面的官方页面登录并确认授权；确认后本页会自动继续，不用回来点按钮。</div>
         </template>
         <template v-else>
-          <div class="hint account-auth-hint">该平台的官方页面禁止内嵌，请点下面按钮在新标签完成授权；回到本页后会自动继续。</div>
+          <div class="hint account-auth-hint">该平台授权页不适合内嵌（官方禁止或登录链依赖跨站 Cookie），请点按钮在新标签页登录并完成授权；授权后回到本页会自动继续，无需手动操作。</div>
           <button class="btn btn-sm" @click="openAuth(wizard.authUrl)">打开官方授权页 ↗</button>
         </template>
         <div class="account-poll-status">
           <span class="account-spinner" :class="{ active: wizard.polling }"></span>
           {{ wizard.polling ? '等待授权确认…（完成后自动拉取模型）' : '轮询已暂停' }}
+        </div>
+        <!-- 回环回调渠道（codearts）：授权完成后浏览器跳 127.0.0.1 打不开，
+             自动轮询可能没绑上 ticket——手动粘地址栏链接是确定性兜底。 -->
+        <div v-if="isLoopbackAuth" class="wz-paste">
+          <div class="hint wz-paste-tip">授权完成后浏览器会跳到一个「无法访问」的 127.0.0.1 地址，这是官方客户端的正常行为。如果本页没有自动继续，把浏览器<b>地址栏完整链接</b>复制粘贴到这里，点「提交授权码」即可。</div>
+          <div class="login-code-row">
+            <input v-model="wizard.pasteURL" class="input code" placeholder="http://127.0.0.1:.../oauth/callback?code=...&state=..." spellcheck="false" @keyup.enter="wizardPasteCode" />
+            <button class="btn btn-sm" :disabled="wizard.busy || !wizard.pasteURL.trim()" @click="wizardPasteCode">
+              {{ wizard.busy ? '换票中…' : '提交授权码' }}
+            </button>
+          </div>
         </div>
       </template>
     </template>
@@ -633,6 +770,8 @@ const wizardLoggedIn = computed(() => {
 .wz-mode-badge { font-size: 13px; color: var(--text-dim); padding: 8px 11px; border: 1px dashed var(--border); border-radius: 8px; text-align: center; }
 .wz-iframe { width: 100%; height: 430px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); }
 .wz-iframe-tip { margin-top: 8px; }
+.wz-paste { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border); }
+.wz-paste-tip { margin-bottom: 8px; }
 .wz-done { text-align: center; padding: 18px 12px 8px; }
 .wz-done-icon { width: 46px; height: 46px; margin: 0 auto 12px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 28px; color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); border: 1px solid color-mix(in srgb, var(--ok) 40%, transparent); }
 .wz-done-title { font-size: 15px; font-weight: 600; margin-bottom: 6px; }

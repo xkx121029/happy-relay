@@ -17,6 +17,7 @@ const VIEWS: Record<string, () => Promise<unknown>> = {
   '/models': () => import('./views/Models.vue'),
   '/keys': () => import('./views/Keys.vue'),
   '/automation': () => import('./views/Automation.vue'),
+  '/checkin': () => import('./views/Checkin.vue'),
   '/network': () => import('./views/Network.vue'),
   '/logs': () => import('./views/Logs.vue'),
   '/settings': () => import('./views/Settings.vue'),
@@ -40,7 +41,11 @@ const routes = [
   })),
 
   // ---- 账号渠道详情子页（12 家共用一个组件，按 preset id 区分）----
-  { path: '/automation/channel/:id', name: 'account-channel', component: () => import('./views/AccountChannel.vue') },
+  {
+    path: '/automation/channel/:id',
+    name: 'account-channel',
+    component: () => import('./views/AccountChannel.vue'),
+  },
 
   // ---- 旧路径重定向（历史链接 / 书签兼容）----
   { path: '/workbuddy', redirect: '/automation?tab=workbuddy' },

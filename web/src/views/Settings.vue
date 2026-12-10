@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import Select from '../components/Select.vue'
 import type { IntentConfig, IntentOption, RuntimeOptions, SelfCheck } from '../api'
 import { api } from '../api'
 import { BG_MODES, applyPrefs, models, panelTitle, state, toast } from '../store'
@@ -58,6 +59,7 @@ const form = reactive({
   context_safety_percent: '',
   cache_ttl: '',
   request_timeout_sec: '',
+  failover_max_providers: '',
   log_retention_days: '',
   alert_enabled: false,
   alert_webhook: '',
@@ -81,6 +83,8 @@ const form = reactive({
   health_enabled: true,
   health_interval: '',
   health_recover: true,
+  auto_disable: true,
+  agent_fault_heal: false,
   health_keep: '',
   health_timeout: '',
   report_enabled: false,
@@ -195,6 +199,7 @@ const SECTION_KEYS: Record<SectionId, string[]> = {
     'context_safety_percent',
     'cache_ttl',
     'request_timeout_sec',
+    'failover_max_providers',
     'log_retention_days',
   ],
   alert: [
@@ -226,6 +231,8 @@ const SECTION_KEYS: Record<SectionId, string[]> = {
     'health_enabled',
     'health_interval',
     'health_recover',
+    'auto_disable',
+    'agent_fault_heal',
     'health_keep',
     'health_timeout',
     'report_enabled',
@@ -270,6 +277,7 @@ function resetRuntimeDefaults() {
   form.context_safety_percent = ''
   form.cache_ttl = ''
   form.request_timeout_sec = ''
+  form.failover_max_providers = ''
   form.log_retention_days = ''
   toast('运行参数数值已清空为默认，记得保存才会生效')
 }
@@ -316,6 +324,7 @@ async function load() {
     form.context_safety_percent = s.context_safety_percent || ''
     form.cache_ttl = s.cache_ttl || ''
     form.request_timeout_sec = s.request_timeout_sec || ''
+    form.failover_max_providers = s.failover_max_providers ? String(s.failover_max_providers) : ''
     form.log_retention_days = s.log_retention_days || ''
     form.alert_webhook = s.alert_webhook || ''
     form.notify_feishu_chat_id = s.notify_feishu_chat_id || ''
@@ -372,6 +381,12 @@ async function load() {
     form.health_recover = s.health_recover
       ? s.health_recover !== 'off'
       : (effective.value?.health_recover ?? true)
+    form.auto_disable = s.auto_disable
+      ? s.auto_disable !== 'off'
+      : (effective.value?.auto_disable ?? true)
+    form.agent_fault_heal = s.agent_fault_heal
+      ? s.agent_fault_heal !== 'off'
+      : (effective.value?.agent_fault_heal ?? false)
     form.report_enabled = s.report_enabled
       ? s.report_enabled !== 'off'
       : (effective.value?.report_enabled ?? false)
@@ -423,9 +438,16 @@ function onKeydown(e: KeyboardEvent) {
 onMounted(() => window.addEventListener('keydown', onKeydown))
 onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 
+// str 统一把表单值转成字符串。Vue 3 的 v-model 绑在 type="number" 上时
+// 会自动转成 number（清空时才是空串），直接 .trim() 会抛
+// "a.trim is not a function"，导致整个设置页保存失败。这里做类型兜底。
+function str(v: unknown): string {
+  return v == null ? '' : String(v)
+}
+
 // numStr 只保留纯数字，空白或非法输入返回空串（表示沿用默认值）。
-function numStr(v: string): string {
-  const t = v.trim()
+function numStr(v: unknown): string {
+  const t = str(v).trim()
   return /^\d+$/.test(t) ? t : ''
 }
 
@@ -536,8 +558,8 @@ const bgPreviewVeilStyle = computed(() => ({
 // 本地图片只在下面的说明里标出体积，要换就重新选或直接粘贴 URL。
 const bgUrlModel = computed({
   get: () => (form.bg_image.startsWith('data:') ? '' : form.bg_image),
-  set: (v: string) => {
-    form.bg_image = v.trim()
+  set: (v: unknown) => {
+    form.bg_image = str(v).trim()
   },
 })
 
@@ -576,11 +598,11 @@ async function save() {
   saving.value = true
   try {
     const payload: Record<string, string> = {
-      panel_title: form.panel_title.trim(),
+      panel_title: str(form.panel_title).trim(),
       system_model: form.system_model,
         auto_force_tier: form.auto_force_tier || '',
-      auto_exclude_models: form.auto_exclude_models.trim(),
-      auto_hard_keywords: form.auto_hard_keywords.trim(),
+      auto_exclude_models: str(form.auto_exclude_models).trim(),
+      auto_hard_keywords: str(form.auto_hard_keywords).trim(),
       default_page: form.default_page,
       theme: form.theme,
       compact: form.compact ? 'on' : 'off',
@@ -604,23 +626,24 @@ async function save() {
       context_safety_percent: numStr(form.context_safety_percent),
       cache_ttl: numStr(form.cache_ttl),
       request_timeout_sec: numStr(form.request_timeout_sec),
+      failover_max_providers: numStr(form.failover_max_providers),
       log_retention_days: numStr(form.log_retention_days),
       alert_enabled: form.alert_enabled ? 'on' : 'off',
-      alert_webhook: form.alert_webhook.trim(),
-      notify_feishu_chat_id: form.notify_feishu_chat_id.trim(),
+      alert_webhook: str(form.alert_webhook).trim(),
+      notify_feishu_chat_id: str(form.notify_feishu_chat_id).trim(),
       agent_full_access: form.agent_full_access ? 'on' : 'off',
       alert_min_fails: numStr(form.alert_min_fails),
 
       // ---- 飞书整合 ----
       bridge_feishu_enabled: form.bridge_feishu_enabled ? 'on' : 'off',
       bridge_feishu_transport: form.bridge_feishu_transport || 'ws',
-      bridge_feishu_app_id: form.bridge_feishu_app_id.trim(),
-      bridge_feishu_app_secret: form.bridge_feishu_app_secret.trim(),
-      bridge_feishu_encrypt_key: form.bridge_feishu_encrypt_key.trim(),
-      bridge_feishu_token: form.bridge_feishu_token.trim(),
+      bridge_feishu_app_id: str(form.bridge_feishu_app_id).trim(),
+      bridge_feishu_app_secret: str(form.bridge_feishu_app_secret).trim(),
+      bridge_feishu_encrypt_key: str(form.bridge_feishu_encrypt_key).trim(),
+      bridge_feishu_token: str(form.bridge_feishu_token).trim(),
       bridge_feishu_mode: form.bridge_feishu_mode,
-      bridge_feishu_model: form.bridge_feishu_model.trim(),
-      bridge_feishu_key: form.bridge_feishu_key.trim(),
+      bridge_feishu_model: str(form.bridge_feishu_model).trim(),
+      bridge_feishu_key: str(form.bridge_feishu_key).trim(),
       bridge_feishu_prompt: form.bridge_feishu_prompt,
       bridge_feishu_history: numStr(form.bridge_feishu_history),
 
@@ -628,6 +651,8 @@ async function save() {
       health_enabled: form.health_enabled ? 'on' : 'off',
       health_interval: numStr(form.health_interval),
       health_recover: form.health_recover ? 'on' : 'off',
+      auto_disable: form.auto_disable ? 'on' : 'off',
+      agent_fault_heal: form.agent_fault_heal ? 'on' : 'off',
       health_keep: numStr(form.health_keep),
       health_timeout: numStr(form.health_timeout),
       report_enabled: form.report_enabled ? 'on' : 'off',
@@ -648,16 +673,16 @@ async function save() {
 
       // ---- 通知渠道 ----
       email_enabled: form.email_enabled ? 'on' : 'off',
-      email_host: form.email_host.trim(),
+      email_host: str(form.email_host).trim(),
       email_port: numStr(form.email_port),
-      email_user: form.email_user.trim(),
-      email_from: form.email_from.trim(),
-      email_to: form.email_to.trim(),
-      public_url: form.public_url.trim(),
+      email_user: str(form.email_user).trim(),
+      email_from: str(form.email_from).trim(),
+      email_to: str(form.email_to).trim(),
+      public_url: str(form.public_url).trim(),
       email_insecure: form.email_insecure ? 'on' : 'off',
     }
     // 密码留空表示不改动：直接下发空串会把已有密码清掉，那是灾难。
-    const pass = form.email_pass.trim()
+    const pass = str(form.email_pass).trim()
     if (pass) payload.email_pass = pass
     const saved = await api.saveSettings(payload)
     // 重新拉取元信息，让「当前生效值」与默认值提示保持准确。
@@ -667,7 +692,7 @@ async function save() {
     // 保存后这些 key 都进了库，不再需要「默认」标记。
     explicitMap.value = Object.fromEntries(Object.keys(payload).map((k) => [k, true]))
     applyPrefs({ ...meta.settings, ...saved })
-    panelTitle.value = form.panel_title.trim() || '模型中转站'
+    panelTitle.value = str(form.panel_title).trim() || '模型中转站'
     document.title = panelTitle.value
     takeSnapshot()
     toast('设置已保存并生效')
@@ -684,8 +709,8 @@ async function saveIntentConfig() {
     const saved = await api.saveIntent({
       ...intent,
       rules: intent.rules.map((r) => ({
-        name: r.name.trim(), description: r.description.trim(),
-        model: r.model.trim(), tier: r.tier || '',
+        name: str(r.name).trim(), description: str(r.description).trim(),
+        model: str(r.model).trim(), tier: r.tier || '',
       })),
     })
     Object.assign(intent, saved)
@@ -723,7 +748,7 @@ const baseURL = computed(() => `${location.origin}/v1`)
 const adminPasswordSet = ref(false)
 
 async function saveAdminPassword() {
-  const pw = (form.admin_password || '').trim()
+  const pw = str(form.admin_password).trim()
   if (!pw) return
   saving.value = true
   try {
@@ -756,7 +781,7 @@ async function clearAdminPassword() {
 
 // publicBaseURL 配了穿透对外链接后，接入信息里优先展示它（别人拿到的就是穿透地址）。
 const publicBaseURL = computed(() => {
-  const u = (form.public_url || '').trim().replace(/\/+$/, '')
+  const u = str(form.public_url).trim().replace(/\/+$/, '')
   return u ? (u.includes('://') ? u : 'https://' + u) + '/v1' : ''
 })
 
@@ -830,7 +855,7 @@ async function testPublicUrl() {
   pubChecking.value = true
   pubCheckResult.value = null
   try {
-    pubCheckResult.value = await api.checkPublicUrl(form.public_url.trim())
+    pubCheckResult.value = await api.checkPublicUrl(str(form.public_url).trim())
   } catch (e: any) {
     pubCheckResult.value = { ok: false, url: form.public_url, error: e?.message || '测试请求失败' }
   } finally {
@@ -1105,10 +1130,10 @@ const checkSummary = computed(() => {
           </div>
           <div class="field">
             <label>系统级 AI 模型</label>
-            <select v-model="form.system_model" class="select">
+            <Select v-model="form.system_model" aria-label="系统级 AI 模型">
               <option value="">（未指定）</option>
               <option v-for="m in chatModels" :key="m.id" :value="m.name">{{ m.name }}</option>
-            </select>
+            </Select>
             <div class="hint">「连接器生成器」与「技能生成」会用它，请选择一个文本对话模型。</div>
           </div>
           <div class="field">
@@ -1126,12 +1151,12 @@ const checkSummary = computed(() => {
           <div class="subhead">auto 路由规则</div>
           <div class="field">
             <label>强制档位（留空 = 按消息难度自动评估）</label>
-            <select v-model="form.auto_force_tier" class="select">
+            <Select v-model="form.auto_force_tier" aria-label="强制档位">
               <option value="">跟随难度评估（推荐）</option>
               <option value="light">强制 light · 轻量档</option>
               <option value="standard">强制 standard · 标准档</option>
               <option value="pro">强制 pro · 旗舰档</option>
-            </select>
+            </Select>
             <div class="hint">强制后所有 model=auto 的请求都优先走该档位，不再做难度评估（候选失败仍会向相邻档位回退）。</div>
           </div>
           <div class="grid-2">
@@ -1156,9 +1181,9 @@ const checkSummary = computed(() => {
           </div>
           <div class="field" style="margin-bottom: 0">
             <label>默认落地页</label>
-            <select v-model="form.default_page" class="select">
+            <Select v-model="form.default_page" aria-label="默认落地页">
               <option v-for="p in pageOptions" :key="p.value" :value="p.value">{{ p.label }}</option>
-            </select>
+            </Select>
             <div class="hint">打开面板时自动进入的页面。</div>
           </div>
         </section>
@@ -1180,15 +1205,15 @@ const checkSummary = computed(() => {
           <div class="grid-2">
             <div class="field">
               <label>判定模型（建议用小快模型）</label>
-              <select v-model="intent.judge_model" class="select">
+              <Select v-model="intent.judge_model" aria-label="判定模型">
                 <option v-for="m in intentModels" :key="'j-' + m.name" :value="m.name">{{ m.name }}</option>
-              </select>
+              </Select>
             </div>
             <div class="field">
               <label>默认模型（未命中任何规则时）</label>
-              <select v-model="intent.default_model" class="select">
+              <Select v-model="intent.default_model" aria-label="默认模型">
                 <option v-for="m in intentModels" :key="'d-' + m.name" :value="m.name">{{ m.name }}</option>
-              </select>
+              </Select>
             </div>
           </div>
           <div class="subhead">路由规则</div>
@@ -1200,18 +1225,18 @@ const checkSummary = computed(() => {
               <input v-model="rule.description" class="input" placeholder="用途描述，如：代码重构、调试、算法题" />
             </div>
             <div class="field" style="margin-bottom: 0">
-              <select v-model="rule.model" class="select">
+              <Select v-model="rule.model" aria-label="规则模型">
                 <option value="">按档位选择（走 auto）</option>
                 <option v-for="m in intentModels" :key="'rm-' + i + '-' + m.name" :value="m.name">{{ m.name }}</option>
-              </select>
+              </Select>
             </div>
             <div class="field" style="margin-bottom: 0; display: flex; gap: 8px; align-items: center">
-              <select v-if="!rule.model" v-model="rule.tier" class="select" style="flex: 1">
+              <Select v-if="!rule.model" v-model="rule.tier" aria-label="档位" style="flex: 1">
                 <option value="">auto 自选</option>
                 <option value="light">light</option>
                 <option value="standard">standard</option>
                 <option value="pro">pro</option>
-              </select>
+              </Select>
               <button class="btn btn-sm" style="color: var(--danger)" @click="removeIntentRule(i)">删除</button>
             </div>
           </div>
@@ -1395,11 +1420,11 @@ const checkSummary = computed(() => {
 
           <div v-if="form.bg_mode === 'custom'" class="field">
             <label>填充方式</label>
-            <select v-model="form.bg_fit" class="select">
+            <Select v-model="form.bg_fit" aria-label="填充方式">
               <option value="cover">铺满（可能裁切）</option>
               <option value="contain">完整显示</option>
               <option value="tile">平铺</option>
-            </select>
+            </Select>
           </div>
 
           <div v-if="form.bg_mode !== 'none'" class="field">
@@ -1440,11 +1465,11 @@ const checkSummary = computed(() => {
 
           <div class="field">
             <label>主题</label>
-            <select v-model="form.theme" class="select">
+            <Select v-model="form.theme" aria-label="主题">
               <option value="dark">深色</option>
               <option value="light">浅色</option>
               <option value="system">跟随系统</option>
-            </select>
+            </Select>
             <div class="hint">也可以点右上角的主题按钮快速切换。</div>
           </div>
           <div class="field">
@@ -1594,11 +1619,11 @@ const checkSummary = computed(() => {
           <div class="grid cols-2" style="gap: 0 14px">
             <div class="field">
               <label>上下文超限策略</label>
-              <select v-model="form.context_policy" class="select">
+              <Select v-model="form.context_policy" aria-label="上下文超限策略">
                 <option value="reject">直接报错（推荐）</option>
                 <option value="truncate">自动裁剪历史 + 压缩超长输入</option>
                 <option value="off">不校验</option>
-              </select>
+              </Select>
               <div class="hint">按估算输入长度与模型窗口判断。自动裁剪会把最早的历史按工具调用整组移除，必要时把超长单条压成「保留头尾、中段省略」；对所有上游协议生效。</div>
             </div>
             <div class="field">
@@ -1649,6 +1674,23 @@ const checkSummary = computed(() => {
                 :placeholder="'默认 ' + def('log_retention_days')"
               />
               <div class="hint">超过天数的旧日志自动删除；填 0 表示不按天清理（仍受条数上限约束）。</div>
+            </div>
+          </div>
+
+          <div class="field" style="margin-top: 14px">
+            <label>渠道故障转移上限（个）</label>
+            <input
+              v-model="form.failover_max_providers"
+              class="input"
+              type="number"
+              min="0"
+              max="200"
+              :placeholder="'默认 ' + (def('failover_max_providers') || '0（不限）')"
+            />
+            <div class="hint">
+              上游报错会逐个换渠道重试，全部试完才把「#渠道号:错误码」汇总返回给客户端。
+              填 0 表示不限（默认，遍历所有渠道）；填 N 则最多尝试 N 个渠道。
+              单个模型可在「模型 → 编辑 → 高级」里单独覆盖这个值。
             </div>
           </div>
         </section>
@@ -1710,6 +1752,31 @@ const checkSummary = computed(() => {
             </div>
           </div>
           <div class="field" style="margin-bottom: 0">
+            <label>确定性故障自动禁用渠道<span v-if="inherited('auto_disable')" class="tag-default" title="未单独配置，当前状态来自服务端默认值">默认</span></label>
+            <label class="switch">
+              <input v-model="form.auto_disable" type="checkbox" />
+              <span class="track" />
+              <span>{{ form.auto_disable ? '已开启' : '已关闭' }}</span>
+            </label>
+            <div class="hint">
+              凭据失效、额度耗尽这类「不会自己好」的故障，直接把渠道摘出路由并告警，
+              不再让每个请求都撞一次；巡检探通或渠道页点「恢复」后自动重新入池。
+            </div>
+          </div>
+          <div class="field">
+            <label>Agent 故障自愈<span v-if="inherited('agent_fault_heal')" class="tag-default" title="未单独配置，当前状态来自服务端默认值">默认</span></label>
+            <label class="switch">
+              <input v-model="form.agent_fault_heal" type="checkbox" :disabled="!form.health_enabled" />
+              <span class="track" />
+              <span>{{ form.agent_fault_heal ? '已开启' : '已关闭' }}</span>
+            </label>
+            <div class="hint">
+              遇到「非标准错误」（上游用 HTTP 200 包着 error 帧、过去会被当成空输出的那种）时，
+              自动派站内 Agent 诊断：临时停用坏渠道 → 每 30 秒探测 → 恢复后自动重新启用。
+              依赖「系统级 AI 模型」与后台巡检；Agent 只做可逆的启停，不会删除渠道或改动秘钥。
+            </div>
+          </div>
+          <div class="field" style="margin-bottom: 0">
             <label>每渠道保留巡检记录</label>
             <input
               v-model="form.health_keep"
@@ -1764,7 +1831,7 @@ const checkSummary = computed(() => {
           </div>
           <div class="field">
             <label>推送频率</label>
-            <select v-model="form.report_weekday" class="select" :disabled="!form.report_enabled">
+            <Select v-model="form.report_weekday" aria-label="推送频率" :disabled="!form.report_enabled">
               <option value="">每天推送</option>
               <option value="1">每周一（周报）</option>
               <option value="2">每周二</option>
@@ -1773,7 +1840,7 @@ const checkSummary = computed(() => {
               <option value="5">每周五</option>
               <option value="6">每周六</option>
               <option value="0">每周日</option>
-            </select>
+            </Select>
             <div class="hint">选「每周一」即每周一早上按推送时刻发一次系统状态卡片。</div>
           </div>
           <div class="grid-3">
@@ -1822,11 +1889,11 @@ const checkSummary = computed(() => {
           <div class="grid-2">
             <div class="field">
               <label>排序依据</label>
-              <select v-model="form.balance_mode" class="select">
+              <Select v-model="form.balance_mode" aria-label="排序依据">
                 <option value="off">关闭（按配置顺序）</option>
                 <option value="prefer_healthy">优先可用率（默认）</option>
                 <option value="prefer_fast">优先延迟</option>
-              </select>
+              </Select>
               <div class="hint">多个上游/渠道时，按近期表现在运行期动态调整尝试顺序。</div>
             </div>
             <div class="field">
@@ -2030,10 +2097,10 @@ const checkSummary = computed(() => {
           </div>
           <div class="field" id="f-feishu-transport">
             <label>事件接入方式</label>
-            <select v-model="form.bridge_feishu_transport" class="select" :disabled="!form.bridge_feishu_enabled">
+            <Select v-model="form.bridge_feishu_transport" aria-label="事件接入方式" :disabled="!form.bridge_feishu_enabled">
               <option value="ws">长连接（推荐，无需公网）</option>
               <option value="webhook">回调 URL 推送（需公网可达）</option>
-            </select>
+            </Select>
             <div class="hint">
               长连接：在飞书「事件与回调 → 事件配置」把订阅方式改为「使用长连接接收事件」即可（需先保存本页并保持服务运行）。
             </div>
@@ -2088,23 +2155,23 @@ const checkSummary = computed(() => {
           <div class="grid-2">
             <div class="field">
               <label>回复模式</label>
-              <select v-model="form.bridge_feishu_mode" class="select" :disabled="!form.bridge_feishu_enabled">
+              <Select v-model="form.bridge_feishu_mode" aria-label="回复模式" pop-width="440px" wrap :disabled="!form.bridge_feishu_enabled">
                 <option value="agent">Agent 模式 · 主模型指挥面板（查配置 / 建模型 / 改设置）</option>
                 <option value="chat">Chat 模式 · 回环走对外模型对话</option>
-              </select>
+              </Select>
               <div class="hint">Agent 模式使用「通用」里的系统级 AI 模型；Chat 模式走完整回环链路。</div>
             </div>
             <div class="field">
               <label>飞书回复模型（Chat 模式）</label>
-              <select
+              <Select
                 v-model="form.bridge_feishu_model"
-                class="select"
+                aria-label="飞书回复模型"
                 :disabled="!form.bridge_feishu_enabled || form.bridge_feishu_mode !== 'chat'"
               >
                 <option value="">选择对外模型</option>
                 <option value="auto">auto · 自动选型（按消息难度挑模型）</option>
                 <option v-for="m in chatModels" :key="m.name" :value="m.name">{{ m.name }}</option>
-              </select>
+              </Select>
               <div class="hint">
                 选 auto：每条消息按难度评估（长度 / 图片 / 复杂关键词）自动挑合适档位的模型，
                 首个候选失败自动换下一个，整条候选链走完才报错。

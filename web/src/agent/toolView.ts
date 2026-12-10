@@ -86,9 +86,9 @@ function cell(t: any, cls?: string): ToolCell {
 }
 
 const capLabel = (v: any) =>
-  ({ chat: '对话', image: '绘图', video: '视频', embedding: '向量', speech: '语音', transcribe: '转写' }[
+  ({ chat: '对话', image: '绘图', video: '视频', embedding: '向量', speech: '语音', transcribe: '转写' })[
     String(v)
-  ] || String(v || '—'))
+  ] || String(v || '—')
 
 const statusCell = (on: any) => cell(on ? '启用' : '停用', on ? 'ok' : 'off')
 
@@ -174,8 +174,98 @@ function buildToolView(s: AgentStep): ToolView | null {
 /** 富卡片已经展示了结构化结果时，把 summary 里的裸 JSON 尾巴剪掉。 */
 export function summaryShort(s: AgentStep): string | undefined {
   if (!toolView(s) || !s.summary) return s.summary
-  const idx = s.summary.search(/：\s*[\[{]/)
+  // 字符类里的 `[` 无需转义，写 `[[{]` 即可（与 `[\[{]` 等价）。
+  const idx = s.summary.search(/：\s*[{[]/)
   if (idx >= 0) return s.summary.slice(0, idx)
-  if (/^[\[{]/.test(s.summary.trim())) return '读取成功，结果如下'
+  if (/^[{[]/.test(s.summary.trim())) return '读取成功，结果如下'
   return s.summary
+}
+
+// ---------- 连续同类步骤折叠 ----------
+//
+// 批量任务（一次建 6 个模型、挨个探 10 个渠道）会让时间线膨胀成几十行同质条目。
+// 这里把「连续 + 同工具 + 同结果状态」的步骤并成一条，折叠态显示
+// 「执行了 N 次「保存模型」」加一眼能看懂的目标清单；展开后仍是原来的逐条明细。
+//
+// 成功与失败永远不并进同一组：报错不该被藏进一堆成功里。
+// 连续同类失败本身可以折叠（多半是同一个根因），但整组保持红色。
+
+/** 折叠阈值：连续 ≥2 步才值得折。 */
+const FOLD_MIN = 2
+
+export interface StepGroup {
+  /** 组首步在原始 steps 里的下标：既做渲染 key，也让流式追加时折叠态不丢 */
+  start: number
+  steps: AgentStep[]
+  count: number
+  /** 组内步骤是否全部成功（失败组整组标红） */
+  ok: boolean
+  /** 是否折叠展示 */
+  folded: boolean
+  /** 折叠态标题「执行了 N 次「保存模型」」；非折叠态就是单步中文名 */
+  name: string
+  /** 折叠态的紧凑摘要：组内各步的目标名 / 关键结果，去重后最多列 3 项 */
+  digest: string
+}
+
+/** 从一步的摘要里提炼「这次动了哪个东西」：优先取引号里的名字。 */
+function brief(s: AgentStep): string {
+  const raw = String((s.ok ? summaryShort(s) : s.error) || '').trim()
+  if (!raw) return ''
+  const quoted = raw.match(/[「“"]([^」”"]{1,30})[」”"]/)
+  if (quoted) return quoted[1]
+  // 「共 12 个模型：[…]」这类只留冒号前的部分，别把整坨 JSON 抖出来
+  const head = raw.split(/[：:]/)[0] || raw
+  const t = head.replace(/\s+/g, ' ').trim()
+  return t.length > 22 ? t.slice(0, 22) + '…' : t
+}
+
+function digestOf(steps: AgentStep[]): string {
+  const seen = new Set<string>()
+  const parts: string[] = []
+  for (const s of steps) {
+    const b = brief(s)
+    if (!b || seen.has(b)) continue
+    seen.add(b)
+    parts.push(b)
+  }
+  if (!parts.length) return ''
+  const head = parts.slice(0, 3).join('、')
+  return parts.length > 3 ? `${head} 等 ${parts.length} 项` : head
+}
+
+function buildGroups(steps: AgentStep[]): StepGroup[] {
+  const out: StepGroup[] = []
+  let i = 0
+  while (i < steps.length) {
+    const head = steps[i]
+    let j = i + 1
+    while (j < steps.length && steps[j].action === head.action && !!steps[j].ok === !!head.ok) j++
+    const slice = steps.slice(i, j)
+    const folded = slice.length >= FOLD_MIN
+    out.push({
+      start: i,
+      steps: slice,
+      count: slice.length,
+      ok: !!head.ok,
+      folded,
+      name: folded ? `执行了 ${slice.length} 次「${stepName(head)}」` : stepName(head),
+      digest: folded ? digestOf(slice) : '',
+    })
+    i = j
+  }
+  return out
+}
+
+// 流式阶段每来一步都会重渲，按「数组引用 + 长度」缓存分组结果。
+const groupCache = new WeakMap<object, { len: number; out: StepGroup[] }>()
+
+export function groupSteps(steps: AgentStep[] | undefined): StepGroup[] {
+  if (!steps?.length) return []
+  const hit = groupCache.get(steps)
+  // 追加只会 push，长度没变就说明分组没变
+  if (hit && hit.len === steps.length) return hit.out
+  const out = buildGroups(steps)
+  groupCache.set(steps, { len: steps.length, out })
+  return out
 }

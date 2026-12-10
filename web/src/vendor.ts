@@ -29,7 +29,15 @@ export const VENDORS: Vendor[] = [
     from: '#10a37f',
     to: '#0b7a5e',
     ink: '#ffffff',
-    patterns: [/^gpt[-_.]?/i, /^o[134]([-_.]|$)/i, /chatgpt/i, /dall[-_]?e/i, /whisper/i, /^text-embedding/i, /^sora/i],
+    patterns: [
+      /^gpt[-_.]?/i,
+      /^o[134]([-_.]|$)/i,
+      /chatgpt/i,
+      /dall[-_]?e/i,
+      /whisper/i,
+      /^text-embedding/i,
+      /^sora/i,
+    ],
   },
   {
     key: 'anthropic',
@@ -280,7 +288,10 @@ export function normalizeModelId(raw: string): string {
   //（各家写 "Qwen2.5" / "Gpt4o" 的习惯不一致，这一步专门抹平）。
   s = s.replace(/([a-z])(\d)/g, '$1-$2')
   // 分隔符统一，去掉多余空格
-  return s.replace(/[_\s]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '')
+  return s
+    .replace(/[_\s]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
 }
 
 /** 对外模型名用的「干净写法」：去掉 org/ 前缀，保留原大小写。 */

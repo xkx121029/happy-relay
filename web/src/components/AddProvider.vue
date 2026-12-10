@@ -9,6 +9,7 @@
 // ============================================================================
 import { computed, ref, watch } from 'vue'
 import PresetLogo from './PresetLogo.vue'
+import Select from './Select.vue'
 import { api, type Provider, type ProviderPreset } from '../api'
 import { probeToCatalog } from '../accountShared'
 import { providers, state, toast } from '../store'
@@ -443,10 +444,10 @@ watch(
             <template v-if="!preset">
               <div class="field">
                 <label>协议类型</label>
-                <select v-model="form.kind" class="select">
+                <Select v-model="form.kind" aria-label="协议类型">
                   <option value="openai">OpenAI 兼容（绝大多数平台）</option>
                   <option value="anthropic">Anthropic 协议（Claude Messages）</option>
-                </select>
+                </Select>
               </div>
             </template>
 

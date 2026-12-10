@@ -19,16 +19,16 @@
         <div class="auth-fields">
           <div class="field">
             <label>站点</label>
-            <select v-model="authForm.realm">
+            <Select v-model="authForm.realm" aria-label="站点">
               <option value="cn">TRAE 国内版（trae.cn）</option>
-            </select>
+            </Select>
           </div>
           <div class="field">
             <label>版本</label>
-            <select v-model.number="authForm.req_source">
+            <Select v-model="authForm.req_source" aria-label="版本">
               <option :value="1">普通版</option>
               <option :value="2">SOLO 版</option>
-            </select>
+            </Select>
           </div>
           <div class="field grow">
             <label>备注（可选）</label>
@@ -116,10 +116,10 @@
         </div>
         <div class="field">
           <label>版本</label>
-          <select v-model.number="form.req_source">
+          <Select v-model="form.req_source" aria-label="版本">
             <option :value="1">普通版（Trae CN / Trae）</option>
             <option :value="2">SOLO 版</option>
-          </select>
+          </Select>
         </div>
         <div class="field">
           <label>备注</label>
@@ -289,6 +289,7 @@
 // 地址栏里那串带着凭证的链接粘回来。服务端拿到后立刻用现场生成的
 // 设备密钥做一次绑定换发，之后每 13 天自动续期。
 import { computed, onMounted, ref } from 'vue'
+import Select from '../components/Select.vue'
 import { api, type TraeAccount, type TraeProduct, type WbActivity } from '../api'
 import QRCode from 'qrcode'
 import { confirmDialog, toast } from '../store'

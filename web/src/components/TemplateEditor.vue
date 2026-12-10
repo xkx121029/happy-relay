@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
+import Select from './Select.vue'
 import type { TemplateSpec } from '../api'
 import { prettyJSON } from '../utils'
 
@@ -64,10 +65,10 @@ const placeholders = '{{prompt}} {{upstream_model}} {{model}} {{image_url}} {{si
     <div class="grid cols-2" style="gap: 0 18px">
       <div class="field">
         <label>请求方法</label>
-        <select v-model="props.spec.method" class="select">
+        <Select v-model="props.spec.method" aria-label="请求方法">
           <option value="POST">POST</option>
           <option value="GET">GET</option>
-        </select>
+        </Select>
       </div>
       <div class="field">
         <label>路径</label>

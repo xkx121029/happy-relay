@@ -3,8 +3,9 @@ import { computed, nextTick, onMounted, onUpdated, ref } from 'vue'
 import { api } from '../api'
 import { renderMarkdown } from '../utils'
 import type { AgentMsg } from '../agent/types'
-import { stepName, summaryShort, toolView } from '../agent/toolView'
+import { stripAgentMarkup } from '../agent/markup'
 import { clearChatStorage, restoreChat, saveChat, type SaveResult } from '../agent/storage'
+import AgentTrace from './AgentTrace.vue'
 
 // ---------- 站内 Agent 聊天核心 ----------
 // 主模型以与用户相同的管理权限跑工具循环：查配置、建模型、改设置、删秘钥……
@@ -53,15 +54,8 @@ function submitChoice(i: number, opt?: string) {
   runTurn(m.ask.multi && !opt ? '我选择的模型：' + sel.join('、') : '我选择：' + sel[0])
 }
 
-// 工具步骤展开态：key = `${消息下标}-${步骤下标}`
-const stepExp = ref<Record<string, boolean>>({})
-function stepExpanded(key: string): boolean {
-  return !!stepExp.value[key]
-}
-function toggleStep(mi: number, si: number) {
-  const k = mi + '-' + si
-  stepExp.value[k] = !stepExp.value[k]
-}
+// 工具步骤的折叠 / 展开态由 AgentTrace 组件自己维护（按原始步骤下标做 key），
+// 清空会话时组件销毁即复位，这里不再需要一份全局展开表。
 
 // 会话持久化的分级降级逻辑在 ../agent/storage.ts：
 // 先保内容、再保详情、最后保最近几条；写不进去会如实回报，不再静默吞掉。
@@ -76,7 +70,6 @@ function clearChat() {
   msgs.value = []
   askInputs.value = {}
   askSel.value = {}
-  stepExp.value = {}
   saveState.value = 'ok'
   clearChatStorage()
 }
@@ -86,6 +79,11 @@ onMounted(() => {
 })
 
 // ---------- 轻量 markdown：与调试台共用 utils.renderMarkdown（转义在前，防 XSS） ----------
+// 渲染前兜一层：上游模型偶尔输出原生函数调用标记（<||DSML|| …>），
+// 后端会翻译或剥壳，这里保证即便有漏网（旧会话/异常回复）也不把标签显示出来。
+function renderReply(src: string): string {
+  return renderMarkdown(stripAgentMarkup(src))
+}
 // 给回复里的代码块注入「复制」按钮（v-html 内容无法直接绑事件，故 DOM 后处理）。
 function decorateCodeBlocks() {
   const root = rootEl.value
@@ -302,45 +300,8 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
         <div class="ai-msg" :class="m.role">
           <span class="ai-avatar" :class="m.role">{{ m.role === 'user' ? '你' : '✦' }}</span>
           <div class="ai-bubble" :class="m.role">
-            <!-- 工具执行轨迹：时间线 -->
-            <template v-if="m.steps?.length">
-              <div class="ai-trace">
-                <div
-                  v-for="(s, j) in m.steps"
-                  :key="j"
-                  class="ai-step"
-                  :class="{ fail: !s.ok, live: isLive(i) && j === (m.steps?.length ?? 0) - 1 }"
-                >
-                  <span class="ai-step-dot">
-                    {{ s.ok ? '✓' : '✕' }}
-                  </span>
-                  <div class="ai-step-body">
-                    <div class="ai-step-row">
-                      <span class="ai-step-name">{{ stepName(s) }}</span>
-                      <button v-if="s.detail" class="ai-step-toggle" type="button" @click="toggleStep(i, j)">
-                        {{ stepExpanded(i + '-' + j) ? '收起' : '详情' }}
-                      </button>
-                    </div>
-                    <span class="ai-step-txt">{{ s.error || summaryShort(s) }}</span>
-                    <!-- 工具结果富 UI：列表/设置类渲染成卡片 -->
-                    <div v-if="toolView(s)" class="toolcard">
-                      <table>
-                        <thead>
-                          <tr><th v-for="col in toolView(s)!.cols" :key="col">{{ col }}</th></tr>
-                        </thead>
-                        <tbody>
-                          <tr v-for="(r, ri) in toolView(s)!.rows" :key="ri">
-                            <td v-for="(cell, ci) in r" :key="ci" :class="cell.cls">{{ cell.t }}</td>
-                          </tr>
-                        </tbody>
-                      </table>
-                      <div v-if="toolView(s)!.more > 0" class="toolcard-more">还有 {{ toolView(s)!.more }} 条未展开，点「详情」看全部</div>
-                    </div>
-                    <pre v-if="s.detail && stepExpanded(i + '-' + j)" class="ai-step-detail">{{ s.detail }}</pre>
-                  </div>
-                </div>
-              </div>
-            </template>
+            <!-- 工具执行轨迹：连续同类步骤自动折叠（见 AgentTrace） -->
+            <AgentTrace v-if="m.steps?.length" :steps="m.steps" :live="isLive(i)" />
             <div v-if="!m.content && !m.steps?.length" class="ai-thinking">
               <span class="typing"><i /><i /><i /></span>
               <span class="ai-busy-txt">思考 / 执行中…</span>
@@ -349,7 +310,7 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
               <span class="typing"><i /><i /><i /></span>
               <span class="ai-busy-txt">{{ liveStatus(m) }}</span>
             </div>
-            <div class="md" v-html="renderMarkdown(m.content)" v-else />
+            <div class="md" v-html="renderReply(m.content)" v-else />
             <div class="ac-foot" v-if="m.latencyMS != null || m.systemModel">
               <span class="ac-model" v-if="m.systemModel">{{ m.systemModel }}</span>
               <span class="ac-lat" v-if="m.latencyMS != null">{{ m.latencyMS }} ms</span>
@@ -609,160 +570,7 @@ defineExpose({ clearChat, ask: (t: string) => runTurn(t) })
   color: #fff;
 }
 
-/* ---------- 工具轨迹：时间线 ---------- */
-.ai-trace {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-bottom: 2px;
-  margin-bottom: 10px;
-}
-.ai-trace::before {
-  content: '';
-  position: absolute;
-  left: 8px;
-  top: 12px;
-  bottom: 10px;
-  width: 1px;
-  background: var(--border);
-}
-.ai-step {
-  position: relative;
-  display: flex;
-  gap: 10px;
-  align-items: flex-start;
-}
-.ai-step-dot {
-  width: 17px;
-  height: 17px;
-  flex: none;
-  margin-top: 2px;
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
-  font-size: 11px;
-  z-index: 1;
-  background: var(--bg-elev);
-  border: 1px solid var(--ok);
-  color: var(--ok);
-}
-.ai-step.fail .ai-step-dot {
-  border-color: var(--danger);
-  color: var(--danger);
-}
-.ai-step.live .ai-step-dot {
-  border-color: var(--accent);
-  color: var(--accent);
-  animation: ac-pulse 1.1s ease-out infinite;
-}
-@keyframes ac-pulse {
-  0% {
-    box-shadow: 0 0 0 0 var(--accent-dim);
-  }
-  100% {
-    box-shadow: 0 0 0 6px transparent;
-  }
-}
-.ai-step-body {
-  flex: 1;
-  min-width: 0;
-}
-.ai-step-row {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-}
-.ai-step-name {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text);
-}
-.ai-step.fail .ai-step-name {
-  color: var(--danger);
-}
-.ai-step-toggle {
-  border: none;
-  background: none;
-  font-size: 11px;
-  color: var(--accent-text);
-  cursor: pointer;
-  padding: 0;
-}
-.ai-step-txt {
-  display: block;
-  font-size: 13px;
-  color: var(--text-mute);
-  margin-top: 1px;
-  word-break: break-all;
-}
-.ai-step-detail {
-  margin: 6px 0 0;
-  padding: 8px 10px;
-  max-height: 260px;
-  overflow: auto;
-  font-family: var(--mono);
-  font-size: 11px;
-  line-height: 1.6;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  white-space: pre-wrap;
-  word-break: break-all;
-}
-
-/* 工具结果富卡 */
-.toolcard {
-  margin-top: 6px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  overflow: hidden;
-  background: var(--bg);
-}
-.toolcard table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 11px;
-}
-.toolcard th {
-  text-align: left;
-  padding: 6px 10px;
-  font-weight: 400;
-  color: var(--text-mute);
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-hover);
-}
-.toolcard td {
-  padding: 5px 10px;
-  border-bottom: 1px solid var(--border);
-  color: var(--text-dim);
-  max-width: 220px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.toolcard tr:last-child td {
-  border-bottom: none;
-}
-.toolcard td.name {
-  color: var(--text);
-  font-family: var(--mono);
-  font-size: 11px;
-}
-.toolcard td.ok {
-  color: var(--ok);
-}
-.toolcard td.off {
-  color: var(--text-mute);
-}
-.toolcard td.cap {
-  color: var(--accent-text);
-}
-.toolcard-more {
-  padding: 5px 10px;
-  font-size: 11px;
-  color: var(--text-mute);
-}
+/* 工具轨迹（时间线 / 步骤折叠 / 富卡片）的样式已随组件迁到 AgentTrace.vue 与 AgentToolCard.vue */
 
 /* 思考中 */
 .ai-thinking {
