@@ -22,6 +22,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"strconv"
 	"strings"
 
 	"happy-relay/internal/relay"
@@ -31,11 +33,74 @@ import (
 // 上游有时回整页 HTML（网关错误页），不截断会把客户端日志刷爆。
 const upstreamBodyLimit = 400
 
+// upstreamClientStatus 决定这次上游失败该用哪个 HTTP 状态码回给客户端。
+//
+// 关键取舍：上游的 401/403 往往是「我们这条渠道的密钥坏了」，不是客户端
+// 的 sk- 有问题。原样透传会让客户端误以为自己的密钥失效、去重置配置；
+// 所以 4xx 里只有「请求本身不合法」（400/422）和限流/超限（429/413）值得透传，
+// 其余一律按 502「上游异常」上报。
+func upstreamClientStatus(err error) int {
+	return relay.ClientStatusFor(err)
+}
+
+// setRetryAfter 在上游给了 Retry-After 时把它透传给客户端，
+// 让客户端按上游真实节奏退避，而不是自己瞎猜一个间隔反复重试。
+func setRetryAfter(w http.ResponseWriter, err error) {
+	if d := relay.RetryAfterOf(err); d > 0 {
+		secs := int(d.Seconds())
+		if secs < 1 {
+			secs = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+	}
+}
+
 // upstreamErrFields 把一次上游失败翻译成「人话 + 结构化细节」。
 // 返回的 map 直接作为 writeErr / codec.Error 的 extra 使用，nil 表示没有额外信息。
 func upstreamErrFields(err error) (string, map[string]any) {
 	if err == nil {
 		return "上游返回错误", nil
+	}
+	// 多渠道全失败的聚合错误：message 用「#渠道号:错误码」汇总（一眼看出哪几个
+	// 渠道在拖后腿），extra 里带每个渠道的结构化明细。request_id 由 writeErr
+	// 统一回填到 error.request_id，流式分支另行拼进 message，这里不重复。
+	if fe, ok := relay.AsFailover(err); ok {
+		msg := relay.FailoverSummary(fe.Attempts)
+		extra := map[string]any{
+			"attempts": fe.Attempts,
+			"codes":    relay.FailoverCodes(fe.Attempts),
+		}
+		// 最后一条上游错误的细节（status/上游业务码/上游 request_id/body）照旧带，
+		// 方便拿它去和中转站日志对账。
+		var ue *relay.UpstreamError
+		if errors.As(fe.Last, &ue) {
+			detail := map[string]any{}
+			if ue.StatusCode > 0 {
+				detail["status"] = ue.StatusCode
+			}
+			raw := strings.TrimSpace(ue.Body)
+			if raw == "" && strings.HasPrefix(strings.TrimSpace(ue.Message), "{") {
+				raw = strings.TrimSpace(ue.Message)
+			}
+			if raw != "" {
+				detail["body"] = truncateRunes(raw, upstreamBodyLimit)
+				if code, _, reqID, ok := parseUpstreamBody(raw); ok {
+					if code != nil {
+						detail["code"] = code
+					}
+					if reqID != "" {
+						detail["request_id"] = reqID
+					}
+				}
+			}
+			if hint := upstreamHint(ue.StatusCode); hint != "" {
+				detail["hint"] = hint
+			}
+			if len(detail) > 0 {
+				extra["upstream"] = detail
+			}
+		}
+		return msg, extra
 	}
 	var ue *relay.UpstreamError
 	if !errors.As(err, &ue) {

@@ -35,6 +35,9 @@ type Server struct {
 	mlimiter *modelLimiter
 	// ag 是告警去抖闸门：按 scope（模型名）统计近期失败次数，达到阈值才推送。
 	ag *alertGate
+	// fault 是 Agent 驱动的故障自愈调度器：接收 relay 层的异常通知，
+	// 在后台调用 Agent 诊断/停用/监控/恢复渠道。见 agent_fault.go。
+	fault *agentFaultScheduler
 	// opts 缓存当前生效的运行参数，保存设置后热更新，读取无锁。
 	opts atomic.Pointer[Options]
 	// us 缓存渠道可用性集合（带 TTL），供模型列表过滤与引擎选路共用。
@@ -85,6 +88,15 @@ func New(cfg *config.Config, st *store.Store, eng *relay.Engine, static fs.FS) *
 		accountLogin: relay.NewAccountLoginStore(),
 		browserLogin: NewBrowserLoginStore(),
 	}
+	// Agent 故障自愈调度器：接收 relay 的异常通知，后台驱动 Agent 处理。
+	s.fault = newAgentFaultScheduler(s)
+	// relay 侧遇到「非标准错误」（HTTP 200 + SSE error 帧等）时通知自愈调度器。
+	// 开关在此判断：关闭时事件根本不投递，零额外开销、零 Agent 调用。
+	eng.SetAnomalyHook(func(ev relay.AnomalyEvent) {
+		if s.options().AgentFaultHeal {
+			s.fault.enqueue(ev)
+		}
+	})
 	// 引擎选路时跳过「不可能调通」的渠道：没配密钥、连通巡检也没通过过的
 	// 内置渠道。这让 Chat/auto 的故障转移不再把尝试浪费在注定 401 的渠道上。
 	eng.UsableFilter = func(p store.Provider) bool {
@@ -94,6 +106,17 @@ func New(cfg *config.Config, st *store.Store, eng *relay.Engine, static fs.FS) *
 		}
 		return set[p.ID]
 	}
+	// 渠道被自动禁用（凭据失效/额度耗尽）时推一条告警：
+	// 这种故障不会自己好，沉默地摘掉渠道等于让用户「莫名其妙少了一个上游」。
+	eng.SetAutoDisableHook(func(p store.Provider, kind, reason string) {
+		title := "渠道已自动禁用"
+		if kind == "quota" {
+			title = "渠道额度耗尽，已自动禁用"
+		} else if kind == "auth" {
+			title = "渠道凭据失效，已自动禁用"
+		}
+		s.notifyAlert("autodisable:"+p.Name, title, fmt.Sprintf("渠道：%s\n原因：%s\n巡检探通或面板「恢复」后会自动重新入池。", p.Name, reason))
+	})
 	s.reloadOptions()
 	// 代理池单代理账号上限：RELAY_WB_PROXY_MAX_ACCOUNTS，0 或不设 = 不限（兼容旧行为）。
 	if v := strings.TrimSpace(os.Getenv("RELAY_WB_PROXY_MAX_ACCOUNTS")); v != "" {
@@ -190,6 +213,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/providers/test", s.handleProviderTest)
 	mux.HandleFunc("GET /api/providers/health", s.handleProviderHealth)
 	mux.HandleFunc("GET /api/models/blocked", s.handleModelsBlocked)
+	mux.HandleFunc("GET /api/keys/blocked", s.handleKeysBlocked)
 	mux.HandleFunc("POST /api/providers/reset", s.handleProviderResetAll)
 	mux.HandleFunc("POST /api/providers/{id}/reset", s.handleProviderReset)
 	// WorkBuddy 官方网页 CLI 授权与模型导入。
@@ -241,8 +265,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/providers/{id}/account/refresh", s.handleAccountRefresh)
 	mux.HandleFunc("POST /api/providers/{id}/account/logout", s.handleAccountLogout)
 	mux.HandleFunc("POST /api/providers/{id}/account/checkin", s.handleAccountCheckin)
+	// 签到中心：三套签到（WorkBuddy / TRAE / 账号渠道）的统一视图与自动开关。
+	// 手动签仍走上面各家的单签端点，这里只读聚合 + 改开关。
+	mux.HandleFunc("GET /api/checkin/overview", s.handleCheckinOverview)
+	mux.HandleFunc("POST /api/checkin/auto", s.handleCheckinAuto)
 	mux.HandleFunc("POST /api/providers/{id}/account/login/start", s.handleAccountLoginStart)
 	mux.HandleFunc("POST /api/providers/{id}/account/login/poll", s.handleAccountLoginPoll)
+	mux.HandleFunc("POST /api/providers/{id}/account/login/code", s.handleAccountLoginCode)
 	mux.HandleFunc("GET /api/account/oauth/callback", s.handleAccountOAuthCallback)
 	// 网页内授权：代理官方登录页（WebView 抓 Cookie 的 5 家用），同源 iframe 内嵌。
 	mux.HandleFunc("POST /api/providers/{id}/account/browser/start", s.handleAccountBrowserStart)
@@ -285,6 +314,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/models/benchmark", s.handleModelBenchmark)
 	mux.HandleFunc("POST /api/models/test-upstream", s.handleModelTestUpstream)
 	mux.HandleFunc("PUT /api/models/{id}", s.handleModelSave)
+	mux.HandleFunc("GET /api/models/{id}/route", s.handleModelRoute)
 	mux.HandleFunc("DELETE /api/models/{id}", s.handleModelDelete)
 	mux.HandleFunc("POST /api/models/batch", func(w http.ResponseWriter, r *http.Request) { handleModelsBatch(s, w, r) })
 
@@ -571,9 +601,19 @@ func writeErr(w http.ResponseWriter, status int, kind, msg string, extra ...map[
 
 // writeUpstreamErr 是「上游失败」的统一出口：把上游那套错误形状加工成人话 +
 // 结构化细节，再按统一信封写回。业务代码只需要传 err。
+//
+// 状态码按错误性质映射（见 upstreamClientStatus）：请求不合法透传 400/422、
+// 限流透传 429 并附 Retry-After，上游鉴权/服务故障一律 502。
 func writeUpstreamErr(w http.ResponseWriter, err error) {
 	msg, extra := upstreamErrFields(err)
-	writeErr(w, http.StatusBadGateway, "upstream_error", msg, extra)
+	status := upstreamClientStatus(err)
+	setRetryAfter(w, err)
+	kind := "upstream_error"
+	if status == http.StatusBadRequest || status == http.StatusUnprocessableEntity ||
+		status == http.StatusRequestEntityTooLarge {
+		kind = "invalid_request_error"
+	}
+	writeErr(w, status, kind, msg, extra)
 }
 
 func writeStoreErr(w http.ResponseWriter, err error) {

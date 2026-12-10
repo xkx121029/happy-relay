@@ -611,6 +611,34 @@ func (s *Server) agentExec(action string, params map[string]any) agentStep {
 			step.Summary = fmt.Sprintf("已复位渠道 #%d 熔断状态", id)
 		}
 
+	case "toggle_provider":
+		// 只改 enabled 的安全启停工具：从库里读回完整渠道对象，仅翻转一个字段再存。
+		// 故障自愈场景专用——绝不能让模型用 save_provider 传半截参数覆盖掉 api_keys
+		// 等真实配置（历史上出过脱敏占位串覆写真实秘钥的事故）。
+		id := paramsInt(params, "id")
+		enabled, ok := params["enabled"].(bool)
+		if id <= 0 || !ok {
+			return fail("参数不合法：需要 id（渠道号）与 enabled（true/false 布尔值）")
+		}
+		p, err := s.st.GetProvider(id)
+		if err != nil {
+			return fail("渠道不存在：#%d", id)
+		}
+		if p.Enabled == enabled {
+			step.Summary = fmt.Sprintf("渠道 #%d「%s」本来已是 %v，无需改动", id, p.Name, enabled)
+			break
+		}
+		p.Enabled = enabled
+		saved, err := s.st.SaveProvider(p)
+		if err != nil {
+			return fail("保存渠道失败：%v", err)
+		}
+		verb := "停用"
+		if enabled {
+			verb = "启用"
+		}
+		step.Summary = fmt.Sprintf("已%s渠道 #%d「%s」（其余配置原样保留）", verb, saved.ID, saved.Name)
+
 	case "list_health":
 		id := paramsInt(params, "provider_id")
 		limit := paramsLimit(params, 30)

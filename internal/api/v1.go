@@ -347,7 +347,7 @@ func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKe
 		m, ps, err = s.eng.ResolveAll(in.Model)
 	}
 	if err != nil {
-		codec.Error(w, http.StatusNotFound, "invalid_request_error", "模型不可用："+err.Error())
+		codec.Error(w, modelUnavailableStatus(err), "invalid_request_error", "模型不可用："+err.Error())
 		return
 	}
 	// provider_id / upstream_name 是面板调试台的专用字段：
@@ -382,7 +382,8 @@ func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKe
 	in = planned
 
 	// 按对外模型限速（RPM/TPM），超限直接拒绝。
-	if !s.checkModelLimit(w, m) {
+	// 传估算输入量：TPM 不传就只能等调用结束后累加，等于永远慢半拍。
+	if !s.checkModelLimit(w, m, relay.EstimateChatTokens(in)) {
 		return
 	}
 
@@ -541,13 +542,21 @@ func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKe
 	if err != nil {
 		s.notifyAlert(usedModel, "对话请求失败", fmt.Sprintf("模型：%s\n渠道：%s\n错误：%s",
 			usedModel, safeName(usedProvider, firstProvider(ps)), err.Error()))
+		errMsg, errExtra := upstreamErrFields(err)
+		// 按错误性质回写状态码：请求不合法（400/422）与限流（429）透传，
+		// 上游鉴权/服务故障统一按 502，避免客户端误判自己的密钥失效。
+		status := upstreamClientStatus(err)
+		setRetryAfter(w, err)
+		kind := "upstream_error"
+		if status == http.StatusBadRequest || status == http.StatusUnprocessableEntity {
+			kind = "invalid_request_error"
+		}
 		s.logUsage(store.UsageLog{
 			Capability: store.CapChat, Model: usedModel, ProviderName: safeName(usedProvider, firstProvider(ps)),
-			APIKeyName: key.Name, Status: 502, LatencyMS: latency, Error: err.Error(),
+			APIKeyName: key.Name, Status: status, LatencyMS: latency, Error: err.Error(),
 			RequestBody: requestBody,
 		})
-		errMsg, errExtra := upstreamErrFields(err)
-		codec.Error(w, http.StatusBadGateway, "upstream_error", errMsg, errExtra)
+		codec.Error(w, status, kind, errMsg, errExtra)
 		return
 	}
 	// 长输出保障：思考过程把 max_tokens 吃光、正文空手而归时，降一档思考重试一次。
@@ -608,7 +617,7 @@ func (s *Server) runChat(w http.ResponseWriter, r *http.Request, key store.APIKe
 	if in.Model != relay.AutoModelName && s.options().CacheTTL > 0 {
 		s.cache.set(cacheK, body, "application/json; charset=utf-8", s.options().CacheTTL)
 	}
-	cost := computeCost(m, out.Usage.PromptTokens, out.Usage.CompletionTokens, 0)
+	cost := computeCost(m, out.Usage, 0)
 	s.mlimiter.record(m.ID, out.Usage.TotalTokens)
 	s.logUsage(store.UsageLog{
 		Capability: store.CapChat, Model: usedModel, ProviderName: safeName(usedProvider, firstProvider(ps)),
@@ -703,7 +712,7 @@ func (s *Server) runSpeech(w http.ResponseWriter, r *http.Request, key store.API
 	}
 	m, ps, err := s.eng.ResolveAll(model)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "invalid_request_error", "模型不可用："+err.Error())
+		writeErr(w, modelUnavailableStatus(err), "invalid_request_error", "模型不可用："+err.Error())
 		return
 	}
 	if withMeta && (pinProvider > 0 || pinName != "") {
@@ -790,7 +799,7 @@ func (s *Server) runTranscription(w http.ResponseWriter, r *http.Request, key st
 	}
 	m, ps, err := s.eng.ResolveAll(in.Model)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "invalid_request_error", "模型不可用："+err.Error())
+		writeErr(w, modelUnavailableStatus(err), "invalid_request_error", "模型不可用："+err.Error())
 		return
 	}
 	// 调试台专用字段先摘掉，避免被当作表单参数转发给上游。
@@ -842,10 +851,10 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request, key st
 	}
 	m, ps, err := s.eng.ResolveAll(model)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "invalid_request_error", "模型不可用："+err.Error())
+		writeErr(w, modelUnavailableStatus(err), "invalid_request_error", "模型不可用："+err.Error())
 		return
 	}
-	if !s.checkModelLimit(w, m) {
+	if !s.checkModelLimit(w, m, estimateStringsTokens(inputs)) {
 		return
 	}
 	start := time.Now()
@@ -922,10 +931,10 @@ func (s *Server) runImage(w http.ResponseWriter, r *http.Request, key store.APIK
 	}
 	m, ps, err := s.eng.ResolveAll(model)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "invalid_request_error", "模型不可用："+err.Error())
+		writeErr(w, modelUnavailableStatus(err), "invalid_request_error", "模型不可用："+err.Error())
 		return
 	}
-	if !s.checkModelLimit(w, m) {
+	if !s.checkModelLimit(w, m, relay.EstimateTokens(in.Prompt)) {
 		return
 	}
 	// 调试台专用字段：无论是否生效都要摘掉，避免透传给上游。
@@ -992,7 +1001,7 @@ func (s *Server) runImage(w http.ResponseWriter, r *http.Request, key store.APIK
 	if out.Usage != nil {
 		imgTokens = out.Usage.TotalTokens
 	}
-	cost := computeCost(m, 0, 0, len(out.Items))
+	cost := computeCost(m, relay.Usage{}, len(out.Items))
 	s.mlimiter.record(m.ID, imgTokens)
 	s.logUsage(store.UsageLog{
 		Capability: store.CapImage, Model: m.Name, ProviderName: safeName(usedProvider, firstProvider(ps)),
@@ -1058,7 +1067,7 @@ func (s *Server) runVideoCreate(w http.ResponseWriter, r *http.Request, key stor
 	}
 	m, ps, err := s.eng.ResolveAll(model)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "invalid_request_error", "模型不可用："+err.Error())
+		writeErr(w, modelUnavailableStatus(err), "invalid_request_error", "模型不可用："+err.Error())
 		return
 	}
 	// 调试台专用字段：无论是否生效都要摘掉，避免透传给上游。
@@ -1415,14 +1424,33 @@ func usageMap(u relay.Usage) map[string]any {
 
 // computeCost 按模型单价估算本次调用成本（元/美元自定）。
 // 文本按输入/输出 token 各算；图片按张数算（有单价时）。
-func computeCost(m store.Model, promptTokens, completionTokens, images int) float64 {
+// computeCost 按模型单价结算一次调用的成本。
+//
+// 缓存 token 单独计价：命中缓存的输入通常只有正常价的 10%，全按 PriceIn 算会虚高。
+// 未配置缓存单价（0）时完全退化为旧算法，历史口径不变。
+// OpenAI 的 prompt_tokens 含缓存命中，先减出来再分别计价；Anthropic 的 input_tokens
+// 不含缓存读，直接按原值计价——两者口径差异由 Usage.CacheInPrompt 标注。
+func computeCost(m store.Model, u relay.Usage, images int) float64 {
 	c := m.Config
 	var cost float64
-	if promptTokens > 0 && c.PriceIn > 0 {
-		cost += float64(promptTokens) / 1000.0 * c.PriceIn
+	prompt := u.PromptTokens
+	if c.PriceCacheRead > 0 && u.CacheInPrompt && u.CacheReadTokens > 0 {
+		prompt -= u.CacheReadTokens
+		if prompt < 0 {
+			prompt = 0
+		}
 	}
-	if completionTokens > 0 && c.PriceOut > 0 {
-		cost += float64(completionTokens) / 1000.0 * c.PriceOut
+	if prompt > 0 && c.PriceIn > 0 {
+		cost += float64(prompt) / 1000.0 * c.PriceIn
+	}
+	if u.CacheReadTokens > 0 && c.PriceCacheRead > 0 {
+		cost += float64(u.CacheReadTokens) / 1000.0 * c.PriceCacheRead
+	}
+	if u.CacheCreationTokens > 0 && c.PriceCacheWrite > 0 {
+		cost += float64(u.CacheCreationTokens) / 1000.0 * c.PriceCacheWrite
+	}
+	if u.CompletionTokens > 0 && c.PriceOut > 0 {
+		cost += float64(u.CompletionTokens) / 1000.0 * c.PriceOut
 	}
 	if images > 0 && c.PriceImage > 0 {
 		cost += float64(images) * c.PriceImage
@@ -1431,12 +1459,14 @@ func computeCost(m store.Model, promptTokens, completionTokens, images int) floa
 }
 
 // checkModelLimit 校验对外模型的 RPM/TPM 限速；超限时直接写 429 并返回 false。
-func (s *Server) checkModelLimit(w http.ResponseWriter, m store.Model) bool {
+// estTokens 是本次请求的预估输入 token：TPM 只有拿到它才能在调用前拦住，
+// 传 0 等于把 TPM 降级成「只按已完成的调用记账」，超限时早就发出去了。
+func (s *Server) checkModelLimit(w http.ResponseWriter, m store.Model, estTokens int) bool {
 	rpm, tpm := m.Config.RPM, m.Config.TPM
 	if rpm <= 0 && tpm <= 0 {
 		return true
 	}
-	if !s.mlimiter.allow(m.ID, rpm, tpm, 0) {
+	if !s.mlimiter.allow(m.ID, rpm, tpm, estTokens) {
 		writeErr(w, http.StatusTooManyRequests, "rate_limit_error", "该模型每分钟请求/Token 已达上限")
 		return false
 	}
@@ -1589,4 +1619,24 @@ func shortID() string {
 		out[i*2+1] = hexdigits[b&0x0f]
 	}
 	return string(out)
+}
+
+// estimateStringsTokens 估算一组文本（embeddings 的 input 数组）的 token 总量。
+func estimateStringsTokens(items []string) int {
+	total := 0
+	for _, s := range items {
+		total += relay.EstimateTokens(s)
+	}
+	return total
+}
+
+// modelUnavailableStatus 区分「模型不存在」与「模型存在但渠道全挂」。
+//
+// 前者是配置问题，404 让客户端去建模；后者是临时的（熔断/自动禁用/巡检恢复中），
+// 回 503 才是准确信号——客户端会退避重试，而不是把模型名改来改去。
+func modelUnavailableStatus(err error) int {
+	if errors.Is(err, store.ErrNotFound) {
+		return http.StatusNotFound
+	}
+	return http.StatusServiceUnavailable
 }

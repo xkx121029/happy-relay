@@ -28,23 +28,44 @@ func (*checkiner) Checkin(ctx context.Context, acc *channel.Account) (*channel.C
 	if err != nil {
 		return nil, err
 	}
-	var list struct {
-		Data struct {
-			List []struct {
-				TaskID string `json:"task_id"`
-				Type   string `json:"task_type"`
-				Status string `json:"status"`
-			} `json:"list"`
-		} `json:"data"`
+	// 上游 data 可能是数组，也可能是 {list:[...]} / {tasks:[...]}，三种形态都兼容。
+	type task struct {
+		TaskID string `json:"task_id"`
+		Type   string `json:"task_type"`
+		Status string `json:"status"`
 	}
-	if err := json.Unmarshal(data, &list); err != nil {
-		return nil, err
+	var root struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(data, &root); err != nil {
+		raw := string(data)
+		if len(raw) > 300 {
+			raw = raw[:300]
+		}
+		return nil, fmt.Errorf("任务列表响应解析失败：%w；原文=%s", err, raw)
+	}
+	var tasks []task
+	// 先试数组。
+	if err := json.Unmarshal(root.Data, &tasks); err != nil {
+		// 再试对象里的 list / tasks。
+		var obj struct {
+			List  []task `json:"list"`
+			Tasks []task `json:"tasks"`
+		}
+		if e2 := json.Unmarshal(root.Data, &obj); e2 != nil {
+			raw := string(root.Data)
+			if len(raw) > 300 {
+				raw = raw[:300]
+			}
+			return nil, fmt.Errorf("任务列表结构无法识别：%s", raw)
+		}
+		tasks = append(obj.List, obj.Tasks...)
 	}
 	var found *struct {
 		taskID string
 		status string
 	}
-	for _, t := range list.Data.List {
+	for _, t := range tasks {
 		if t.Type == "daily_signin" || t.TaskID == "daily_signin" {
 			found = &struct {
 				taskID string

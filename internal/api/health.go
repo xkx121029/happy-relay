@@ -177,6 +177,11 @@ func (s *Server) handleHealthResult(p store.Provider, res healthProbeResult) {
 				s.eng.ResetHealth(p.ID)
 				log.Printf("[health] 渠道「%s」已恢复，自动清除熔断（此前连续失败 %d 次）", p.Name, h.Fails)
 			}
+			// 自动禁用（凭据失效/额度耗尽）同理：探得通就说明已经修好，
+			// 立刻解除并让它重新参与路由，不用等人去面板点恢复。
+			if cleared, err := s.eng.ClearAutoDisabled(p.ID); err == nil && cleared {
+				log.Printf("[health] 渠道「%s」巡检通过，自动解除禁用并重新入池", p.Name)
+			}
 		}
 		return
 	}

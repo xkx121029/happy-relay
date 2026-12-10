@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"happy-relay/internal/config"
 	"happy-relay/internal/relay"
@@ -175,36 +176,36 @@ func TestSanitizeJSONControlChars(t *testing.T) {
 
 // TestReplyNudge 预告式回复与漏 ask 卡的纠偏判定。
 func TestReplyNudge(t *testing.T) {
-	if n := replyNudge(agentTurn{Reply: "已收到密钥，正在探测该上游服务的模型清单。"}, 0, false); n == "" {
+	if n := replyNudge(agentTurn{Reply: "已收到密钥，正在探测该上游服务的模型清单。"}, 0, false, true); n == "" {
 		t.Fatal("预告式回复应触发纠偏")
 	}
-	if n := replyNudge(agentTurn{Reply: "请勾选要接入的模型。"}, 0, false); n == "" {
+	if n := replyNudge(agentTurn{Reply: "请勾选要接入的模型。"}, 0, false, true); n == "" {
 		t.Fatal("要求选择但无 ask 应触发纠偏")
 	}
-	if n := replyNudge(agentTurn{Reply: "接入完成，共创建 2 个模型。", Ask: &agentAsk{Kind: "choice"}}, 3, true); n != "" {
+	if n := replyNudge(agentTurn{Reply: "接入完成，共创建 2 个模型。", Ask: &agentAsk{Kind: "choice"}}, 3, true, true); n != "" {
 		t.Fatal("正常完成回复不应纠偏")
 	}
-	if n := replyNudge(agentTurn{Reply: "请勾选要接入的模型。", Ask: &agentAsk{Kind: "choice", Options: []string{"a"}}}, 0, false); n != "" {
+	if n := replyNudge(agentTurn{Reply: "请勾选要接入的模型。", Ask: &agentAsk{Kind: "choice", Options: []string{"a"}}}, 0, false, true); n != "" {
 		t.Fatal("已带 ask 卡的选择请求不应纠偏")
 	}
 }
 
 // TestReplyNudgeDoneClaim 声称创建/接入完成但没调过写入工具应触发纠偏；动过手则放行。
 func TestReplyNudgeDoneClaim(t *testing.T) {
-	if n := replyNudge(agentTurn{Reply: "接入完成，渠道与模型都已创建。"}, 3, false); n == "" {
+	if n := replyNudge(agentTurn{Reply: "接入完成，渠道与模型都已创建。"}, 3, false, true); n == "" {
 		t.Fatal("声称完成但零写入工具应触发纠偏")
 	}
-	if n := replyNudge(agentTurn{Reply: "渠道「X」已创建。"}, 1, true); n != "" {
+	if n := replyNudge(agentTurn{Reply: "渠道「X」已创建。"}, 1, true, true); n != "" {
 		t.Fatal("已实际写入的完成汇报不应纠偏")
 	}
 }
 
 // TestReplyNudgeFailClaim 声称保存失败但零工具调用应触发纠偏；有工具轨迹则放行。
 func TestReplyNudgeFailClaim(t *testing.T) {
-	if n := replyNudge(agentTurn{Reply: "模型保存失败（GLM-4.7-Flash）：模型库中尚未包含。"}, 0, false); n == "" {
+	if n := replyNudge(agentTurn{Reply: "模型保存失败（GLM-4.7-Flash）：模型库中尚未包含。"}, 0, false, true); n == "" {
 		t.Fatal("零工具调用却声称失败应触发纠偏")
 	}
-	if n := replyNudge(agentTurn{Reply: "模型保存失败：名称重复。"}, 2, false); n != "" {
+	if n := replyNudge(agentTurn{Reply: "模型保存失败：名称重复。"}, 2, false, true); n != "" {
 		t.Fatal("已有工具轨迹的失败汇报不应纠偏")
 	}
 }
@@ -212,52 +213,84 @@ func TestReplyNudgeFailClaim(t *testing.T) {
 // TestRepairAsk 引导卡兜底：模型不给卡时按上下文补卡，给了错的选项时以探测清单为准。
 func TestRepairAsk(t *testing.T) {
 	s := &Server{}
+	// 接入流程中的历史：用户给过上游地址。
+	flow := []relay.ChatMessage{{Role: "user", Content: "帮我接入 https://api.example.com/v1"}}
+	// 无关的闲聊历史：只是提到过 API key，没有任何接入意图。
+	chat := []relay.ChatMessage{{Role: "user", Content: "API key 一般怎么配比较好？"}}
 
 	// 1. 索要秘钥但没给卡 → 补 secret 卡
-	if a := s.repairAsk(nil, "请把该服务的 API 秘钥粘贴给我", nil, false, false, false); a == nil || a.Kind != "secret" {
+	if a := s.repairAsk(nil, "请把该服务的 API 秘钥粘贴给我", nil, false, false, false, flow); a == nil || a.Kind != "secret" {
 		t.Fatalf("索要秘钥时应补 secret 卡，实际 %+v", a)
+	}
+	// 1b. 只是提到秘钥、且不在接入流程里 → 不补卡（这正是"总是弹秘钥框"的根因）
+	for _, r := range []string{
+		"这个服务需要 API key 才能调用，你可以在它后台生成。",
+		"我这边看不到你的 token，需要你自己在设置里配置。",
+		"密钥保存在 Meta 里，不会下发到前端。",
+	} {
+		if a := s.repairAsk(nil, r, nil, false, false, false, chat); a != nil {
+			t.Fatalf("闲聊提到秘钥不应补卡，reply=%q 实际 %+v", r, a)
+		}
+	}
+	// 1c. 否定语境即便在接入流程里也不该补卡
+	if a := s.repairAsk(nil, "这个渠道不需要秘钥，直接保存即可。", nil, false, false, false, flow); a != nil {
+		t.Fatalf("明确说不需要秘钥时不应补卡，实际 %+v", a)
 	}
 	// 2. 刚交完秘钥、探测有清单、模型让用户选却没给卡 → 补 multi choice 卡
 	models := []string{"gpt-4o", "gpt-4o-mini"}
-	if a := s.repairAsk(nil, "探测成功，请选择要接入的模型", models, true, true, false); a == nil || a.Kind != "choice" || !a.Multi || len(a.Options) != 2 {
+	if a := s.repairAsk(nil, "探测成功，请选择要接入的模型", models, true, true, false, flow); a == nil || a.Kind != "choice" || !a.Multi || len(a.Options) != 2 {
 		t.Fatalf("应补 multi choice 卡，实际 %+v", a)
 	}
 	// 3. 模型给了选项但与探测清单不符 → 以清单为准纠正
 	bad := &agentAsk{Kind: "choice", Options: []string{"凭空捏造的模型"}}
-	a := s.repairAsk(bad, "", models, true, true, false)
+	a := s.repairAsk(bad, "", models, true, true, false, flow)
 	if a == nil || len(a.Options) != 2 || a.Options[0] != "gpt-4o" {
 		t.Fatalf("选项应被探测清单纠正，实际 %+v", a)
 	}
 	// 4. 已有可用卡 → 原样保留，不干预
 	good := &agentAsk{Kind: "choice", Options: models}
-	if a := s.repairAsk(good, "", models, true, true, false); a != good {
+	if a := s.repairAsk(good, "", models, true, true, false, flow); a != good {
 		t.Fatal("已正确的卡不应被改动")
 	}
 	// 5. 无关回复 → 不补卡
-	if a := s.repairAsk(nil, "已全部完成", nil, false, true, false); a != nil {
+	if a := s.repairAsk(nil, "已全部完成", nil, false, true, false, flow); a != nil {
 		t.Fatalf("无关回复不应补卡，实际 %+v", a)
 	}
 	// 6. 退化回复（空/只有引号）且处于接入流程 → 补卡，别把用户卡死
-	if a := s.repairAsk(nil, `""`, nil, false, true, false); a == nil || a.Kind != "secret" {
+	if a := s.repairAsk(nil, `""`, nil, false, true, false, flow); a == nil || a.Kind != "secret" {
 		t.Fatalf("退化回复应补 secret 卡，实际 %+v", a)
 	}
-	if a := s.repairAsk(nil, "。", models, true, true, false); a == nil || a.Kind != "choice" {
+	if a := s.repairAsk(nil, "。", models, true, true, false, flow); a == nil || a.Kind != "choice" {
 		t.Fatalf("退化回复 + 已有清单应补 choice 卡，实际 %+v", a)
 	}
 	// 7. 非标准 kind 归一化：模型写 select/input 时也要能渲染
 	for _, raw := range []string{"select", "choice_list", "input", "多选"} {
 		q := &agentAsk{Kind: raw, Options: []string{"x"}}
-		if a := s.repairAsk(q, "", nil, false, false, false); a == nil || (a.Kind != "secret" && a.Kind != "choice") {
+		if a := s.repairAsk(q, "", nil, false, false, false, flow); a == nil || (a.Kind != "secret" && a.Kind != "choice") {
 			t.Fatalf("kind=%s 应被归一化，实际 %+v", raw, a)
 		}
 	}
-	// 8. 没有探测清单却给选择卡 → 一定是编造的，改成要秘钥
+	// 8. 没有探测清单却给「模型清单形状」的选项 → 一定是编造的，改成要秘钥
 	fake := &agentAsk{Kind: "choice", Multi: true, Options: []string{"deepseek-chat", "glm-4.7"}}
-	if a := s.repairAsk(fake, "请勾选模型", nil, false, false, false); a == nil || a.Kind != "secret" {
-		t.Fatalf("无探测清单的选项卡应改为秘钥卡，实际 %+v", a)
+	if a := s.repairAsk(fake, "请勾选模型", nil, false, false, false, flow); a == nil || a.Kind != "secret" {
+		t.Fatalf("无探测清单的模型选项卡应改为秘钥卡，实际 %+v", a)
+	}
+	// 8b. 业务性质的选择卡（选方案、要不要继续）必须原样保留：
+	// 早期版本会把它无条件改成秘钥卡，表现为「一直在要 API 密钥」。
+	biz := &agentAsk{Kind: "choice", Label: "怎么处理这些重复模型？", Options: []string{
+		"方案1：只做同模型聚合，不新建",
+		"方案2：每个上游各建一个，再聚合",
+	}}
+	if a := s.repairAsk(biz, "你想怎么处理？", nil, false, false, false, flow); a != biz {
+		t.Fatalf("业务选择卡不应被改成秘钥卡，实际 %+v", a)
+	}
+	// 8c. 同上的英文形态（A/B 选项）
+	bizEN := &agentAsk{Kind: "choice", Options: []string{"Option A: merge in place", "Option B: create new"}}
+	if a := s.repairAsk(bizEN, "which one?", nil, false, false, false, flow); a != bizEN {
+		t.Fatalf("英文业务选项不应被改动，实际 %+v", a)
 	}
 	// 9. 已经动过手且汇报完成 → 终局答复，不该再挂引导卡
-	if a := s.repairAsk(nil, "✅ 接入完成！", models, false, true, true); a != nil {
+	if a := s.repairAsk(nil, "✅ 接入完成！", models, false, true, true, flow); a != nil {
 		t.Fatalf("完成汇报后不应补卡，实际 %+v", a)
 	}
 }
@@ -482,20 +515,19 @@ func TestRedactParams(t *testing.T) {
 	}
 }
 
-// TestAgentRoundBudgets 工具轮与纠偏轮必须分开计：纠偏不能挤占工具额度。
+// TestAgentRoundBudgets 工具调用轮数不设上限，但要守住其余三道收敛条件。
 func TestAgentRoundBudgets(t *testing.T) {
-	if agentMaxToolRounds < 8 {
-		t.Fatalf("工具轮预算不应低于原来的一刀切上限 8，实际 %d", agentMaxToolRounds)
-	}
+	// 纠偏仍要限额：模型反复不守协议时不值得无限催促。
 	if agentMaxNudgeRounds < 2 {
 		t.Fatalf("纠偏轮至少留 2 次（协议 + 流程各一次），实际 %d", agentMaxNudgeRounds)
 	}
-	// 硬上限 = 工具 + 纠偏 + 冗余轮，保证不会出现「预算算错导致少跑一轮」
-	if agentMaxRoundsHard < agentMaxToolRounds+agentMaxNudgeRounds+1 {
-		t.Fatalf("硬上限 %d 不足以覆盖工具轮 %d + 纠偏轮 %d", agentMaxRoundsHard, agentMaxToolRounds, agentMaxNudgeRounds)
+	// 时间预算是最后的兜底，小到十分钟以内会频繁打断长任务。
+	if agentTotalBudget < 10*time.Minute {
+		t.Fatalf("总预算 %v 偏小，长任务会被中途打断", agentTotalBudget)
 	}
-	if agentTotalBudget <= 0 {
-		t.Fatalf("总预算必须为正")
+	// 无进展阈值：太小会误杀慢任务，太大会让卡死状态白烧很多轮。
+	if agentStuckRounds < 3 || agentStuckRounds > 10 {
+		t.Fatalf("无进展阈值 %d 不合理（合理区间 3~10）", agentStuckRounds)
 	}
 }
 
@@ -543,5 +575,133 @@ func TestAgentPromptCoversAllTools(t *testing.T) {
 	}
 	if !strings.Contains(prompt, "kind 只能是 secret 或 choice") {
 		t.Error("提示词里丢了 ask 卡 kind 的取值约束")
+	}
+}
+
+// TestExtractAgentTurnDSML 复现线上事故：主模型（DeepSeek V4）绕过纯 JSON 协议，
+// 改用上游原生的 DSML 函数调用标记，结果整段 <||DSML|| …> 被当作最终答复渲染给用户。
+// 必须翻译成等价指令继续执行，用户不应看到任何标签。
+func TestExtractAgentTurnDSML(t *testing.T) {
+	raw := "<||DSML|| tool_calls>\n" +
+		"<||DSML|| invoke name=\"think\" string=\"true\">要合并成多上游 failover 模型，必须先拿到每个模型的精确 inputs（provider_id + upstream_name），才能构造 save_model 参数\n" +
+		"<||DSML|| parameter name=\"action\" string=\"true\">list_models</||DSML|| parameter>\n" +
+		"<||DSML|| parameter name=\"params\" string=\"true\">{}</||DSML|| parameter>\n" +
+		"</||DSML|| invoke>\n" +
+		"</||DSML|| tool_calls>"
+	turn, text, ok := extractAgentTurn(raw)
+	if !ok {
+		t.Fatalf("DSML 标记应被解析成指令，raw=%s", raw)
+	}
+	if turn.Action != "list_models" {
+		t.Fatalf("action 应为 list_models，实际 %q（text=%s）", turn.Action, text)
+	}
+	if !strings.Contains(turn.Think, "failover") {
+		t.Fatalf("think 应被保留，实际 %q", turn.Think)
+	}
+	if strings.Contains(turn.Think, "list_models") || strings.Contains(turn.Think, "{}") {
+		t.Fatalf("think 不应混入 parameter 的值，实际 %q", turn.Think)
+	}
+	if !json.Valid([]byte(text)) {
+		t.Fatalf("回灌的 text 必须是合法 JSON：%s", text)
+	}
+	if strings.Contains(text, "DSML") || strings.Contains(text, "<|") {
+		t.Fatalf("规范化后的 text 不能残留标记：%s", text)
+	}
+}
+
+// TestExtractAgentTurnFunctionCall 标准函数调用形态：invoke 名就是工具名，parameter 是入参。
+func TestExtractAgentTurnFunctionCall(t *testing.T) {
+	raw := "<||DSML|| tool_calls>\n" +
+		"<||DSML|| invoke name=\"probe_upstream\">\n" +
+		"<||DSML|| parameter name=\"base_url\" string=\"true\">https://api.example.com</||DSML|| parameter>\n" +
+		"<||DSML|| parameter name=\"api_key\" string=\"true\">sk-abc</||DSML|| parameter>\n" +
+		"</||DSML|| invoke>\n" +
+		"</||DSML|| tool_calls>"
+	turn, _, ok := extractAgentTurn(raw)
+	if !ok || turn.Action != "probe_upstream" {
+		t.Fatalf("函数调用标记应解析成 probe_upstream，ok=%v turn=%+v", ok, turn)
+	}
+	if turn.Params["base_url"] != "https://api.example.com" || turn.Params["api_key"] != "sk-abc" {
+		t.Fatalf("参数未正确映射：%+v", turn.Params)
+	}
+}
+
+// TestExtractAgentTurnXMLVariant 不带 DSML 前缀的裸 XML 变体同样要能吃。
+func TestExtractAgentTurnXMLVariant(t *testing.T) {
+	raw := `<function_calls><invoke name="list_providers"><parameter name="x">1</parameter></invoke></function_calls>`
+	turn, _, ok := extractAgentTurn(raw)
+	if !ok || turn.Action != "list_providers" {
+		t.Fatalf("裸 XML 变体应被解析，ok=%v turn=%+v", ok, turn)
+	}
+	if v, _ := turn.Params["x"].(float64); v != 1 {
+		t.Fatalf("参数 x 应按数字解析为 1，实际 %#v", turn.Params)
+	}
+}
+
+// TestStripAgentMarkup 兜底清洗：解析不出完整指令时，绝不能把标签原样甩给用户。
+func TestStripAgentMarkup(t *testing.T) {
+	raw := "<||DSML|| invoke name=\"think\" string=\"true\">先查一下现有模型\n</||DSML|| invoke>\n<||DSML|| tool_calls></||DSML|| tool_calls>"
+	got := stripAgentMarkup(raw)
+	if strings.Contains(got, "<|") || strings.Contains(got, "DSML") {
+		t.Fatalf("标记未被清洗：%q", got)
+	}
+	if !strings.Contains(got, "先查一下现有模型") {
+		t.Fatalf("正文应保留：%q", got)
+	}
+}
+
+// TestAgentMarkupNotFalsePositive 普通中文回复里出现尖括号不该被当成标记。
+func TestAgentMarkupNotFalsePositive(t *testing.T) {
+	for _, s := range []string{
+		"你好，我来帮你看看模型列表",
+		"if (a < b) { return }",
+		"<div>这是 HTML 示例</div>",
+	} {
+		if agentMarkupRe.MatchString(s) {
+			t.Fatalf("不应误判为函数调用标记：%q", s)
+		}
+	}
+}
+
+// TestStripAgentMarkupChatML 模型偶尔漏出的 ChatML 控制符也要清掉，否则界面同样显示乱码。
+func TestStripAgentMarkupChatML(t *testing.T) {
+	got := stripAgentMarkup("模型清单如下：\n<|im_end|>")
+	if strings.Contains(got, "im_end") || strings.Contains(got, "<|") {
+		t.Fatalf("ChatML 控制符未被清洗：%q", got)
+	}
+	if !strings.Contains(got, "模型清单如下") {
+		t.Fatalf("正文应保留：%q", got)
+	}
+}
+
+// TestStripAgentMarkupBareCalls 线上第二次事故的外层形态：DeepSeek 把整段包成
+// `<||DSML|| calls>`（不是 tool_calls）。只认 tool_calls 会漏掉这对标签，
+// 兜底清洗后用户仍会看到 <||DSML|| calls>。
+func TestStripAgentMarkupBareCalls(t *testing.T) {
+	raw := "<||DSML|| calls>\n<||DSML|| invoke name=\"think\">先跑一次计划</||DSML|| invoke>\n</||DSML|| calls>"
+	if !agentMarkupRe.MatchString(raw) {
+		t.Fatal("裸 calls 包裹应被识别为标记")
+	}
+	got := stripAgentMarkup(raw)
+	if strings.Contains(got, "<|") || strings.Contains(got, "DSML") {
+		t.Fatalf("外层 calls 标签未被清洗：%q", got)
+	}
+	if !strings.Contains(got, "先跑一次计划") {
+		t.Fatalf("正文应保留：%q", got)
+	}
+}
+
+// TestReplyNudgeIgnoresChatAboutKeys 闲聊里提到 API key 不该被当成「向用户索要信息」而纠偏。
+// 一旦纠偏，模型下一轮就会补一张秘钥卡，用户看到的就是「又在要密钥」。
+func TestReplyNudgeIgnoresChatAboutKeys(t *testing.T) {
+	if n := replyNudge(agentTurn{Reply: "这个服务需要 API key 才能调用，你可以在它后台生成。"}, 0, false, false); n != "" {
+		t.Fatalf("闲聊提到 API key 不应触发纠偏，实际 %q", n)
+	}
+	if n := replyNudge(agentTurn{Reply: "请选择你想要的方案。"}, 0, false, false); n != "" {
+		t.Fatalf("流程外的询问不应触发纠偏，实际 %q", n)
+	}
+	// 接入流程内同样的话仍要纠偏：模型确实该给卡。
+	if n := replyNudge(agentTurn{Reply: "请选择要接入的模型。"}, 0, false, true); n == "" {
+		t.Fatal("接入流程内索要信息应纠偏")
 	}
 }

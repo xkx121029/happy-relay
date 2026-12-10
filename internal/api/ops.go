@@ -63,16 +63,35 @@ func (s *Server) handleProviderHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// handleProviderReset 手动清除某个渠道的熔断状态。
+// handleProviderReset 手动清除某个渠道的熔断状态与自动禁用标记。
+// 语义就是「这条渠道从头再来」：熔断、密钥冷却、自动禁用一并清掉。
 func (s *Server) handleProviderReset(w http.ResponseWriter, r *http.Request) {
-	s.eng.ResetHealth(pathID(r))
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	id := pathID(r)
+	s.eng.ResetHealth(id)
+	cleared, err := s.eng.ClearAutoDisabled(id)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "auto_disabled_cleared": cleared})
 }
 
 // handleProviderResetAll 清除全部渠道的熔断状态。
 func (s *Server) handleProviderResetAll(w http.ResponseWriter, r *http.Request) {
 	s.eng.ResetHealth(0)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleModelRoute 返回指定对外模型的「智能优选排序」预览：
+// 干跑真实选路管线（可用性过滤 → 策略排序 → WB 余额加权 → 再平衡 →
+// 画像降权 → 两级熔断过滤），供模型页状态面板展示当前会怎么调度。
+func (s *Server) handleModelRoute(w http.ResponseWriter, r *http.Request) {
+	m, err := s.st.GetModel(pathID(r))
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.eng.RoutePreview(m))
 }
 
 // handleModelsBlocked 返回当前被「模型级熔断」屏蔽的 (渠道, 上游模型) 列表，
@@ -91,6 +110,31 @@ func (s *Server) handleModelsBlocked(w http.ResponseWriter, r *http.Request) {
 			"provider_id": b.ProviderID,
 			"provider":    names[b.ProviderID],
 			"upstream":    b.Upstream,
+			"remain_sec":  b.RemainSec,
+			"last_error":  b.LastError,
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleKeysBlocked 返回密钥级冷却快照：哪条渠道的哪把 key 在冷却、为什么。
+// 与模型级熔断分开：模型级是「渠道+上游模型」不可用，这里是「这一把密钥」不可用。
+func (s *Server) handleKeysBlocked(w http.ResponseWriter, r *http.Request) {
+	blocks := s.eng.KeyBlocks()
+	names := map[int64]string{}
+	if ps, err := s.st.ListProviders(); err == nil {
+		for _, p := range ps {
+			names[p.ID] = p.Name
+		}
+	}
+	out := make([]map[string]any, 0, len(blocks))
+	for _, b := range blocks {
+		out = append(out, map[string]any{
+			"provider_id": b.ProviderID,
+			"provider":    names[b.ProviderID],
+			"fingerprint": b.Fingerprint,
+			"fails":       b.Fails,
+			"kind":        b.Kind,
 			"remain_sec":  b.RemainSec,
 			"last_error":  b.LastError,
 		})
@@ -120,11 +164,18 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	daily, _ := s.st.DailyCalls(days)
+	// 折线图要的是「模型 × 日」时序；top 取 8，再多曲线就认不出谁是谁了。
+	series, err := s.st.ModelDailySeries(days, 8)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"days":        days,
 		"by_model":    byModel,
 		"by_provider": byProvider,
 		"by_day":      daily,
+		"model_daily": series,
 	})
 }
 

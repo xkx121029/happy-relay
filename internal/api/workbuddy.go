@@ -310,6 +310,11 @@ func (s *Server) wbCheckinAll() {
 		if p.Meta["last_checkin"] == today {
 			continue // 今天已签
 		}
+		// 用户在签到中心关了这个号的自动签到（或全局总闸）：后台不再补签，
+		// 手动签走 handleWBCheckin，不经过这里。
+		if s.checkinAutoPaused(p) {
+			continue
+		}
 		// 上次已认定该上游没有签到活动，别再撞墙。
 		if p.Meta[relay.MetaCheckinOff] == "1" {
 			continue

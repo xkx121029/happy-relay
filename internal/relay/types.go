@@ -42,6 +42,11 @@ type Usage struct {
 	// 缓存相关 token（Prompt Caching）：命中缓存的输入不重复计费、也不重复占用上下文。
 	CacheReadTokens     int `json:"cache_read_tokens"`
 	CacheCreationTokens int `json:"cache_creation_tokens"`
+	// CacheInPrompt 声明 PromptTokens 是否已包含 CacheReadTokens。
+	// OpenAI 系的 prompt_tokens 含缓存命中（计费时要先减掉再按缓存价算）；
+	// Anthropic 的 input_tokens 不含（缓存读是单独字段）。两者口径不同，
+	// 不标出来就没法算对成本。
+	CacheInPrompt bool `json:"-"`
 }
 
 // ContentPart 是对话中的一段内容，已归一化为文本或图片。
@@ -134,6 +139,14 @@ type UpstreamError struct {
 	StatusCode int
 	Body       string
 	Message    string
+	// RetryAfter 是上游 Retry-After 头换算出的冷却时长（429 限流时通常有）。
+	// 0 表示上游没给建议：此时由熔断/密钥冷却按默认时长处理。
+	RetryAfter time.Duration
+	// NonStandard 标记「HTTP 200 但 body/SSE 帧里带 error 信封」这类非标准错误。
+	// 这类错误过去被当成空成功（客户端零输出、日志记 200/0 token），现在转成
+	// UpstreamError 后由上层按普通故障转移处理；此标记额外用于触发 Agent 故障自愈
+	// （见 AnomalyEvent / Engine.onAnomaly）。普通非 2xx 错误不带此标记。
+	NonStandard bool
 }
 
 func (e *UpstreamError) Error() string {

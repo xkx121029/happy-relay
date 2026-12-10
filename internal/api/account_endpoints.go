@@ -210,6 +210,11 @@ func (s *Server) handleAccountLoginStart(w http.ResponseWriter, r *http.Request)
 	}
 	// 把它绑定到当前渠道，后续 poll 才知道用哪套会话。
 	s.accountLogin.AdoptStart(p.ID)
+	// 设备码类：服务端自己起后台完成器持续收授权——前端弹窗关掉、
+	// 页面刷新都不丢；SMS 要用户输码，不适用。
+	if start.Mode == "device" {
+		s.startLoginCompleter(p.ID, start.Interval)
+	}
 	// start 阶段把 provider id 一起返回，前端轮询要带上（其实路径里已有）。
 	writeJSON(w, http.StatusOK, start)
 }
@@ -239,8 +244,50 @@ func (s *Server) handleAccountLoginPoll(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadGateway, "upstream_error", err.Error())
 		return
 	}
-	// 凭据写 Meta，沿用 accountFromProvider 的键名约定；令牌不返回前端。
-	if err := s.wbPatchMeta(p, func(m map[string]string) {
+	// 凭据写 Meta（后台完成器成功时也走这里，保证幂等）。
+	if err := s.finishAccountLogin(p, res); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	fresh, _ := s.st.GetProvider(p.ID)
+	writeJSON(w, http.StatusOK, relay.AccountStateOf(fresh))
+}
+
+// handleAccountLoginCode 接收用户粘回来的 OAuth 回调链接（codearts 场景：
+// 授权完成浏览器跳 127.0.0.1 回环打不开，用户复制地址栏链接提交），
+// 服务端用会话里的 PKCE verifier + DPoP 直接向华为 STS 换凭据。
+func (s *Server) handleAccountLoginCode(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.accountProvider(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		URL string `json:"url"`
+	}
+	_ = decodeBody(r, &body)
+	if strings.TrimSpace(body.URL) == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "请粘贴回调链接（浏览器地址栏完整 URL）")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	res, err := s.accountLogin.SubmitOAuthCode(ctx, p.ID, body.URL)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "upstream_error", err.Error())
+		return
+	}
+	if err := s.finishAccountLogin(p, res); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	fresh, _ := s.st.GetProvider(p.ID)
+	writeJSON(w, http.StatusOK, relay.AccountStateOf(fresh))
+}
+
+// finishAccountLogin 把换到的凭据写进 Provider.Meta，沿用 accountFromProvider
+// 的键名约定；令牌不返回前端。可重入：写同样的值没有副作用。
+func (s *Server) finishAccountLogin(p store.Provider, res *relay.AccountLoginResult) error {
+	return s.wbPatchMeta(p, func(m map[string]string) {
 		if res.AccessToken != "" {
 			m[relay.MetaACAccessToken] = res.AccessToken
 		}
@@ -275,12 +322,7 @@ func (s *Server) handleAccountLoginPoll(w http.ResponseWriter, r *http.Request) 
 			m[relay.MetaACExpiresAt] = res.ExpiresAt
 		}
 		delete(m, relay.MetaACPhone)
-	}); err != nil {
-		writeStoreErr(w, err)
-		return
-	}
-	fresh, _ := s.st.GetProvider(p.ID)
-	writeJSON(w, http.StatusOK, relay.AccountStateOf(fresh))
+	})
 }
 
 // handleAccountOAuthCallback 接收 OAuth 授权码渠道（trae）的浏览器回调。

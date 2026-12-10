@@ -175,6 +175,14 @@ func AccountCanRefresh(p store.Provider) bool {
 	return st.CanRefresh
 }
 
+// AccountPrepare 签到等非聊天路径的临期换票入口：令牌为空或临期且有续期凭据
+// 时补一次换票，结果落库并回填 p.Meta（与聊天路径的 prepare 同一逻辑）。
+// 轮换式 refresh token 的渠道必须走这里——直接调适配器 Refresh 不落库会把
+// 旧 refresh_token 立刻作废（2026-12-06 minimax 实测翻车）。
+func AccountPrepare(ctx context.Context, st *store.Store, p *store.Provider) {
+	NewAccountAdapter(st).prepare(ctx, p)
+}
+
 // prepare 在聊天/拉模型前补一次换票：令牌为空或临期且有续期凭据时才动。
 // 轮换式 refresh token 不能每次请求都换，否则旧票立刻作废。
 func (a *AccountAdapter) prepare(ctx context.Context, p *store.Provider) {

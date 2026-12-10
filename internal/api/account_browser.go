@@ -1,6 +1,9 @@
 package api
 
 import (
+	"bytes"
+	"compress/flate"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -348,25 +351,11 @@ func (s *Server) handleAccountBrowserProxy(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, "bad_request", "目标 URL 无效")
 		return
 	}
-	// SSRF 白名单：只允许该渠道的几个官方 host，且必须 https
-	allowed := false
-	for _, h := range spec.Hosts {
-		if strings.EqualFold(u.Host, h) {
-			allowed = true
-			break
-		}
-	}
-	if !allowed || (u.Scheme != "https" && u.Scheme != "http") {
-		writeErr(w, http.StatusForbidden, "forbidden", "目标地址不在该渠道官方域名白名单内")
-		return
-	}
-
-	// 去掉代理用的 url 参数
-	q := r.URL.Query()
-	q.Del("url")
-
-	// 该渠道官方域名白名单（含子域），供跨域跳转/资源改写判断。
-	hostAllowed := func(host string) bool {
+	// SSRF 白名单：只允许该渠道官方域名及其子域，且必须 http(s)。
+	// 注意必须与下方 hostAllowed 同一判定（子域宽松）：小浣熊等站点的
+	// CSS/JS 挂在官方域的 CDN 子域（sta-volc.xiaohuanxiong.com），HTML 改写
+	// 会把这类资源改写进代理 URL——主入口若精确匹配就会 403（2026-12-05）。
+	allowed := func(host string) bool {
 		h := strings.ToLower(strings.TrimSuffix(host, "."))
 		if h == "" {
 			return false
@@ -379,6 +368,17 @@ func (s *Server) handleAccountBrowserProxy(w http.ResponseWriter, r *http.Reques
 		}
 		return false
 	}
+	if !allowed(u.Host) || (u.Scheme != "https" && u.Scheme != "http") {
+		writeErr(w, http.StatusForbidden, "forbidden", "目标地址不在该渠道官方域名白名单内")
+		return
+	}
+
+	// 去掉代理用的 url 参数
+	q := r.URL.Query()
+	q.Del("url")
+
+	// 该渠道官方域名白名单（含子域），供跨域跳转/资源改写判断。
+	hostAllowed := allowed
 
 	rp := &httputil.ReverseProxy{
 		Director: func(req *http.Request) {
@@ -393,15 +393,22 @@ func (s *Server) handleAccountBrowserProxy(w http.ResponseWriter, r *http.Reques
 			if ck := sess.cookieHeader(u.Host); ck != "" {
 				req.Header.Set("Cookie", ck)
 			}
-			// 剥掉浏览器自带的 Origin/Referer，避免露出中转站域名
-			req.Header.Del("Origin")
-			req.Header.Del("Referer")
+			// Origin/Referer 伪装成上游站点（不是剥掉）：登录 POST 等写操作
+			// 上游普遍校验 Origin 防 CSRF，剥掉会报「登录会话未能验证，请检查
+			// 浏览器 Cookie 设置」；而中转站域名透传过去同样会被拒。
+			req.Header.Set("Origin", u.Scheme+"://"+u.Host)
+			req.Header.Set("Referer", u.Scheme+"://"+u.Host+"/")
 			// 剥掉反代链注入的 Forwarded 系头：上游（如秒悟）会用
 			// X-Forwarded-Host 拼 OAuth redirect_uri，带上中转站域名
 			// 会导致阿里云判定 redirect_uri 不匹配直接拒绝授权。
 			for _, h := range []string{"X-Forwarded-Host", "X-Forwarded-Proto", "X-Forwarded-Port", "X-Forwarded-For", "X-Forwarded-Server", "X-Forwarded-Scheme", "Forwarded"} {
 				req.Header.Del(h)
 			}
+			// 明文拿响应：剥掉浏览器自带的 Accept-Encoding（gzip/br），上游会回
+			// 未压缩体。transport 是 DisableCompression=true，Go 不会代理解压，
+			// 若留着 AE，上游回 gzip 体而旧逻辑又删了 Content-Encoding 头 →
+			// 浏览器拿到无编码头的 gzip 二进制 → 内嵌页乱码（2026-12-05 小浣熊）。
+			req.Header.Del("Accept-Encoding")
 			// 用浏览器 UA，官方登录页对 curl UA 不友好
 			if ua := r.Header.Get("User-Agent"); ua != "" {
 				req.Header.Set("User-Agent", ua)
@@ -417,13 +424,24 @@ func (s *Server) handleAccountBrowserProxy(w http.ResponseWriter, r *http.Reques
 				upHost = resp.Request.URL.Host
 			}
 			sess.addCookies(resp.Header.Values("Set-Cookie"), upHost)
+			// 重写 Set-Cookie 的 Domain 属性：上游发的 Domain=.xiaohuanxiong.com
+			// 浏览器在 model.iepose.cn 页面里会直接丢弃（跨站 Cookie）→ 页面 JS
+			// 读 document.cookie 拿不到会话标识 →「请检查浏览器 Cookie 设置」。
+			// 剥掉 Domain 让 Cookie 落在中转站 host 下；服务端侧的会话副本
+			// （addCookies，带官方域归属）已在上面捕获，上游请求由它回注入。
+			if scs := resp.Header.Values("Set-Cookie"); len(scs) > 0 {
+				rewritten := make([]string, 0, len(scs))
+				for _, sc := range scs {
+					rewritten = append(rewritten, stripCookieDomainAttr(sc))
+				}
+				resp.Header["Set-Cookie"] = rewritten
+			}
 			// 剥掉阻止 iframe 内嵌的头
 			resp.Header.Del("Content-Security-Policy")
 			resp.Header.Del("Content-Security-Policy-Report-Only")
 			resp.Header.Del("X-Frame-Options")
-			// 剥掉编码头：Go 的 ReverseProxy 自动处理 gzip，但有些站点声明
-			// 后实际又不压缩，留着会导致浏览器解不开。
-			resp.Header.Del("Content-Encoding")
+			// 剥掉编码头只在「确实要改写 HTML 明文」时做——见 rewriteProxyHTML：
+			// 非压缩/已解压才删，br 等不支持的压缩保持头原样透传给浏览器自解。
 			resp.Header.Del("Content-Length")
 			// 3xx Location 改写。登录链路常跨多个官方域（如秒悟：
 			// meoo.com 302 -> account.aliyun.com，登录后 302 回 meoo.com/aliyunLogin），
@@ -622,11 +640,33 @@ func rewriteProxyHTML(resp *http.Response, upstream *url.URL, tok string, hostAl
 	if resp.Body == nil {
 		return
 	}
-	data, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
 	if err != nil {
 		return
 	}
-	_ = resp.Body.Close()
+	data := raw
+	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	switch enc {
+	case "", "identity":
+		// 明文，直接用。
+	case "gzip":
+		// 上游无视 Accept-Encoding 仍回 gzip：解压后再改写。个别站点声明了
+		// 压缩但实际发明文，解压失败就按明文兜底。
+		if zr, zerr := gzip.NewReader(bytes.NewReader(raw)); zerr == nil {
+			if d, derr := io.ReadAll(zr); derr == nil {
+				data = d
+			}
+		}
+	case "deflate":
+		if d, derr := io.ReadAll(flate.NewReader(bytes.NewReader(raw))); derr == nil {
+			data = d
+		}
+	default:
+		// br 等未支持的压缩：不动体、不删编码头，让浏览器自己解；
+		// 放弃 HTML 改写（页面可能跳出代理，但好过输出二进制乱码）。
+		return
+	}
 	html := string(data)
 	proxyBase := "/api/account/browser/p/" + tok + "/"
 	site := upstream.Scheme + "://" + upstream.Host
@@ -689,27 +729,38 @@ func rewriteProxyHTML(resp *http.Response, upstream *url.URL, tok string, hostAl
 		return `<base href="` + proxied(site+"/"+g[1]) + `"`
 	})
 
-	// 注入 JS hook：抓页面 JS 里的登录 JWT 并回传给中转站。
+	// 注入 JS hook：抓页面 JS 里的登录 JWT 并回传给中转站；顺带运行时改写
+	// 动态 iframe / window.open（SPA 用 JS 建二级 iframe，静态正则改写不到：
+	// 相对路径会请求到中转站自己而 404，绝对地址直连上游被 X-Frame-Options 拦掉
+	// ——千问办公/小浣熊的「二次内嵌不能加载」即此因）。
 	// 千问办公等渠道登录态只在 localStorage / Authorization 头里，不走 Cookie；
 	// 同源代理下页面 localStorage 就落在中转站域，hook XHR/fetch + 定期扫描
 	// 即可拿到（复刻 App WebLoginActivity 的 __dshHook 思路）。
-	html = injectTokenHook(html, tok)
+	html = injectTokenHook(html, tok, site)
 
 	resp.Body = io.NopCloser(strings.NewReader(html))
 	resp.ContentLength = int64(len(html))
-	resp.Header.Set("Content-Type", "text/html; charset=utf-8")
+	// 明文体已到手，编码头必删（解压场景或 identity 都不再成立）。
+	resp.Header.Del("Content-Encoding")
+	// 字符集优先沿用上游声明（GBK 等老站点强写 utf-8 会乱码）；
+	// 没声明才兜底 utf-8。
+	if ct := resp.Header.Get("Content-Type"); ct == "" || !strings.Contains(strings.ToLower(ct), "charset") {
+		resp.Header.Set("Content-Type", "text/html; charset=utf-8")
+	}
 }
 
 // injectTokenHook 在 HTML 头部注入一次性 JS，抓取登录 JWT 回传 capture 端点。
 // 用 window.__relayCap 保证幂等（SPA 多次导航/多个 iframe 不重复挂钩）；
 // 只上报形似 JWT 的字符串，避免污染 session。
-func injectTokenHook(html, tok string) string {
+func injectTokenHook(html, tok, site string) string {
 	if tok == "" || strings.Contains(html, "__relayCap") {
 		return html
 	}
 	script := `<script>(function(){
 if(window.__relayCap)return;window.__relayCap=1;
 var EP='/api/account/browser/capture/` + tok + `';
+var PB='/api/account/browser/p/` + tok + `/';
+var SITE='` + site + `';
 var RE=/^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{2,}$/;
 var sent='';
 function send(v){
@@ -741,6 +792,57 @@ function scanStore(){try{
  for(var i=0;i<st.length;i++){var v=st.getItem(st.key(i));if(v&&v.indexOf('eyJ')>=0){scanText(v);send(v);}}}
  send(document.cookie);}catch(e){}}
 setInterval(scanStore,1200);setTimeout(scanStore,300);
+// 5) 二次内嵌修复：SPA 用 JS 动态建 iframe/frame/embed，静态 HTML 改写不到。
+// 相对路径会请求到中转站自己（404），绝对地址直连上游被 X-Frame-Options 拦。
+// MutationObserver 捕获动态节点的 src/href 改写成代理 URL；window.open 同理。
+function fixURL(u){
+ try{u=String(u||'');if(!u)return u;
+ if(u.charAt(0)==='#'||u.indexOf('data:')===0||u.indexOf('blob:')===0||u.indexOf('about:')===0||u.indexOf('javascript:')===0)return u;
+ if(u.indexOf(PB)===0)return u;
+ if(u.charAt(0)==='/'&&u.charAt(1)!=='/')return PB+SITE+u;
+ if(/^https?:\/\//i.test(u)){
+  var a=new URL(u,location.href);
+  var sh=new URL(SITE).hostname;
+  var h=a.hostname;
+  if(h===sh||h.slice(-('.'+sh).length)==='.'+sh)return PB+a.origin+a.pathname+a.search+a.hash;
+ }}catch(e){}
+ return u;
+}
+function fixAttrs(el){
+ try{if(!el||!el.getAttribute)return;
+ var tag=(el.tagName||'').toUpperCase();
+ if(tag!=='IFRAME'&&tag!=='FRAME'&&tag!=='EMBED')return;
+ var s=el.getAttribute('src');
+ if(s){var f=fixURL(s);if(f!==s)el.setAttribute('src',f);}
+ }catch(e){}
+}
+try{
+ var mo=new MutationObserver(function(ms){
+  for(var i=0;i<ms.length;i++){var m=ms[i];
+   if(m.type==='attributes'){fixAttrs(m.target);}
+   else if(m.type==='childList'){var n=m.addedNodes;
+    for(var j=0;j<n.length;j++){fixAttrs(n[j]);
+     if(n[j]&&n[j].querySelectorAll){var q=n[j].querySelectorAll('iframe,frame,embed');
+      for(var k=0;k<q.length;k++)fixAttrs(q[k]);}}}
+  }});
+ mo.observe(document,{childList:true,subtree:true,attributes:true,attributeFilter:['src','href']});
+ var init=document.querySelectorAll('iframe,frame,embed');
+ for(var i0=0;i0<init.length;i0++)fixAttrs(init[i0]);
+}catch(e){}
+try{var OO=window.open;window.open=function(u,n,f){return OO.call(this,fixURL(u),n,f);};}catch(e){}
+// 顶层文档时显示代理说明条：新标签打开代理 URL 的用户会疑惑「为什么还是中转站域名」。
+// iframe 内不显示（面板里已有引导文案）。
+try{if(window.self===window.top){
+ var b=document.createElement('div');
+ b.style.cssText='position:fixed;left:0;right:0;top:0;z-index:2147483647;background:#1f2937;color:#e5e7eb;font:13px/1.6 -apple-system,Segoe UI,Microsoft YaHei,sans-serif;padding:8px 14px;text-align:center;box-shadow:0 2px 8px rgba(0,0,0,.25)';
+ b.innerHTML='本页是官方登录页（经中转站代理以自动捕获登录态），地址栏显示代理域名属正常。登录成功后回到面板即可自动继续。';
+ var x=document.createElement('span');
+ x.style.cssText='position:absolute;right:12px;top:6px;cursor:pointer;font-size:15px;opacity:.7';
+ x.textContent='✕';x.onclick=function(){b.remove()};
+ b.appendChild(x);
+ var mount=function(){if(document.body)document.body.appendChild(b);else setTimeout(mount,120)};
+ mount();
+}}catch(e){}
 })();</script>`
 	lower := strings.ToLower(html)
 	if i := strings.Index(lower, "<head"); i >= 0 {
@@ -750,6 +852,22 @@ setInterval(scanStore,1200);setTimeout(scanStore,300);
 		}
 	}
 	return script + html
+}
+
+// stripCookieDomainAttr 剥掉 Set-Cookie 里的 Domain 属性（其余属性原样保留），
+// 使 Cookie 落在代理 host（中转站）下，浏览器才存得住。
+func stripCookieDomainAttr(sc string) string {
+	parts := strings.Split(sc, ";")
+	out := make([]string, 0, len(parts))
+	out = append(out, parts[0])
+	for _, a := range parts[1:] {
+		kv := strings.SplitN(strings.TrimSpace(a), "=", 2)
+		if len(kv) > 0 && strings.EqualFold(strings.TrimSpace(kv[0]), "Domain") {
+			continue
+		}
+		out = append(out, a)
+	}
+	return strings.Join(out, ";")
 }
 
 // browserProxyTransport 是代理登录页用的连接池：跟随重定向由 ReverseProxy 处理，

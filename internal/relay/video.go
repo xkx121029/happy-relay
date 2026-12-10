@@ -70,7 +70,11 @@ func (e *Engine) CreateVideo(ctx context.Context, m store.Model, ps []store.Prov
 		need = append(need, store.ModalityImage)
 	}
 	var lastErr error
+	col := newAttemptCollector(e.failoverLimit(m))
 	for _, t := range e.orderTargets(m, e.expandTargets(m, ps, need), nil) {
+		if col.reachedLimit() {
+			break
+		}
 		p := t.Provider
 		mu := m
 		mu.UpstreamName = t.UpstreamName
@@ -81,6 +85,11 @@ func (e *Engine) CreateVideo(ctx context.Context, m store.Model, ps []store.Prov
 			if err != nil {
 				providerErr = err
 				lastErr = err
+				// 400/422 也照常换渠道（本次策略：遍历所有渠道后再报错），
+				// 只记一条可 grep 的日志说明它是请求层问题。
+				if DecideRetry(err) == RetryStop {
+					e.reportClientFault(p, t.UpstreamName, err)
+				}
 				continue
 			}
 			spec := m.Config.Video
@@ -110,14 +119,14 @@ func (e *Engine) CreateVideo(ctx context.Context, m store.Model, ps []store.Prov
 			e.breaker.report(p.ID, nil)
 			return e.st.CreateVideoTask(task)
 		}
+		col.add(p, t.UpstreamName, providerErr)
 		e.breaker.report(p.ID, providerErr)
+		// 确定性坏掉（凭据失效/额度耗尽）的渠道直接摘出路由，等巡检或人工恢复。
+		e.markAutoDisabledIfNeeded(p, providerErr)
 		// 模型级熔断：该 (渠道, 上游) 报硬错误时冷却期内跳过它。
 		e.reportModelBreak(p, t.UpstreamName, providerErr)
 	}
-	if lastErr == nil {
-		lastErr = errors.New("渠道未配置任何入口地址")
-	}
-	return store.VideoTask{}, lastErr
+	return store.VideoTask{}, col.wrap(lastErr)
 }
 
 // PollVideo 向上游查询一次任务状态，并返回更新后的记录。

@@ -31,19 +31,34 @@ type Adapter interface {
 
 // Engine 负责解析模型、挑选渠道与入口、调用适配器并做故障转移。
 type Engine struct {
-	st       *store.Store
-	client   *http.Client
-	mu       sync.Mutex
-	rr       map[int64]int // 渠道内轮询游标（按渠道 ID）
-	rrModel  map[int64]int // 跨渠道轮询游标（按模型 ID）
-	adapters map[string]Adapter
-	breaker  *breakerGuard // 渠道级熔断
+	st           *store.Store
+	client       *http.Client
+	mu           sync.Mutex
+	rr           map[int64]int // 渠道内轮询游标（按渠道 ID）
+	rrModel      map[int64]int // 跨渠道轮询游标（按模型 ID）
+	adapters     map[string]Adapter
+	breaker      *breakerGuard // 渠道级熔断
 	modelBreaker *modelBreaker // 模型级熔断（按 渠道+上游模型，屏蔽坏上游）
-	stats    *statGuard    // 上游健康画像（持久化，路由自学习）
+	// keys 是密钥级冷却（同渠道内坏 key 沉底，见 keyguard.go）。
+	keys  *keyGuard
+	stats *statGuard // 上游健康画像（持久化，路由自学习）
+
+	// autoDisable 是「渠道自动禁用」开关（确定性坏掉的渠道摘出路由，见 autodisable.go）。
+	autoDisable atomic.Bool
+	// onAutoDisable 由 api 层注入：渠道刚被自动禁用时推送告警。
+	onAutoDisable func(p store.Provider, kind, reason string)
+	// onAnomaly 由 api 层注入：渠道出现「非标准错误」等值得 Agent 介入的异常时回调。
+	// 只做只读通知，relay 照常故障转移、不等结果；nil 表示未启用（默认）。
+	onAnomaly func(AnomalyEvent)
 	// timeoutSec 是全局兜底超时（秒）。初始来自 RELAY_TIMEOUT，之后可由面板
 	// 设置页热更新（SetDefaultTimeout）；渠道未单独配置 TimeoutSec 时生效。
 	// 用原子值存秒数：读路径在每个请求上，不值得为它加锁。
 	timeoutSec atomic.Int64
+
+	// failoverMax 是「一次调用最多尝试多少个渠道」的全局上限，0 表示不限（默认）。
+	// 面板设置保存后热更新（SetFailoverMaxProviders）；模型级 config 可覆盖它。
+	// 与 timeoutSec 同理用原子值，读路径无锁。
+	failoverMax atomic.Int64
 
 	// balMu 保护再平衡配置。配置由 api 层在设置保存后写入（热更新），
 	// 读路径在每次选路时取快照，避免为一次读取去抢锁。
@@ -96,17 +111,21 @@ func NewEngine(st *store.Store, breakerFails, breakerCoolSec, timeoutSec int) *E
 		dt = 10 * time.Minute
 	}
 	e := &Engine{
-		st:       st,
-		client:   &http.Client{Transport: PooledTransport()},
-		rr:       map[int64]int{},
-		rrModel:  map[int64]int{},
-		breaker:  newBreakerGuard(breakerFails, breakerCoolSec),
+		st:           st,
+		client:       &http.Client{Transport: PooledTransport()},
+		rr:           map[int64]int{},
+		rrModel:      map[int64]int{},
+		breaker:      newBreakerGuard(breakerFails, breakerCoolSec),
 		modelBreaker: newModelBreaker(breakerCoolSec * 10),
-		stats:    newStatGuard(st),
-		affinity: newAffinityTable(),
-		antiBan:  newRateGuard(loadAntiBanEnv(defaultAntiBanConfig())),
+		keys:         newKeyGuard(),
+		stats:        newStatGuard(st),
+		affinity:     newAffinityTable(),
+		antiBan:      newRateGuard(loadAntiBanEnv(defaultAntiBanConfig())),
 	}
 	e.timeoutSec.Store(int64(dt / time.Second))
+	// 自动禁用默认开启：密钥失效/额度耗尽的渠道继续留在路由里只是白撞。
+	// 面板设置可关闭（关掉后只保留熔断的临时冷却）。
+	e.autoDisable.Store(true)
 	e.adapters = map[string]Adapter{
 		store.KindOpenAI:    &OpenAIAdapter{},
 		store.KindZhipu:     &OpenAIAdapter{}, // 智谱 GLM 与 OpenAI 协议一致，仅端点与默认模型名不同
@@ -410,7 +429,9 @@ func (e *Engine) candidates(p store.Provider) []Upstream {
 		e.mu.Unlock()
 		out = append(out[start:], out[:start]...)
 	}
-	return out
+	// 密钥级健康：冷却中的密钥（401/额度耗尽/限流中）沉到末尾，
+	// 让健康密钥先上；全冷却时仍逐个尝试，不破坏故障转移语义。
+	return splitByKeyHealth(e.keys, p.ID, out)
 }
 
 // clientFor 返回该渠道应使用的连接池客户端。超时不再挂在 Client 上
@@ -494,6 +515,23 @@ func (e *Engine) SetDefaultTimeout(sec int) {
 	e.timeoutSec.Store(int64(sec))
 }
 
+// SetFailoverMaxProviders 热更新全局「最多尝试渠道数」上限。0 表示不限（默认），
+// 负数按 0 处理。模型级 config.FailoverMaxProviders 若 >0 会覆盖这个全局值。
+func (e *Engine) SetFailoverMaxProviders(n int) {
+	if n < 0 {
+		n = 0
+	}
+	e.failoverMax.Store(int64(n))
+}
+
+// failoverLimit 返回本次调用实际生效的渠道尝试上限：模型级优先，其次全局；0 表示不限。
+func (e *Engine) failoverLimit(m store.Model) int {
+	if n := m.Config.FailoverMaxProviders; n > 0 {
+		return n
+	}
+	return int(e.failoverMax.Load())
+}
+
 // Resolve 按对外模型名解析出模型与首个渠道（兼容旧调用方）。
 func (e *Engine) Resolve(name string) (store.Model, store.Provider, error) {
 	m, ps, err := e.ResolveAll(name)
@@ -544,6 +582,12 @@ func (e *Engine) providersFor(m store.Model) ([]store.Provider, error) {
 		// 4028 渠道风控自动锁定：锁定期内不接流量（到期惰性恢复，渠道保持启用、令牌照常续期）。
 		if WBAutoLocked(p) {
 			restricted = append(restricted, p.Name+"（4028 风控锁定中）")
+			continue
+		}
+		// 自动禁用：凭据失效 / 额度耗尽等确定性故障，在修好前不参与路由。
+		// 巡检探通或面板「恢复」会自动解除，不会永久卡死。
+		if AutoDisabled(p) {
+			restricted = append(restricted, p.Name+"（已自动禁用，待恢复）")
 			continue
 		}
 		// 同源连坐隔离：账号本身没被封，但同源出口有兄弟被封，先隔离观察，
@@ -609,6 +653,9 @@ func (e *Engine) orderProviders(m store.Model, ps []store.Provider) []store.Prov
 type Target struct {
 	Provider     store.Provider
 	UpstreamName string
+	// Weight 是绑定输入上的手动调度权重（ModelInput.Weight），
+	// 参与再平衡的有效延迟折算；0 视为 1。
+	Weight float64
 }
 
 // expandTargets 把模型的输入列表展开成调用目标。
@@ -628,7 +675,7 @@ func (e *Engine) expandTargets(m store.Model, ps []store.Provider, needInputs []
 		if !ok {
 			continue // 渠道已删除或已停用
 		}
-		t := Target{Provider: p, UpstreamName: in.UpstreamName}
+		t := Target{Provider: p, UpstreamName: in.UpstreamName, Weight: in.Weight}
 		all = append(all, t)
 		if inputModalitiesMatch(in, m.Capability, needInputs) {
 			matched = append(matched, t)
@@ -824,13 +871,25 @@ func (e *Engine) adapterFor(kind, capability string) (Adapter, error) {
 	return nil, ErrUnsupported
 }
 
+// reportClientFault 记录一次「请求本身不合法」的失败。
+//
+// 关键点：不计渠道健康度。此前 400/422 会被当成渠道失败累加连续失败数，
+// 几个客户端发错参数就能把一条健康渠道的熔断打开——那是客户端的锅。
+// 这里只留一行日志，便于排查「为什么这次没有故障转移」。
+func (e *Engine) reportClientFault(p store.Provider, upstream string, err error) {
+	log.Printf("[relay] 渠道「%s」/ 上游 %s 判定请求不合法，停止故障转移：%v", p.Name, upstream, err)
+}
+
 // Chat 执行一次对话调用：先在渠道内切换入口/密钥，再跨渠道切换。
 // 一旦流式内容已经开始下发，则立即停止切换，避免客户端收到重复内容。
+// 错误按 DecideRetry 分类：请求本身不合法（400/422）就地收敛，不烧整池渠道。
 func (e *Engine) Chat(ctx context.Context, m store.Model, ps []store.Provider, in *ChatInput, emit StreamFunc) (*ChatOutput, store.Provider, error) {
 	mergeDefaults(m, in)
 	injectSystemPrompt(m.Config.SystemPrompt, in)
 	var lastErr error
 	var lastProvider store.Provider
+	// 收集所有渠道的失败，全部试完（或达到上限）后统一汇总透传。
+	col := newAttemptCollector(e.failoverLimit(m))
 	targets := e.expandTargets(m, ps, ChatInputModalities(in))
 	if len(targets) == 0 {
 		return nil, store.Provider{},
@@ -841,6 +900,10 @@ func (e *Engine) Chat(ctx context.Context, m store.Model, ps []store.Provider, i
 	affKey := affinityKeyFor(in, nil)
 	aff := e.affinity.get(affKey, m.ID)
 	for _, t := range e.orderTargets(m, targets, aff) {
+		// 已达渠道尝试上限：不再发起新渠道，直接用已收集的错误汇总。
+		if col.reachedLimit() {
+			break
+		}
 		p := t.Provider
 		lastProvider = p
 		a, err := e.adapterFor(p.Kind, store.CapChat)
@@ -951,6 +1014,7 @@ func (e *Engine) Chat(ctx context.Context, m store.Model, ps []store.Provider, i
 				}
 				e.breaker.report(p.ID, nil)
 				e.guardNoteOutcome(p, true)
+				e.keys.report(p.ID, up.APIKey, nil)
 				e.stats.report(p.ID, t.UpstreamName, true, time.Since(attemptStart).Milliseconds(), "")
 				out.UpstreamName = t.UpstreamName // 回填实际命中的上游，供调试台展示路由结果
 				// 记下这次用上的上游，下一轮同会话优先选它。
@@ -959,25 +1023,37 @@ func (e *Engine) Chat(ctx context.Context, m store.Model, ps []store.Provider, i
 			}
 			providerErr = err
 			lastErr = err
+			// 非标准错误（如 HTTP 200 里的 SSE error 帧）通知 Agent 故障自愈。
+			// 只读旁路，不影响本次故障转移；api 层会按渠道防抖去重。
+			e.notifyAnomaly(p, m.Name, t.UpstreamName, err)
+			// 密钥级健康：401/额度耗尽/限流中的密钥单独冷却，不牵连同渠道其他密钥。
+			e.keys.report(p.ID, up.APIKey, err)
 			if emitted {
+				// 流式内容已下发，换渠道会让客户端收到重复内容——只能就地报错。
 				return nil, up.Provider, err
 			}
 			if ctx != nil && ctx.Err() != nil {
 				return nil, up.Provider, err
 			}
+			// 400/422 请求不合法同样记一条，然后照常换渠道（本次策略：遍历所有渠道
+			// 后再报错）。不计渠道健康度的既有语义仍保留在 reportClientFault 里。
+			if DecideRetry(err) == RetryStop {
+				e.reportClientFault(p, t.UpstreamName, err)
+			}
 		}
+		// 本渠道所有入口/密钥都失败：记入汇总，继续下一个渠道。
+		col.add(p, t.UpstreamName, providerErr)
 		e.breaker.report(p.ID, providerErr)
 		// 上游判定账号受限（11140）时立刻摘出路由：重试只会继续撞 403。
 		e.markRestrictedIfNeeded(p, providerErr)
+		// 确定性坏掉（凭据失效/额度耗尽）的渠道直接摘出路由，等巡检或人工恢复。
+		e.markAutoDisabledIfNeeded(p, providerErr)
 		// 模型级熔断：若该 (渠道, 上游) 报了「模型不可用」硬错误（5xx/11102/传输层），
 		// 在冷却期内跳过它，让故障转移去打其他上游；非硬错误不计数。
 		e.reportModelBreak(p, t.UpstreamName, providerErr)
 		e.stats.report(p.ID, t.UpstreamName, false, time.Since(attemptStart).Milliseconds(), errText(providerErr))
 	}
-	if lastErr == nil {
-		lastErr = errors.New("没有可用的上游渠道")
-	}
-	return nil, lastProvider, lastErr
+	return nil, lastProvider, col.wrap(lastErr)
 }
 
 // ChatTarget 对模型指定的单个上游（按渠道 ID 匹配）发起一次最小 chat 调用。
@@ -1042,8 +1118,12 @@ func (e *Engine) Image(ctx context.Context, m store.Model, ps []store.Provider, 
 	}
 	var lastErr error
 	var lastProvider store.Provider
+	col := newAttemptCollector(e.failoverLimit(m))
 	// 图片生成没有「多轮对话上下文」的概念，不做会话亲和。
 	for _, t := range e.orderTargets(m, targets, nil) {
+		if col.reachedLimit() {
+			break
+		}
 		p := t.Provider
 		lastProvider = p
 		a, err := e.adapterFor(p.Kind, store.CapImage)
@@ -1079,34 +1159,43 @@ func (e *Engine) Image(ctx context.Context, m store.Model, ps []store.Provider, 
 			if err == nil {
 				e.breaker.report(p.ID, nil)
 				e.guardNoteOutcome(p, true)
+				e.keys.report(p.ID, up.APIKey, nil)
 				e.stats.report(p.ID, t.UpstreamName, true, time.Since(attemptStart).Milliseconds(), "")
 				return out, up.Provider, nil
 			}
 			providerErr = err
 			lastErr = err
+			e.keys.report(p.ID, up.APIKey, err)
 			if ctx != nil && ctx.Err() != nil {
 				return nil, up.Provider, err
 			}
+			if DecideRetry(err) == RetryStop {
+				e.reportClientFault(p, t.UpstreamName, err)
+			}
 		}
+		col.add(p, t.UpstreamName, providerErr)
 		e.breaker.report(p.ID, providerErr)
 		// 上游判定账号受限（11140）时立刻摘出路由：重试只会继续撞 403。
 		e.markRestrictedIfNeeded(p, providerErr)
+		// 确定性坏掉（凭据失效/额度耗尽）的渠道直接摘出路由，等巡检或人工恢复。
+		e.markAutoDisabledIfNeeded(p, providerErr)
 		// 模型级熔断：若该 (渠道, 上游) 报了「模型不可用」硬错误（5xx/11102/传输层），
 		// 在冷却期内跳过它，让故障转移去打其他上游；非硬错误不计数。
 		e.reportModelBreak(p, t.UpstreamName, providerErr)
 		e.stats.report(p.ID, t.UpstreamName, false, time.Since(attemptStart).Milliseconds(), errText(providerErr))
 	}
-	if lastErr == nil {
-		lastErr = errors.New("没有可用的上游渠道")
-	}
-	return nil, lastProvider, lastErr
+	return nil, lastProvider, col.wrap(lastErr)
 }
 
 // Embedding 执行一次向量化调用，失败时在渠道与入口之间自动切换。
 func (e *Engine) Embedding(ctx context.Context, m store.Model, ps []store.Provider, in *EmbeddingInput) (*EmbeddingOutput, store.Provider, error) {
 	var lastErr error
 	var lastProvider store.Provider
+	col := newAttemptCollector(e.failoverLimit(m))
 	for _, t := range e.orderTargets(m, e.expandTargets(m, ps, nil), nil) {
+		if col.reachedLimit() {
+			break
+		}
 		p := t.Provider
 		lastProvider = p
 		a, err := e.adapterFor(p.Kind, store.CapEmbedding)
@@ -1142,27 +1231,32 @@ func (e *Engine) Embedding(ctx context.Context, m store.Model, ps []store.Provid
 			if err == nil {
 				e.breaker.report(p.ID, nil)
 				e.guardNoteOutcome(p, true)
+				e.keys.report(p.ID, up.APIKey, nil)
 				e.stats.report(p.ID, t.UpstreamName, true, time.Since(attemptStart).Milliseconds(), "")
 				return out, up.Provider, nil
 			}
 			providerErr = err
 			lastErr = err
+			e.keys.report(p.ID, up.APIKey, err)
 			if ctx != nil && ctx.Err() != nil {
 				return nil, up.Provider, err
 			}
+			if DecideRetry(err) == RetryStop {
+				e.reportClientFault(p, t.UpstreamName, err)
+			}
 		}
+		col.add(p, t.UpstreamName, providerErr)
 		e.breaker.report(p.ID, providerErr)
 		// 上游判定账号受限（11140）时立刻摘出路由：重试只会继续撞 403。
 		e.markRestrictedIfNeeded(p, providerErr)
+		// 确定性坏掉（凭据失效/额度耗尽）的渠道直接摘出路由，等巡检或人工恢复。
+		e.markAutoDisabledIfNeeded(p, providerErr)
 		// 模型级熔断：若该 (渠道, 上游) 报了「模型不可用」硬错误（5xx/11102/传输层），
 		// 在冷却期内跳过它，让故障转移去打其他上游；非硬错误不计数。
 		e.reportModelBreak(p, t.UpstreamName, providerErr)
 		e.stats.report(p.ID, t.UpstreamName, false, time.Since(attemptStart).Milliseconds(), errText(providerErr))
 	}
-	if lastErr == nil {
-		lastErr = errors.New("没有可用的上游渠道")
-	}
-	return nil, lastProvider, lastErr
+	return nil, lastProvider, col.wrap(lastErr)
 }
 
 // runAudio 是语音类能力的通用故障转移循环：渠道 → 入口 → 密钥逐层尝试，并复用渠道级熔断。
@@ -1171,7 +1265,11 @@ func runAudio[T any](e *Engine, ctx context.Context, m store.Model, ps []store.P
 	var zero T
 	var lastErr error
 	var lastProvider store.Provider
+	col := newAttemptCollector(e.failoverLimit(m))
 	for _, t := range e.orderTargets(m, e.expandTargets(m, ps, nil), nil) {
+		if col.reachedLimit() {
+			break
+		}
 		p := t.Provider
 		lastProvider = p
 		a, err := e.adapterFor(p.Kind, capability)
@@ -1207,27 +1305,32 @@ func runAudio[T any](e *Engine, ctx context.Context, m store.Model, ps []store.P
 			if err == nil {
 				e.breaker.report(p.ID, nil)
 				e.guardNoteOutcome(p, true)
+				e.keys.report(p.ID, up.APIKey, nil)
 				e.stats.report(p.ID, t.UpstreamName, true, time.Since(attemptStart).Milliseconds(), "")
 				return out, up.Provider, nil
 			}
 			providerErr = err
 			lastErr = err
+			e.keys.report(p.ID, up.APIKey, err)
 			if ctx != nil && ctx.Err() != nil {
 				return zero, up.Provider, err
 			}
+			if DecideRetry(err) == RetryStop {
+				e.reportClientFault(p, t.UpstreamName, err)
+			}
 		}
+		col.add(p, t.UpstreamName, providerErr)
 		e.breaker.report(p.ID, providerErr)
 		// 上游判定账号受限（11140）时立刻摘出路由：重试只会继续撞 403。
 		e.markRestrictedIfNeeded(p, providerErr)
+		// 确定性坏掉（凭据失效/额度耗尽）的渠道直接摘出路由，等巡检或人工恢复。
+		e.markAutoDisabledIfNeeded(p, providerErr)
 		// 模型级熔断：若该 (渠道, 上游) 报了「模型不可用」硬错误（5xx/11102/传输层），
 		// 在冷却期内跳过它，让故障转移去打其他上游；非硬错误不计数。
 		e.reportModelBreak(p, t.UpstreamName, providerErr)
 		e.stats.report(p.ID, t.UpstreamName, false, time.Since(attemptStart).Milliseconds(), errText(providerErr))
 	}
-	if lastErr == nil {
-		lastErr = errors.New("没有可用的上游渠道")
-	}
-	return zero, lastProvider, lastErr
+	return zero, lastProvider, col.wrap(lastErr)
 }
 
 // Speech 执行一次语音合成调用，失败时在渠道与入口之间自动切换。

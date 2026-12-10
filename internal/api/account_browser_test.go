@@ -329,19 +329,26 @@ func TestBrowserProxyRejectsNonWhitelistHost(t *testing.T) {
 
 func TestInjectTokenHook(t *testing.T) {
 	html := `<!doctype html><html><head><title>x</title></head><body>hi</body></html>`
-	out := injectTokenHook(html, "tok123")
+	out := injectTokenHook(html, "tok123", "https://meoo.com")
 	if !strings.Contains(out, "__relayCap") {
 		t.Fatal("未注入 hook 脚本")
 	}
 	if !strings.Contains(out, "/api/account/browser/capture/tok123") {
 		t.Fatal("capture 端点路径错误")
 	}
+	// 运行时 iframe 改写常量应带上代理前缀与上游站点
+	if !strings.Contains(out, "var PB='/api/account/browser/p/tok123/'") {
+		t.Fatal("缺少 PB 常量")
+	}
+	if !strings.Contains(out, "var SITE='https://meoo.com'") {
+		t.Fatal("缺少 SITE 常量")
+	}
 	// 注入应在 <head> 之后、body 之前
 	if strings.Index(out, "__relayCap") > strings.Index(out, "<body") {
 		t.Fatal("hook 应注入在 head 区域")
 	}
 	// 幂等：已注入过就不再重复
-	out2 := injectTokenHook(out, "tok123")
+	out2 := injectTokenHook(out, "tok123", "https://meoo.com")
 	if strings.Count(out2, "__relayCap") != strings.Count(out, "__relayCap") {
 		t.Fatal("重复注入了 hook")
 	}

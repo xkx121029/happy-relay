@@ -53,7 +53,8 @@ func balanceScore(st BalanceStat, bad float64) (int, int) {
 }
 
 // rebalanceTargets 按再平衡策略重排目标顺序。
-// stats 是「渠道 ID -> 近期表现」，缺失的渠道视为无样本。
+// stats 是「渠道 ID -> 近期表现」，缺失的渠道视为无样本；
+// 目标自带的手动权重（Target.Weight）按「有效延迟 = 平均延迟 ÷ 权重」参与排序。
 // 返回值保证是原切片的稳定重排：同一优先级内的相对顺序保持不变。
 func rebalanceTargets(ts []Target, mode string, stats map[int64]BalanceStat, bad float64) []Target {
 	if mode == "" || mode == BalanceOff || len(ts) <= 1 {
@@ -61,20 +62,22 @@ func rebalanceTargets(ts []Target, mode string, stats map[int64]BalanceStat, bad
 	}
 	out := append([]Target(nil), ts...)
 	if mode == BalancePreferFast {
-		// 纯延迟导向：没有样本的渠道视为延迟未知，放在最后。
+		// 纯延迟导向（含手动权重折算）：没有样本的渠道视为延迟未知，放在最后。
 		sort.SliceStable(out, func(i, j int) bool {
 			si, sj := stats[out[i].Provider.ID], stats[out[j].Provider.ID]
-			return latencyKey(si) < latencyKey(sj)
+			return effLatency(si, out[i].Weight) < effLatency(sj, out[j].Weight)
 		})
 		return out
 	}
 	// prefer_healthy（默认）
 	sort.SliceStable(out, func(i, j int) bool {
-		pi, li := balanceScore(stats[out[i].Provider.ID], bad)
-		pj, lj := balanceScore(stats[out[j].Provider.ID], bad)
+		pi, _ := balanceScore(stats[out[i].Provider.ID], bad)
+		pj, _ := balanceScore(stats[out[j].Provider.ID], bad)
 		if pi != pj {
 			return pi < pj
 		}
+		li := effLatency(stats[out[i].Provider.ID], out[i].Weight)
+		lj := effLatency(stats[out[j].Provider.ID], out[j].Weight)
 		return li < lj
 	})
 	return out
@@ -86,6 +89,17 @@ func latencyKey(st BalanceStat) int {
 		return 1 << 30
 	}
 	return st.AvgLatency
+}
+
+// effLatency 计算带手动权重的有效延迟：有效延迟 = 平均延迟 ÷ 权重。
+// 权重 >1 让渠道在智能优选里更受青睐（同等延迟下排前面），
+// 权重 <1 是惩罚（例如太快太稳但想省着用的号），<=0 视为未配置（=1）。
+// 无样本渠道的兜底大值同样参与折算，但量级悬殊，权重不会把新渠道顶到有数据的前面。
+func effLatency(st BalanceStat, weight float64) float64 {
+	if weight <= 0 {
+		weight = 1
+	}
+	return float64(latencyKey(st)) / weight
 }
 
 // rebalanceProviders 是 rebalanceTargets 的渠道级版本，供渠道级调度使用。

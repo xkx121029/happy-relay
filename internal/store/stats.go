@@ -64,12 +64,26 @@ type ProviderStat struct {
 }
 
 // ModelStats 返回最近 days 天里按模型聚合的用量排行。
+// ModelStats 返回最近 days 天里按模型聚合的用量排行。
+// 数据来自「usage_daily 归档 + usage_logs 现存明细」的合并：
+// 明细被条数上限裁掉的天数仍然能从归档里读到，排行不会凭空缩水。
 func (s *Store) ModelStats(days int) ([]ModelStat, error) {
-	rows, err := s.db.Query(`SELECT model,COUNT(*),
-		COALESCE(SUM(CASE WHEN status>=400 OR error<>'' THEN 1 ELSE 0 END),0),
-		COALESCE(SUM(prompt_tokens+completion_tokens),0),COALESCE(SUM(cost),0),COALESCE(AVG(latency_ms),0)
-		FROM usage_logs WHERE created_at>=? GROUP BY model ORDER BY COUNT(*) DESC LIMIT 20`,
-		daysAgoStart(days))
+	start := daysAgoStart(days) // 明细按 RFC3339 比较
+	day := start[:10]           // 归档表只存到天
+	rows, err := s.db.Query(`SELECT model, COALESCE(SUM(calls),0), COALESCE(SUM(failed),0),
+		COALESCE(SUM(tokens),0), COALESCE(SUM(cost_sum),0),
+		CASE WHEN SUM(calls)>0 THEN SUM(lat_sum)*1.0/SUM(calls) ELSE 0 END
+		FROM (
+			SELECT model, COUNT(*) AS calls,
+				COALESCE(SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END),0) AS failed,
+				COALESCE(SUM(prompt_tokens+completion_tokens),0) AS tokens,
+				COALESCE(SUM(cost),0) AS cost_sum,
+				COALESCE(SUM(latency_ms),0) AS lat_sum
+			FROM usage_logs WHERE created_at>=? GROUP BY model
+			UNION ALL
+			SELECT model, calls, failed, prompt_tokens+completion_tokens, cost_sum, latency_ms_sum
+			FROM usage_daily WHERE date>=?
+		) GROUP BY model ORDER BY 2 DESC LIMIT 20`, start, day)
 	if err != nil {
 		return nil, err
 	}
@@ -86,12 +100,24 @@ func (s *Store) ModelStats(days int) ([]ModelStat, error) {
 }
 
 // ProviderStats 返回最近 days 天里按渠道聚合的用量排行。
+// ProviderStats 返回最近 days 天里按渠道聚合的用量排行。
+// 同样合并「归档 + 明细」，明细被裁掉的历史渠道不会从榜上消失。
 func (s *Store) ProviderStats(days int) ([]ProviderStat, error) {
-	rows, err := s.db.Query(`SELECT provider_name,COUNT(*),
-		COALESCE(SUM(CASE WHEN status>=400 OR error<>'' THEN 1 ELSE 0 END),0),
-		COALESCE(SUM(cost),0),COALESCE(AVG(latency_ms),0)
-		FROM usage_logs WHERE created_at>=? AND provider_name<>'' GROUP BY provider_name
-		ORDER BY COUNT(*) DESC LIMIT 20`, daysAgoStart(days))
+	start := daysAgoStart(days)
+	day := start[:10]
+	rows, err := s.db.Query(`SELECT provider_name, COALESCE(SUM(calls),0), COALESCE(SUM(failed),0),
+		COALESCE(SUM(cost_sum),0),
+		CASE WHEN SUM(calls)>0 THEN SUM(lat_sum)*1.0/SUM(calls) ELSE 0 END
+		FROM (
+			SELECT provider_name, COUNT(*) AS calls,
+				COALESCE(SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END),0) AS failed,
+				COALESCE(SUM(cost),0) AS cost_sum,
+				COALESCE(SUM(latency_ms),0) AS lat_sum
+			FROM usage_logs WHERE created_at>=? AND provider_name<>'' GROUP BY provider_name
+			UNION ALL
+			SELECT provider_name, calls, failed, cost_sum, latency_ms_sum
+			FROM usage_daily WHERE date>=? AND provider_name<>''
+		) GROUP BY provider_name ORDER BY 2 DESC LIMIT 20`, start, day)
 	if err != nil {
 		return nil, err
 	}
@@ -118,10 +144,22 @@ type MetricRow struct {
 
 // MetricRows 汇总全量调用日志，供 Prometheus 指标导出。
 func (s *Store) MetricRows() ([]MetricRow, error) {
-	rows, err := s.db.Query(`SELECT capability,model,
-		CASE WHEN status>=400 OR error<>'' THEN 'error' ELSE 'ok' END,
-		COUNT(*),COALESCE(AVG(latency_ms),0)
-		FROM usage_logs GROUP BY capability,model ORDER BY capability,model`)
+	// 归档表按「天 × 能力 × 模型 × 渠道」存，这里再按「能力 × 模型 × 状态」合并：
+	// ok 组的延迟 = 总延迟 - 失败延迟，error 组单列。明细被裁掉的天数不会从指标里消失。
+	rows, err := s.db.Query(`SELECT capability, model, status,
+		COALESCE(SUM(calls),0),
+		CASE WHEN SUM(calls)>0 THEN SUM(lat_sum)*1.0/SUM(calls) ELSE 0 END
+		FROM (
+			SELECT capability, model,
+				CASE WHEN status>=400 THEN 'error' ELSE 'ok' END AS status,
+				COUNT(*) AS calls, COALESCE(SUM(latency_ms),0) AS lat_sum
+			FROM usage_logs GROUP BY 1,2,3
+			UNION ALL
+			SELECT capability, model, 'ok', calls-failed,
+				latency_ms_sum-fail_latency_ms_sum FROM usage_daily
+			UNION ALL
+			SELECT capability, model, 'error', failed, fail_latency_ms_sum FROM usage_daily
+		) GROUP BY capability, model, status ORDER BY capability, model, status`)
 	if err != nil {
 		return nil, err
 	}
@@ -328,9 +366,21 @@ func (s *Store) ImportAll(b *Backup) (*ImportSummary, error) {
 // ProviderCallsSince 统计每个渠道自 since（RFC3339）起的调用次数。
 // 概览页用它回答「这个号今天到底有没有真的在干活」——
 // 光看「启用」状态不够，一个绑了 11 个渠道的模型可能轮不到它。
+//
+// 归档表的精度是天，所以归档段按 date>=substr(since,1,10) 取。现有两个调用方
+// 都传「今天 0 点」，正好等价；若将来传当天中间的时刻，会多算当天已归档的部分
+// ——宁可多算也不要因为明细被裁而显示 0。
 func (s *Store) ProviderCallsSince(since string) (map[string]int, error) {
-	rows, err := s.db.Query(`SELECT provider_name,COUNT(*) FROM usage_logs
-		WHERE created_at>=? AND provider_name<>'' GROUP BY provider_name`, since)
+	if since == "" {
+		return map[string]int{}, nil
+	}
+	rows, err := s.db.Query(`SELECT provider_name,SUM(n) FROM (
+		SELECT provider_name,COUNT(*) AS n FROM usage_logs
+			WHERE created_at>=? AND provider_name<>'' GROUP BY provider_name
+		UNION ALL
+		SELECT provider_name,calls AS n FROM usage_daily
+			WHERE date>=substr(?,1,10) AND provider_name<>''
+	) GROUP BY provider_name`, since, since)
 	if err != nil {
 		return nil, err
 	}
@@ -354,15 +404,78 @@ type DayUsage struct {
 	Failed int64  `json:"failed"`
 }
 
+// ModelDayPoint 是「某模型在某天」的一个点，用于折线图。
+type ModelDayPoint struct {
+	Date   string `json:"date"` // 2006-01-02
+	Model  string `json:"model"`
+	Calls  int64  `json:"calls"`
+	Failed int64  `json:"failed"`
+	Tokens int64  `json:"tokens"`
+}
+
+// ModelDailySeries 返回最近 days 天里按「模型 × 日」展开的调用时序，
+// 只取调用量最高的 topN 个模型（其余模型画进折线图只会糊成一团）。
+//
+// 与 ModelStats 同一口径：usage_daily 归档 + usage_logs 现存明细，
+// 明细被条数上限裁掉的历史天数仍然有数据。
+// 后端只返回有数据的天，缺天由前端补齐为 0（后端补零要多一次循环，没必要）。
+func (s *Store) ModelDailySeries(days, topN int) ([]ModelDayPoint, error) {
+	if days <= 0 {
+		days = 7
+	}
+	if topN <= 0 {
+		topN = 8
+	}
+	start := daysAgoStart(days)
+	day := start[:10]
+	rows, err := s.db.Query(`SELECT d, model, COALESCE(SUM(calls),0), COALESCE(SUM(failed),0), COALESCE(SUM(tokens),0)
+		FROM (
+			SELECT SUBSTR(created_at,1,10) AS d, model, COUNT(*) AS calls,
+				COALESCE(SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END),0) AS failed,
+				COALESCE(SUM(prompt_tokens+completion_tokens),0) AS tokens
+			FROM usage_logs WHERE created_at>=? GROUP BY d, model
+			UNION ALL
+			SELECT date, model, calls, failed, prompt_tokens+completion_tokens
+			FROM usage_daily WHERE date>=?
+		)
+		WHERE model IN (
+			SELECT model FROM (
+				SELECT model, COUNT(*) AS calls FROM usage_logs WHERE created_at>=? GROUP BY model
+				UNION ALL
+				SELECT model, calls FROM usage_daily WHERE date>=?
+			) GROUP BY model ORDER BY SUM(calls) DESC LIMIT ?
+		)
+		GROUP BY d, model ORDER BY d, model`, start, day, start, day, topN)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ModelDayPoint{}
+	for rows.Next() {
+		var it ModelDayPoint
+		if err := rows.Scan(&it.Date, &it.Model, &it.Calls, &it.Failed, &it.Tokens); err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
 // DailyUsage 返回最近 days 天（含今天）逐日的调用量与失败量，按天升序。
 // 供日报做趋势条与环比。
 func (s *Store) DailyUsage(days int) ([]DayUsage, error) {
 	if days <= 0 {
 		days = 7
 	}
-	rows, err := s.db.Query(`SELECT SUBSTR(created_at,1,10) AS d,COUNT(*),
-		COALESCE(SUM(CASE WHEN status>=400 OR error<>'' THEN 1 ELSE 0 END),0)
-		FROM usage_logs WHERE created_at>=? GROUP BY d ORDER BY d`, daysAgoStart(days))
+	start := daysAgoStart(days)
+	day := start[:10]
+	rows, err := s.db.Query(`SELECT d, COALESCE(SUM(calls),0), COALESCE(SUM(failed),0) FROM (
+		SELECT SUBSTR(created_at,1,10) AS d, COUNT(*) AS calls,
+			COALESCE(SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END),0) AS failed
+		FROM usage_logs WHERE created_at>=? GROUP BY d
+		UNION ALL
+		SELECT date, calls, failed FROM usage_daily WHERE date>=?
+	) GROUP BY d ORDER BY d`, start, day)
 	if err != nil {
 		return nil, err
 	}

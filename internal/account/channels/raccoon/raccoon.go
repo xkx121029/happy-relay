@@ -46,16 +46,27 @@ func host(acc *channel.Account) string {
 }
 
 func authHeaders(acc *channel.Account) map[string]string {
-	return map[string]string{
+	h := map[string]string{
 		"Accept":             "application/json",
 		"Content-Type":       "application/json",
-		"Authorization":      "Bearer " + acc.GetToken(),
-		"X-Org-Code":         acc.OrgCode,
 		"X-Raccoon-Language": "zh",
 		"X-Client-Platform":  acc.Conf("clientPlatform", defaultPlatform),
 		"X-Client-Version":   acc.Conf("appVersion", defaultAppVer),
 		"User-Agent":         acc.Conf("ua", defaultUA),
 	}
+	// 网页登录（Cookie 兜底）拿不到组织码，个人账号不带头也能通；企业组织码仍可凭据粘贴补。
+	if acc.OrgCode != "" {
+		h["X-Org-Code"] = acc.OrgCode
+	}
+	// Bearer：显式 token 优先，其次网页版 xhx_token。
+	if tok := bearerOf(acc); tok != "" {
+		h["Authorization"] = "Bearer " + tok
+	}
+	// 网页版会话 Cookie 一并带上（部分端点认 Cookie 会话，带上无害）。
+	if acc.Cookie != "" {
+		h["Cookie"] = acc.Cookie
+	}
+	return h
 }
 
 // Chat 聊天反代：system 提到 messages[0]，thinking 放进 extra_body。
@@ -93,11 +104,18 @@ func (a *Adapter) Chat(ctx context.Context, acc *channel.Account, req *oai.Reque
 	h := map[string]string{
 		"Accept":             "text/event-stream",
 		"Content-Type":       "application/json",
-		"Authorization":      "Bearer " + acc.GetToken(),
 		"X-Raccoon-Language": "zh",
 		"X-Client-Platform":  acc.Conf("clientPlatform", defaultPlatform),
 		"User-Agent":         acc.Conf("ua", defaultUA),
-		"X-Org-Code":         acc.OrgCode,
+	}
+	if acc.OrgCode != "" {
+		h["X-Org-Code"] = acc.OrgCode
+	}
+	if tok := bearerOf(acc); tok != "" {
+		h["Authorization"] = "Bearer " + tok
+	}
+	if acc.Cookie != "" {
+		h["Cookie"] = acc.Cookie
 	}
 	b, _ := util.MarshalNoEscape(body)
 	resp, err := httpx.DoStream(ctx, http.MethodPost, host(acc)+acc.Conf("epChat", epChat), h, b)
@@ -171,14 +189,36 @@ func multiplier(it map[string]any) string {
 
 var refreshTokenRe = regexp.MustCompile(`(?:^|;)\s*raccoon_refresh_token=([^;]+)`)
 
-// Refresh 换票（先从 Cookie 里找 refresh_token）。
+// xhxTokenRe 网页版登录态：官方网页把 access token 种在 xhx_token Cookie（JS 可读），
+// 桌面客户端那套 raccoon_refresh_token 网页登录不种（2026-12-05 用户实测 Cookie 清单）。
+var xhxTokenRe = regexp.MustCompile(`(?:^|;)\s*xhx_token=([^;]+)`)
+
+// cookieVal 从 acc.Cookie 里抠指定名字的值。
+func cookieVal(acc *channel.Account, name string) string {
+	re := regexp.MustCompile(`(?:^|;)\s*` + regexp.QuoteMeta(name) + `=([^;]+)`)
+	if m := re.FindStringSubmatch(acc.Cookie); len(m) == 2 {
+		return m[1]
+	}
+	return ""
+}
+
+// bearerOf 取请求用的 Bearer token：显式 token 优先，其次网页版 xhx_token Cookie。
+func bearerOf(acc *channel.Account) string {
+	if tok := acc.GetToken(); tok != "" {
+		return tok
+	}
+	return cookieVal(acc, "xhx_token")
+}
+
+// Refresh 换票（先从 Cookie 里找 refresh_token；网页登录只有 xhx_token 时
+// 也尝试拿它换——格式不符会被上游拒绝，调用方应容忍失败继续用 Cookie 直连）。
 func (a *Adapter) Refresh(ctx context.Context, acc *channel.Account) (*channel.TokenSet, error) {
 	rt := ""
 	if m := refreshTokenRe.FindStringSubmatch(acc.Cookie); len(m) == 2 {
 		rt = m[1]
 	}
 	if rt == "" {
-		rt = util.NonEmpty(acc.RefreshToken, acc.GetToken())
+		rt = util.NonEmpty(acc.RefreshToken, cookieVal(acc, "xhx_token"), acc.GetToken())
 	}
 	body, _ := util.MarshalNoEscape(map[string]any{"refresh_token": rt})
 	h := map[string]string{
@@ -186,7 +226,9 @@ func (a *Adapter) Refresh(ctx context.Context, acc *channel.Account) (*channel.T
 		"Accept":            "application/json",
 		"User-Agent":        acc.Conf("ua", defaultUA),
 		"X-Client-Platform": acc.Conf("clientPlatform", defaultPlatform),
-		"Authorization":     "Bearer " + acc.GetToken(),
+	}
+	if tok := bearerOf(acc); tok != "" {
+		h["Authorization"] = "Bearer " + tok
 	}
 	if strings.Contains(acc.Cookie, "=") {
 		h["Cookie"] = acc.Cookie

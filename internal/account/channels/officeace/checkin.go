@@ -40,7 +40,13 @@ func (*checkiner) Checkin(ctx context.Context, acc *channel.Account) (*channel.C
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("签到失败 HTTP %d：%s", resp.StatusCode, string(data[:minO(len(data), 200)]))
+		// 「未订购套餐」是账号事实（该号没有可领奖励的套餐），不是故障——
+		// 按无活动处理置 off，否则每 30 分钟撞一次 403 永远重试（2026-12-06）。
+		body := string(data[:minO(len(data), 200)])
+		if resp.StatusCode == http.StatusForbidden || strings.Contains(body, "未订购") {
+			return &channel.CheckinResult{Status: channel.CheckinNoActivity, Detail: "该账号未订购套餐，无签到奖励"}, nil
+		}
+		return nil, fmt.Errorf("签到失败 HTTP %d：%s", resp.StatusCode, body)
 	}
 	var root struct {
 		Code      int `json:"code"`

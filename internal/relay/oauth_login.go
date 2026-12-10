@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -72,9 +73,10 @@ type oauthStartResult struct {
 	skew     int64
 
 	// codearts
-	ticketID  string
-	secret    string
-	challenge string
+	ticketID     string
+	secret       string
+	challenge    string
+	loopbackPort int
 
 	// trae
 	machineID string
@@ -253,8 +255,19 @@ func officeacePoll(ctx context.Context, sess *oauthStartResult) (*AccountLoginRe
 // codearts（华为云码道）
 // ---------------------------------------------------------------------------
 
+// codeartsLoopbackPort 镜像桌面客户端的首选本地回环端口（C0763.java:1957）。
+const codeartsLoopbackPort = 12800
+
+// codeartsLoopbackRedirect 授权完成后浏览器会被重定向到的回环地址。
+// 我们并不监听它——浏览器打不开是预期行为，用户把地址栏链接粘回来即可。
+func codeartsLoopbackRedirect() string {
+	return fmt.Sprintf("http://127.0.0.1:%d/oauth/callback", codeartsLoopbackPort)
+}
+
 // codeartsStart：本地生成 ticket_id/secret/PKCE/JWK，构造授权 URL。
 // 解包：C0763.java:1929-2011（回环+ticket/secret/PKCE/JWK），:1990（授权 URL）
+// 授权 URL 逐参数镜像官方客户端（port/state/plugin-name 都要带，缺了
+// 授权页可能不给绑定 ticket——2026-12-05 授权完成后 ticket 轮询永远 pending）。
 func codeartsStart(ctx context.Context) (*oauthStartResult, error) {
 	ticketID := uuid()
 	secret, err := randomURLSafe(16)
@@ -265,28 +278,36 @@ func codeartsStart(ctx context.Context) (*oauthStartResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	oauthState, err := randomURLSafe(32)
+	if err != nil {
+		return nil, err
+	}
 	challenge := b64url(sha256Bytes([]byte(verifier)))
 	key, err := NewDPoPKey()
 	if err != nil {
 		return nil, err
 	}
-	// 授权 URL：用 ticket_id + secret 模式（不依赖本地回环端口）。
 	q := url.Values{
 		"theme":                 {"2"},
 		"locale":                {"zh-cn"},
 		"uri_scheme":            {"codearts-agent"},
 		"client_id":             {codeartsCID},
+		"port":                  {strconv.Itoa(codeartsLoopbackPort)},
 		"code_challenge":        {challenge},
 		"code_challenge_method": {"SHA-256"}, // 华为 IAM 认字面量 "SHA-256"（C0763.java:1990）
 		"ticket_id":             {ticketID},
-		"auth_callback_url":     {codeartsHost + "/oauth/callback"},
+		"auth_callback_url":     {codeartsLoopbackRedirect()},
+		"state":                 {oauthState},
+		"plugin-name":           {"snap_vscode"},
+		"plugin-version":        {"1.0.0"},
 	}
 	authURL := codeartsAuthorize + "?" + q.Encode()
 	return &oauthStartResult{
 		authURL: authURL, interval: 3, expiresIn: 600,
-		hint:  "在弹出的华为云授权页登录并同意；本页会自动获取凭据",
-		state: codeartsCID, verifier: verifier, jwk: key.JWKJSON,
+		hint:  "在弹出的华为云授权页登录并同意；授权完成后浏览器跳到打不开的 127.0.0.1 地址属正常，本页会自动获取凭据（也可手动粘贴地址栏链接）",
+		state: oauthState, verifier: verifier, jwk: key.JWKJSON,
 		ticketID: ticketID, secret: secret, challenge: challenge,
+		loopbackPort: codeartsLoopbackPort,
 	}, nil
 }
 
@@ -346,6 +367,90 @@ func codeartsPoll(ctx context.Context, sess *oauthStartResult) (*AccountLoginRes
 	blob := map[string]any{
 		"ak": ak, "sk": sk, "st": st, "exp": exp, "rt": rt,
 		"cv": sess.verifier, "jwk": sess.jwk,
+		"uid": res.UserID, "nick": res.UserName, "cid": codeartsCID,
+	}
+	if b, e := json.Marshal(blob); e == nil {
+		res.Cookie = string(b)
+	}
+	return res, nil
+}
+
+// codeartsExchange 用授权码直接向华为 STS 换凭据——官方桌面客户端的主路径。
+// 解包：m4249（C0763.java:1380-1445）：POST sts /v1/oauth2/tokens，
+// form: client_id/code/code_verifier/grant_type/redirect_uri + DPoP 头；
+// 响应解析：m4239（:1015）：access_key_id/secret_access_key/security_token/expiration。
+// 使用场景：授权完成后浏览器被重定向到 127.0.0.1 回环（桌面客户端行为），
+// 用户把地址栏链接粘回来，服务端用会话里保存的 verifier/JWK 完成换票。
+func codeartsExchange(ctx context.Context, o *oauthStartResult, code string) (*AccountLoginResult, error) {
+	tokURL := "https://sts.cn-north-4.myhuaweicloud.com/v1/oauth2/tokens"
+	key, err := DPoPKeyFromJWK(o.jwk)
+	if err != nil {
+		return nil, fmt.Errorf("DPoP 密钥恢复失败：%w", err)
+	}
+	dp, err := key.SignDPoP(http.MethodPost, tokURL, time.Now().Unix())
+	if err != nil {
+		return nil, fmt.Errorf("DPoP 签名失败：%w", err)
+	}
+	redirect := codeartsLoopbackRedirect()
+	if o.loopbackPort > 0 && o.loopbackPort != codeartsLoopbackPort {
+		redirect = fmt.Sprintf("http://127.0.0.1:%d/oauth/callback", o.loopbackPort)
+	}
+	form := []byte(url.Values{
+		"client_id":     {codeartsCID},
+		"code":          {code},
+		"code_verifier": {o.verifier},
+		"grant_type":    {"authorization_code"},
+		"redirect_uri":  {redirect},
+	}.Encode())
+	resp, data, err := httpx.Do(ctx, http.MethodPost, tokURL, map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"DPoP":         dp,
+		"Accept":       "application/json",
+	}, form)
+	if err != nil {
+		return nil, fmt.Errorf("STS 换票网络异常：%w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("STS 换票 HTTP %d：%s（授权码可能已被使用或过期，请重新授权）", resp.StatusCode, truncate(string(data), 160))
+	}
+	var root map[string]any
+	if err := json.Unmarshal(data, &root); err != nil {
+		return nil, fmt.Errorf("STS 响应非 JSON：%s", truncate(string(data), 120))
+	}
+	// 响应形状与 ticket 轮询一致：credential / credentials / result / 顶层四种包装。
+	cred := jx.Map(root["credentials"])
+	if cred == nil {
+		cred = jx.Map(root["credential"])
+	}
+	if cred == nil {
+		if arr := jx.Maps(root, "credentials"); len(arr) > 0 {
+			cred = arr[0]
+		}
+	}
+	if cred == nil {
+		cred = jx.Map(root["result"])
+	}
+	if cred == nil {
+		cred = root
+	}
+	ak := firstNonEmpty(jx.Str(cred, "access_key_id"), jx.Str(cred, "accessKeyId"), jx.Str(cred, "access"))
+	sk := firstNonEmpty(jx.Str(cred, "secret_access_key"), jx.Str(cred, "secretAccessKey"), jx.Str(cred, "secret"))
+	st := firstNonEmpty(jx.Str(cred, "security_token"), jx.Str(cred, "securityToken"), jx.Str(cred, "securitytoken"))
+	if ak == "" || sk == "" {
+		return nil, fmt.Errorf("STS 响应缺凭据字段：%s", truncate(string(data), 160))
+	}
+	exp := firstNonEmpty(jx.Str(cred, "expiration"), jx.Str(cred, "expires_at"), jx.Str(cred, "expiresAt"))
+	rt := firstNonEmpty(jx.Str(root, "refresh_token"), jx.Str(cred, "refresh_token"))
+	res := &AccountLoginResult{
+		AccessToken:  ak,
+		RefreshToken: rt,
+		UserID:       firstNonEmpty(jx.Str(root, "user_id"), jx.Str(root, "uid"), jx.Str(cred, "user_id")),
+		UserName:     firstNonEmpty(jx.Str(root, "user_name"), jx.Str(root, "nickname"), "华为云"),
+		ExpiresAt:    exp,
+	}
+	blob := map[string]any{
+		"ak": ak, "sk": sk, "st": st, "exp": exp, "rt": rt,
+		"cv": o.verifier, "jwk": o.jwk,
 		"uid": res.UserID, "nick": res.UserName, "cid": codeartsCID,
 	}
 	if b, e := json.Marshal(blob); e == nil {

@@ -14,8 +14,93 @@ import (
 // 这条链路每一步都依赖模型老老实实给 ask 卡；只要它少写一个字段，
 // 用户就卡在「没有下一步可点」的死路上。所以卡片的最终解释权在后端。
 
-// wantSecretRe 判断回复是否在向用户要秘钥（用于补 secret 引导卡）。
-var wantSecretRe = regexp.MustCompile(`(?i)(秘钥|密钥|api[\s_-]?key|token)`)
+// demandSecretRe 判断回复是否在「向用户索要」秘钥。
+//
+// 旧版是 (秘钥|密钥|api key|token) 裸匹配：回复里只要出现这些词就补一张
+// 秘钥输入框。实测后果很糟——模型解释「这个服务需要 API key」、回答
+// 「秘钥怎么配」、叙述「我没有你的 token」，界面都会莫名弹出输入框，
+// 用户以为流程卡在了要秘钥这一步，反复填也推进不下去。
+// 现在必须同时出现「祈使/询问」语式，且排除否定语境。
+var demandSecretRe = regexp.MustCompile(`(?i)` +
+	`(?:把|将|粘贴|提供|输入|填写|发送|发我|给我|告诉我|补充|补上)[^。！？!?\n]{0,24}(?:秘钥|密钥|api[\s_-]?key|sk-)` +
+	`|(?:秘钥|密钥|api[\s_-]?key)[^。！？!?\n]{0,12}(?:是|在哪|多少|发一下|提供一下|给我|是什么|呢)` +
+	`|(?:请|麻烦)[^。！？!?\n]{0,14}(?:秘钥|密钥|api[\s_-]?key|sk-)`)
+
+// noSecretNeededRe 否定语境：提到这些词但明确表示不需要，此时绝不能补卡。
+var noSecretNeededRe = regexp.MustCompile(`(?i)(?:不需要|无需|不用|不必|已经有|已有|不需要再|无需再)[^。！？!?\n]{0,14}(?:秘钥|密钥|api[\s_-]?key|token)`)
+
+// wantsSecret 判断回复是否真的在索要秘钥（而不是仅仅提到这个词）。
+func wantsSecret(reply string) bool {
+	if noSecretNeededRe.MatchString(reply) {
+		return false
+	}
+	return demandSecretRe.MatchString(reply)
+}
+
+// upstreamURLRe 识别对话里出现过的上游地址。
+var upstreamURLRe = regexp.MustCompile(`(?i)https?://[^\s"'）)，。]+`)
+
+// inUpstreamFlow 判断对话是否处在「接入某个上游服务」这件事上。
+//
+// 给「凭一句回复就补 secret 卡」加这道门槛：闲聊里提到 API key 不该弹输入框。
+// 判据是历史里出现过上游地址、或用户刚交过秘钥（说明流程进行中）。
+func inUpstreamFlow(history []relay.ChatMessage) bool {
+	for _, m := range history {
+		if secretHandoffRe.MatchString(strings.TrimSpace(m.Content)) {
+			return true
+		}
+		if upstreamURLRe.MatchString(m.Content) {
+			return true
+		}
+	}
+	return false
+}
+
+// allLookLikeModelIDs 粗判一组选项是不是「上游模型 id 清单」。
+//
+// 用途：没探测过上游时，模型给出选择卡有两种可能——
+//   - 编造的模型清单（用户勾了也建不出来，必须改成要秘钥）；
+//   - 正常业务询问（「选方案 1 还是方案 2」），必须原样保留。
+//
+// 模型 id 基本是 ASCII + 版本号/供应商前缀（gpt-4o、deepseek-chat、glm-4.7、
+// qwen2.5:7b），业务选项基本是中文短句。按这个差异区分，避免把正常的选择卡
+// 误改成秘钥框（这正是「总是弹出秘钥输入框」的直接原因）。
+func allLookLikeModelIDs(opts []string) bool {
+	if len(opts) == 0 {
+		return false
+	}
+	for _, o := range opts {
+		if !looksLikeModelID(o) {
+			return false
+		}
+	}
+	return true
+}
+
+func looksLikeModelID(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" || len([]rune(s)) > 80 {
+		return false
+	}
+	lower := strings.ToLower(s)
+	// 含空白的基本是自然语言选项（"Option A: merge in place"），不是模型 id。
+	if strings.ContainsAny(lower, " \t") {
+		return false
+	}
+	if strings.ContainsAny(lower, "-:/@") {
+		return true
+	}
+	letters := 0
+	for _, c := range lower {
+		if c >= 0x4e00 && c <= 0x9fff {
+			return false // 含中文：是业务选项，不是模型 id
+		}
+		if c >= 'a' && c <= 'z' {
+			letters++
+		}
+	}
+	return letters >= 2
+}
 
 // secretHandoffRe 判断用户这条消息是不是「刚把秘钥交过来」。
 // 引导卡的秘钥提交会带上"秘钥："前缀，正是探测前的那个交接点。
@@ -66,10 +151,15 @@ func historyProbed(history []relay.ChatMessage) bool {
 //  3. 已经带了能用的卡 → 原样返回，不干预。
 //
 // 返回 nil 表示「不需要挂卡」。
-func (s *Server) repairAsk(ask *agentAsk, reply string, probeModels []string, needChoice, probed, wrote bool) *agentAsk {
+//
+// 重要边界：模型自己给出的 choice 卡，只有在「选项明显是编造的模型清单」时才会
+// 被改掉。业务性质的询问（选方案 A/B、要不要继续）必须原样保留——早期版本
+// 无条件把「没探测过的 choice 卡」改成 secret 卡，导致用户问「选哪个方案」
+// 也会弹出秘钥输入框。
+func (s *Server) repairAsk(ask *agentAsk, reply string, probeModels []string, needChoice, probed, wrote bool, history []relay.ChatMessage) *agentAsk {
 	// 已经真动过手、并且汇报的是"完成"：这是终局答复，绝不能再挂引导卡
 	//（否则用户会看到"接入完成"下面还摆着一个要填秘钥的框）。
-	if ask == nil && wrote && doneClaimRe.MatchString(reply) {
+	if wrote && doneClaimRe.MatchString(reply) {
 		return nil
 	}
 	// 归一化 kind：模型有时写成 select/choice_list/input 之类，前端只认
@@ -81,45 +171,68 @@ func (s *Server) repairAsk(ask *agentAsk, reply string, probeModels []string, ne
 		case "choice":
 			ask.Kind = "choice"
 		case "":
-			// 缺 kind：按上下文补一个（下面统一处理）
+			if len(ask.Options) > 0 {
+				ask.Kind = "choice"
+			} else {
+				ask.Kind = "secret"
+			}
 		default:
-			if len(probeModels) > 0 {
+			if len(probeModels) > 0 || len(ask.Options) > 0 {
 				ask.Kind = "choice"
 			} else {
 				ask.Kind = "secret"
 			}
 		}
 	}
-	if ask != nil && ask.Kind == "choice" && len(probeModels) > 0 {
-		// 选项与探测清单不符时以清单为准：探测结果才是唯一权威来源。
-		if !sameOptions(ask.Options, probeModels) {
+
+	// ---------- 模型给了选择卡 ----------
+	if ask != nil && ask.Kind == "choice" {
+		// 有探测清单且流程已到选模型这一步：以清单为准。
+		if len(probeModels) > 0 && (needChoice || probed) {
+			if !sameOptions(ask.Options, probeModels) {
+				ask.Options = probeModels
+				ask.Multi = true
+				ask.Label = firstNonEmptyStr(ask.Label, "选择要接入的模型")
+			}
+			return ask
+		}
+		// 没探测过：只有「选项全都是模型 id 形状」才认定是编造，改问秘钥。
+		if len(probeModels) == 0 && allLookLikeModelIDs(ask.Options) {
+			return &agentAsk{Kind: "secret", Label: "粘贴该服务的 API 秘钥", Placeholder: "sk-…"}
+		}
+		// 业务询问（选方案、要不要继续）→ 原样保留。
+		if len(ask.Options) > 0 {
+			return ask
+		}
+		// 有卡但没选项：退化成按上下文补一张能用的。
+		if len(probeModels) > 0 {
 			ask.Options = probeModels
 			ask.Multi = true
 			ask.Label = firstNonEmptyStr(ask.Label, "选择要接入的模型")
+			return ask
 		}
-		return ask
-	}
-	if ask != nil && ask.Kind == "choice" && len(probeModels) == 0 {
-		// 没有探测结果却给出选项卡：这些选项一定是模型凭空编的（用户也还没给秘钥，
-		// 根本无从探测）。丢掉它，直接改问秘钥，让流程回到正确的起点。
 		return &agentAsk{Kind: "secret", Label: "粘贴该服务的 API 秘钥", Placeholder: "sk-…"}
 	}
+
+	// ---------- 模型给了秘钥卡 ----------
 	if ask != nil && ask.Kind == "secret" {
 		return ask
 	}
-	// 没有可用的卡：按当前该要什么来补。
+
+	// ---------- 模型没给卡：按当前该要什么来补 ----------
 	if needChoice && len(probeModels) > 0 {
 		return &agentAsk{
 			Kind: "choice", Multi: true, Label: "选择要接入的模型",
 			Options: probeModels,
 		}
 	}
-	if wantSecretRe.MatchString(reply) {
+	// 凭一句回复补秘钥卡：既要真的在索要，又要确实处在接入流程里。
+	// 少了后半条，闲聊里提一句 token 就会弹输入框。
+	if wantsSecret(reply) && inUpstreamFlow(history) {
 		return &agentAsk{Kind: "secret", Label: "粘贴该服务的 API 秘钥", Placeholder: "sk-…"}
 	}
 	// 兜底：回复没有实质内容（空、只有引号或标点）——实测模型偶尔会回一句
 	// `""` 之类的退化内容，用户就卡在"没有下一步可点"的死路上。
-	// 只要上下文明显处在接入流程，就给一张能推进的卡。
 	if isDegenerateReply(reply) && (len(probeModels) > 0 || needChoice || probed) {
 		if len(probeModels) > 0 && needChoice {
 			return &agentAsk{Kind: "choice", Multi: true, Label: "选择要接入的模型", Options: probeModels}

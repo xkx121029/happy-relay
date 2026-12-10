@@ -63,9 +63,9 @@ type Provider struct {
 	// ForwardProxyID 把本渠道绑定到一条「中继自托管前向代理」（proxies 表）。
 	// 绑定后引擎自动把出口改写成 https://<中继>/p/<slug> 并注入 X-Proxy-Key，
 	// 密钥留服务端、不暴露给前端。0 表示不绑定。
-	ForwardProxyID int64            `json:"forward_proxy_id,omitempty"`
-	CreatedAt     string            `json:"created_at"`
-	UpdatedAt     string            `json:"updated_at"`
+	ForwardProxyID int64  `json:"forward_proxy_id,omitempty"`
+	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at"`
 
 	ModelCount int `json:"model_count,omitempty"`
 
@@ -75,13 +75,24 @@ type Provider struct {
 
 	// WBAuth 是派生给前端的 workbuddy 授权状态（不含令牌），由 scanProvider 填充。
 	WBAuth *WBAccountInfo `json:"wb_auth,omitempty"`
+
+	// AutoBan 是派生给前端的「自动禁用」摘要（凭据失效/额度耗尽），
+	// 由 scanProvider 从 Meta 派生；nil 表示未被自动禁用。
+	AutoBan *AutoBanInfo `json:"auto_ban,omitempty"`
+}
+
+// AutoBanInfo 是渠道自动禁用的对外摘要，不含任何密钥或上游原文。
+type AutoBanInfo struct {
+	Since  string `json:"since"`  // RFC3339，自动禁用时间
+	Reason string `json:"reason"` // 人话原因
+	Kind   string `json:"kind"`   // auth（凭据失效）| quota（额度耗尽）
 }
 
 // WBAccountInfo 是 workbuddy 渠道派生给面板展示的授权摘要（不含任何令牌）。
 type WBAccountInfo struct {
 	Authorized bool   `json:"authorized"`           // 是否已拿到 access_token
 	LoggingIn  bool   `json:"logging_in,omitempty"` // 是否有等待轮询的登录 state
-	Realm      string `json:"realm,omitempty"`       // cn | global
+	Realm      string `json:"realm,omitempty"`      // cn | global
 	Nickname   string `json:"nickname,omitempty"`
 	UID        string `json:"uid,omitempty"`
 	Domain     string `json:"domain,omitempty"`
@@ -256,7 +267,25 @@ func scanProvider(sc scanner) (Provider, error) {
 		p.AccountChannel = p.Meta["account_channel"]
 	}
 	p.WBAuth = deriveWBAuth(p.Meta)
+	p.AutoBan = deriveAutoBan(p.Meta)
 	return p, nil
+}
+
+// deriveAutoBan 从渠道 Meta 派生自动禁用摘要。
+// 与 WBAuth 一样走派生而非持久字段：Meta 里已有事实，前端只需要一个稳定形状。
+func deriveAutoBan(meta map[string]string) *AutoBanInfo {
+	if len(meta) == 0 {
+		return nil
+	}
+	since := strings.TrimSpace(meta["auto_disabled_at"])
+	if since == "" {
+		return nil
+	}
+	return &AutoBanInfo{
+		Since:  since,
+		Reason: meta["auto_disabled_reason"],
+		Kind:   meta["auto_disabled_kind"],
+	}
 }
 
 // deriveWBAuth 从渠道 Meta 派生给前端的授权摘要（不含任何令牌）。
@@ -552,6 +581,10 @@ type ModelConfig struct {
 	// RouteStrategy 决定一个对外模型绑定多个渠道时的调度方式：
 	// failover（默认，按绑定顺序逐个尝试）| round_robin | random
 	RouteStrategy string `json:"route_strategy,omitempty"`
+	// FailoverMaxProviders 是「一次调用最多尝试多少个渠道」的模型级上限。
+	// 0 表示用全局设置（settings 的 failover_max_providers，默认 0 不限）。
+	// 超过上限后不再尝试后续渠道，直接把已试过的渠道错误汇总返回。
+	FailoverMaxProviders int `json:"failover_max_providers,omitempty"`
 	// Tier 是模型档位，供 auto 自动路由按任务难度挑选：light | standard | pro。
 	// 留空时按上游模型名启发式推断。
 	Tier string `json:"tier,omitempty"`
@@ -602,6 +635,12 @@ type ModelConfig struct {
 	PriceIn    float64 `json:"price_in,omitempty"`    // 每 1K 输入 token 价格
 	PriceOut   float64 `json:"price_out,omitempty"`   // 每 1K 输出 token 价格
 	PriceImage float64 `json:"price_image,omitempty"` // 每张生成图片价格
+	// PriceCacheRead / PriceCacheWrite 是缓存命中 / 缓存写入的输入单价（每 1K）。
+	// 留空（0）时不计这部分，成本与旧版完全一致；填了才按缓存价格结算。
+	// 为什么要分开：开启 prompt caching 后，命中缓存的输入通常只有正常价的 10%，
+	// 全按 PriceIn 算会把成本虚高好几倍，排行榜也失真。
+	PriceCacheRead  float64 `json:"price_cache_read,omitempty"`
+	PriceCacheWrite float64 `json:"price_cache_write,omitempty"`
 }
 
 // 模型档位：auto 自动模型会按任务难度在对应档位里挑选。
@@ -627,6 +666,11 @@ const (
 type ModelInput struct {
 	ProviderID   int64  `json:"provider_id"`
 	UpstreamName string `json:"upstream_name"`
+	// Weight 是智能调度（再平衡）的手动权重：有效延迟 = 平均延迟 ÷ 权重。
+	// >1 提高被智能优选选中的概率，<1 惩罚（比如太快太稳但想省着用的号）。
+	// 0 / 1 都视为默认，不影响排序；只作用于 prefer_healthy / prefer_fast 的
+	// 延迟比较，不改变 failover 主备语义与劣质渠道沉底规则。
+	Weight float64 `json:"weight,omitempty"`
 	// InputModalities / OutputModalities 描述该上游模型接受的输入与产出的输出模态，
 	// 如 ["text","image"] / ["text"]。留空时按上游模型名与能力自动推断。
 	InputModalities  []string `json:"input_modalities,omitempty"`
@@ -764,6 +808,7 @@ func (m Model) AllInputs() []ModelInput {
 		out = append(out, ModelInput{
 			ProviderID:       in.ProviderID,
 			UpstreamName:     name,
+			Weight:           in.Weight,
 			InputModalities:  CleanModalities(in.InputModalities),
 			OutputModalities: CleanModalities(in.OutputModalities),
 		})
@@ -1089,6 +1134,7 @@ func cleanInputs(in []ModelInput) []ModelInput {
 		out = append(out, ModelInput{
 			ProviderID:       v.ProviderID,
 			UpstreamName:     upstream,
+			Weight:           v.Weight,
 			InputModalities:  CleanModalities(v.InputModalities),
 			OutputModalities: CleanModalities(v.OutputModalities),
 		})
@@ -1190,7 +1236,9 @@ type APIKey struct {
 func (s *Store) ListAPIKeys() ([]APIKey, error) {
 	rows, err := s.db.Query(`SELECT k.id,k.name,k.key,k.models,k.enabled,k.expires_at,k.remark,
 		k.created_at,k.last_used_at,k.rpm,k.daily_quota,k.daily_tokens,
-		(SELECT COUNT(*) FROM usage_logs l WHERE l.api_key_name=k.name) FROM api_keys k ORDER BY k.id DESC`)
+		(SELECT COUNT(*) FROM usage_logs l WHERE l.api_key_name=k.name)
+		+ COALESCE((SELECT SUM(calls) FROM usage_key_daily u WHERE u.api_key_name=k.name),0)
+		FROM api_keys k ORDER BY k.id DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -1395,7 +1443,7 @@ func (s *Store) repairOrphanModelInputs() {
 			break
 		}
 		items = append(items, item{id: modelID, primary: primary,
-			ids: cleanIDs(unmarshal(raw, []int64{})),
+			ids:    cleanIDs(unmarshal(raw, []int64{})),
 			inputs: unmarshal(rawInputs, []ModelInput{}), upstreamName: upstreamName})
 	}
 	rows.Close()

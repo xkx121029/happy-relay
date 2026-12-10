@@ -257,7 +257,7 @@ func ProviderPresets() []ProviderPreset {
 			ID:   "minimax",
 			Name: "MiniMax Agent",
 			Kind: KindAccount, AccountChannel: "minimax",
-			BaseURL: "https://agent.minimax.cn/mavis/api/v1/llm/v1",
+			BaseURL: "https://agent.minimax.cn",
 			Headers: map[string]string{
 				"Authorization":     "Bearer {{key}}",
 				"anthropic-version": "2023-06-01",

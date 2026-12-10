@@ -106,6 +106,9 @@ func checkUpstreamResponse(resp *http.Response) (*http.Response, error) {
 		StatusCode: resp.StatusCode,
 		Body:       string(raw),
 		Message:    fmt.Sprintf("上游返回 %d：%s", resp.StatusCode, detail),
+		// 429/503 常带 Retry-After：据此给该密钥/入口一个精确冷却，
+		// 比固定熔断时长更贴合上游真实的恢复节奏。
+		RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
 	}
 }
 

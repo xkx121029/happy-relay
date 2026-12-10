@@ -49,7 +49,15 @@ func (a *Adapter) ID() string { return "minimax" }
 func (a *Adapter) DefaultModel() string { return defaultModel }
 
 func host(acc *channel.Account) string {
-	return strings.TrimRight(acc.Conf("host", defaultHost), "/")
+	// host 必须剥到 scheme://域名：用户可能把带 API 路径的 base_url
+	// （如 https://agent.minimax.cn/mavis/api/v1/llm/v1）填进来，
+	// 而本渠道所有端点都是根域下的固定路径，路径叠加会打进 MiniMax
+	// 开放平台路由 → 50115 direct_route_not_configured（2026-12-05 事故）。
+	h := strings.TrimRight(acc.Conf("host", defaultHost), "/")
+	if u, err := url.Parse(h); err == nil && u.Scheme != "" && u.Host != "" {
+		h = u.Scheme + "://" + u.Host
+	}
+	return h
 }
 
 func authHost(acc *channel.Account) string {
@@ -121,7 +129,15 @@ func (a *Adapter) Chat(ctx context.Context, acc *channel.Account, req *oai.Reque
 		resp.Body.Close()
 		return nil, channel.ParseUpstreamError(resp.StatusCode, resp.Header, data)
 	}
-	return &channel.Stream{ContentType: "text/event-stream", Body: resp.Body}, nil
+	// mavis /messages 返回的是 Anthropic 风格 SSE（message_start/content_block_delta…），
+	// 中继聚合层只认 OpenAI 分片，必须翻译（2026-12-05：没翻译导致正文恒为空）。
+	return &channel.Stream{
+		ContentType: "text/event-stream",
+		Body:        resp.Body,
+		Translate: func(w io.Writer, r io.Reader) error {
+			return oai.TranslateAnthropicSSE(w, r, req.Model())
+		},
+	}, nil
 }
 
 // convertRequest 把 OpenAI 请求转成 Mavis（Anthropic 风格）。

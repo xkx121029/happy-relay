@@ -1,10 +1,12 @@
 package relay
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"strings"
@@ -113,6 +115,12 @@ func (a *OpenAIAdapter) Chat(ctx context.Context, up Upstream, m store.Model, in
 	// 否则上游会返回完整 JSON，调用方误以为自己拿到了流式响应。
 	if in.Stream && emit != nil {
 		body["stream"] = true
+		// 主流 OpenAI 兼容上游默认不在流里返回 usage，必须显式声明；
+		// 否则 consumeStream 解析不到 token，调用日志会记成 0 输出。
+		// 客户端自己带了 stream_options 时尊重客户端（如 include_usage=false）。
+		if _, ok := body["stream_options"]; !ok {
+			body["stream_options"] = map[string]any{"include_usage": true}
+		}
 	}
 	resp, err := doJSON(ctx, up, "POST", a.url(up, "/chat/completions"), authHeader(up), body)
 	if err != nil {
@@ -125,15 +133,64 @@ func (a *OpenAIAdapter) Chat(ctx context.Context, up Upstream, m store.Model, in
 	if err != nil {
 		return nil, err
 	}
+	if ue := upstreamErrorFromEnvelope(raw); ue != nil {
+		return nil, ue
+	}
 	return parseOpenAIChat(raw, m.Name), nil
 }
 
 // consumeStream 逐条读取上游 SSE，把增量回调给上层。
 // 上游已是 OpenAI 格式，这里做归一化后转发，未知字段直接丢弃。
 // 包级函数：WorkBuddyAdapter（官方上游同为 OpenAI 兼容 SSE）也复用它。
+//
+// 关键兜底：部分 OpenAI 兼容上游（尤其是套了 CDN / 网关 / 老旧自建服务）即使
+// 收到 stream:true 也会忽略它，直接回一个完整的 JSON 对象。此前这里无条件按
+// SSE 解析，bufio.Scanner 读到的整行不以 "data:" 开头，被全部丢弃，最终
+// out.Content / out.Usage 全空——客户端只收到 role+结束帧（看起来「零输出」），
+// 调用日志记 0 token，而上游明明正常回复了。这里先 peek 首行判断实际形态：
+// 是 JSON 就走非流式解析，并把整段内容作为一帧 emit，保证客户端和日志都有内容。
 func consumeStream(resp *http.Response, m store.Model, in *ChatInput, emit StreamFunc) (*ChatOutput, error) {
 	defer resp.Body.Close()
-	reader := newSSEReader(resp.Body)
+
+	// 用 bufio.Reader 预读一小段判断响应形态，再把 reader 交给 SSE 解析器，
+	// 避免预读丢数据。SSE 规范要求每行以 "data:" 开头，所以首字节是 '{'
+	// 只可能是完整的 JSON 响应——即上游忽略了 stream:true。
+	br := bufio.NewReader(resp.Body)
+	head, _ := br.Peek(2048)
+	trimmed := strings.TrimLeft(string(head), " \t\r\n")
+	if strings.HasPrefix(trimmed, "{") {
+		// 上游没按 stream 回：按完整 JSON 解析，并把内容作为一帧下发。
+		raw, err := io.ReadAll(io.LimitReader(br, 32*1024*1024))
+		if err != nil {
+			return nil, err
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return nil, err
+		}
+		if ue := upstreamErrorFromEnvelope(obj); ue != nil {
+			return nil, ue
+		}
+		out := parseOpenAIChat(obj, m.Name)
+		if emit != nil {
+			delta := StreamDelta{
+				Role:         "assistant",
+				Content:      out.Content,
+				Reasoning:    out.Reasoning,
+				ToolCalls:    out.ToolCalls,
+				FinishReason: out.FinishReason,
+			}
+			if u := out.Usage; u.TotalTokens > 0 {
+				delta.Usage = &u
+			}
+			if err := emit(delta); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+	}
+
+	reader := newSSEReader(br)
 	out := &ChatOutput{ID: "chatcmpl-relay", Model: m.Name}
 	var content, reasoning strings.Builder
 	acc := newToolAccumulator()
@@ -153,6 +210,15 @@ func consumeStream(resp *http.Response, m store.Model, in *ChatInput, emit Strea
 		var chunk map[string]any
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			continue
+		}
+		// 关键：new-api / 部分网关在「无可用通道、模型名失效、额度耗尽」时，
+		// 会用 HTTP 200 + SSE 帧塞一个 error 对象（code=get_channel_failed /
+		// model_not_found 等），而不是返回非 2xx。此前这里只认 choices/usage，
+		// error 帧因为 has=false 被静默丢弃 → 流被当成空成功 → 客户端空输出、
+		// 日志记 200/0 token。这里把它转成标准 UpstreamError，交给上层故障转移
+		// 换渠道/熔断/自动禁用，让「时好时坏」收敛到可用渠道。
+		if ue := upstreamErrorFromEnvelope(chunk); ue != nil {
+			return nil, ue
 		}
 		if id := asString(chunk["id"]); id != "" {
 			out.ID = id
@@ -557,6 +623,10 @@ func parseUsage(u map[string]any) *Usage {
 			usage.CacheReadTokens = int(v)
 		}
 	}
+	if usage.CacheReadTokens > 0 && usage.CacheReadTokens <= usage.PromptTokens {
+		// OpenAI 的 prompt_tokens 是「含缓存命中」的总输入，计费时要先减出来。
+		usage.CacheInPrompt = true
+	}
 	if usage.TotalTokens == 0 {
 		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	}
@@ -580,6 +650,49 @@ func contentString(v any) string {
 		return b.String()
 	}
 	return ""
+}
+
+// upstreamErrorFromEnvelope 从「HTTP 200 但 body/SSE 帧里带 error 对象」的响应里
+// 提取上游错误。new-api 这类多通道网关在通道临时不可用时，不返回非 2xx，
+// 而是回 200 + {"error":{...,"code":"get_channel_failed"}}（流式则包在 data: 帧里）。
+// 此前解析层只认 choices/usage，把这种 error 帧静默丢弃当成空成功，导致客户端
+// 空流、调用日志记 200/0 token。这里把它转成标准 UpstreamError，让故障转移、
+// 熔断、自动禁用等既有链路正常接管。
+//
+// 返回 nil 表示这不是错误响应（无 error 字段、error:null 或无可读内容）。
+func upstreamErrorFromEnvelope(obj map[string]any) *UpstreamError {
+	if obj == nil {
+		return nil
+	}
+	raw, _ := obj["error"]
+	if raw == nil {
+		return nil
+	}
+	var code, message, etype string
+	switch e := raw.(type) {
+	case map[string]any:
+		code = firstNonEmpty(asString(e["code"]), asString(e["type"]))
+		message = firstNonEmpty(asString(e["message"]), asString(e["msg"]))
+		etype = asString(e["type"])
+	case string:
+		message = e
+	default:
+		return nil
+	}
+	if message == "" && code == "" {
+		return nil
+	}
+	// Body 保留整段原始 JSON：bizCodeFromBody / modelMissingError 依赖它取业务码。
+	body, _ := json.Marshal(obj)
+	if message == "" {
+		message = "上游返回错误：" + code
+	}
+	if etype != "" && !strings.Contains(strings.ToLower(message), strings.ToLower(etype)) {
+		message = "[" + etype + "] " + message
+	}
+	// StatusCode 用 200：HTTP 层确实成功了，真正的语义在 body 里。
+	// DecideRetry 对 200 返回 RetryNext（换渠道），正是我们想要的。
+	return &UpstreamError{StatusCode: 200, Body: string(body), Message: message, NonStandard: true}
 }
 
 func parseOpenAIChat(raw map[string]any, model string) *ChatOutput {

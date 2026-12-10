@@ -126,9 +126,16 @@ func (e *Engine) Health(id int64) ProviderHealth {
 
 // ResetHealth 清除熔断状态；id <= 0 时清除全部。
 // 同时清掉渠道级与模型级熔断：面板「恢复」一个渠道时，它名下被屏蔽的模型一并放行。
+// 密钥级冷却也一并清除——「恢复」语义是「这条渠道从头再来」。
 func (e *Engine) ResetHealth(id int64) {
 	e.breaker.reset(id)
 	e.modelBreaker.reset(id, "")
+	e.keys.reset(id)
+}
+
+// KeyBlocks 返回密钥级冷却的快照，供面板展示「哪把 key 在冷却、为什么」。
+func (e *Engine) KeyBlocks() []KeyBlockView {
+	return e.keys.snapshot()
 }
 
 // filterOpen 过滤掉处于熔断冷却中的渠道。

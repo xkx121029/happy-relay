@@ -123,6 +123,12 @@ func (s *Server) traeCheckinAll() {
 		if p.Kind != store.KindTrae || !p.Enabled {
 			continue
 		}
+		// 用户在签到中心关了这个号的自动签到（或全局总闸）：后台不再补签。
+		// 手动签走 handleTraeCheckin，不经过这里。续期不受影响——
+		// token 该续还得续，否则关掉签到的号会自己烂掉。
+		if s.checkinAutoPaused(p) {
+			continue
+		}
 		if why := traeSkipReason(p); why != "" {
 			continue
 		}

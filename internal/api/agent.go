@@ -74,21 +74,20 @@ type agentTurn struct {
 	Ask      *agentAsk      `json:"ask"`
 }
 
-// 轮次预算：工具轮与纠偏轮分开计。
+// 循环收敛条件：不再限制工具调用轮数。
 //
-// 原先是单一 agentMaxRounds=8，一次接入流程里「只说不做」「漏带 ask」各自
-// 纠偏一次就吃掉两轮，真正留给 save_provider/save_model 的执行轮只剩 4~5 轮，
-// 稍复杂一点就半途而废。现在工具轮拿满 8 轮，纠偏另有 3 轮额度。
+// 之前是「工具 8 轮 + 纠偏 3 轮」的硬上限，批量任务（一次建十几个模型、
+// 清理一批渠道）经常做到一半就被截断，用户得反复发「继续」。
+// 现在工具轮不设上限，靠下面三道真实约束收敛，都比轮数更贴近「该不该停」：
+//   - ctx 取消：用户点停止立即生效；
+//   - agentTotalBudget：整次请求的时间上限（慢模型也不会挂几十分钟）；
+//   - agentStuckRounds：连续若干轮调用同一工具且参数、结果完全一致 → 判定无进展。
 //
-//	agentMaxToolRounds  —— 真正执行工具的轮数
-//	agentMaxNudgeRounds —— 协议/流程纠偏轮（只回灌、不执行工具）
-//	agentMaxRoundsHard  —— 循环硬上限（工具 + 纠偏 + 余量）
-//	agentTotalBudget    —— 单次请求总时长上限，避免极慢模型拖十几分钟
+// 纠偏轮仍单独限额：模型反复不守协议时不值得无限催。
 const (
-	agentMaxToolRounds  = 8
 	agentMaxNudgeRounds = 3
-	agentMaxRoundsHard  = agentMaxToolRounds + agentMaxNudgeRounds + 2
-	agentTotalBudget    = 6 * time.Minute
+	agentTotalBudget    = 30 * time.Minute // 只在极端情况下兜底，正常任务远用不到
+	agentStuckRounds    = 5                // 连续 N 轮完全相同的调用视为卡死
 )
 
 // handleAgentChat 主 AI 的工具循环入口。前端传完整对话历史，后端无状态。
@@ -208,6 +207,7 @@ func (s *Server) agentCore(ctx context.Context, systemModel string, history []re
 	wroteTool := false      // 本轮请求是否真正执行过写入类工具（防「口头汇报成功但没动手」）
 	doneNudged := false     // 「声称成功」类纠偏只回灌一次，避免与只读任务的真实陈述死磕
 	protocolNudged := false // 「未守 JSON 协议」补救只试一次，仍失败就按原文回复避免死循环
+	markupNudged := false   // 「输出上游函数调用标记」单独给一次纠偏额度（与文案类协议破坏不同性质）
 	probed := historyProbed(history)
 	needChoice := awaitingChoice(history)
 	installNudged := false // 接入流程「探测后未落库」纠偏只催一次
@@ -216,8 +216,12 @@ func (s *Server) agentCore(ctx context.Context, systemModel string, history []re
 	deadline := start.Add(agentTotalBudget)
 	toolRounds, nudgeRounds := 0, 0
 	canNudge := func() bool { return nudgeRounds < agentMaxNudgeRounds }
+	// 无进展检测：同一动作 + 同一参数 + 同一结果连续出现，说明模型在原地打转
+	//（典型是反复 list_models 却始终拿同一份数据、或反复重试一个必然失败的工具）。
+	lastSig := ""
+	stuckRounds := 0
 
-	for round := 0; round < agentMaxRoundsHard; round++ {
+	for round := 0; ; round++ {
 		// 请求级止损：客户端断开或整体超时后不再发新的一轮，直接汇报已有结果。
 		if ctx != nil && ctx.Err() != nil {
 			stopNote = "请求已中断"
@@ -227,6 +231,14 @@ func (s *Server) agentCore(ctx context.Context, systemModel string, history []re
 			stopNote = fmt.Sprintf("本次请求已超过 %d 分钟上限", int(agentTotalBudget.Minutes()))
 			break
 		}
+		// 轮数不再设限，历史会越滚越长：主动在超阈值时裁剪一次，
+		// 避免每轮都先撞上下文溢出、再靠自愈重试兜底（白烧一次调用）。
+		growLimit := agentHistoryKeep * 3
+		if len(history) > growLimit {
+			before := len(history)
+			history = compactAgentHistory(history, agentHistoryKeep)
+			log.Printf("[agent] round %d compacted history %d -> %d", round, before, len(history))
+		}
 
 		out, usedModel, callErr := s.agentChatSelfHeal(ctx, systemModel, history, emitStep)
 		if callErr != nil {
@@ -235,19 +247,38 @@ func (s *Server) agentCore(ctx context.Context, systemModel string, history []re
 		_ = usedModel
 		turn, text, parsed := extractAgentTurn(out.Content)
 		if !parsed {
-			// 不守协议：把原文当最终回复，避免死循环。但首轮就「纯文本索要信息/
-			// 预告工具」是典型的偷懒输出，回灌一次催促改用 JSON 指令再试；
-			// 仍不守协议则按原文回复。输出畸形/多段 JSON（裸 {"think":…}、
-			// 尾随逗号、think 与 action 拆成两个对象等）同样回灌一次——否则整条
-			// 指令原文会被当成最终答复展示给用户，表现为「Agent 输出裸 JSON」。
-			reply = strings.TrimSpace(out.Content)
-			if canNudge() && !protocolNudged &&
-				(askRequiredRe.MatchString(reply) || replyPromisesRe.MatchString(reply) || doneClaimRe.MatchString(reply) || agentJSONKeyRe.MatchString(reply)) {
-				protocolNudged = true
+			// 不守协议：把（剥壳后的）原文当最终回复，避免死循环。但首轮就
+			// 「纯文本索要信息/预告工具」、或输出上游原生的函数调用标记
+			// （<||DSML|| invoke …>、<|tool_call|> 等）是典型的格式破坏，
+			// 回灌一次催促改用 JSON 指令再试；仍不守协议则按清洗后的正文回复。
+			raw := strings.TrimSpace(out.Content)
+			hasMarkup := agentMarkupRe.MatchString(raw)
+			// 关键：绝不能把标记原样下发。前端 markdown 会把尖括号当 HTML
+			// 吞掉一部分，用户看到的就是一坨残缺的 <||DSML||> 标签。
+			reply = stripAgentMarkup(raw)
+			tripProtocol := askRequiredRe.MatchString(reply) || replyPromisesRe.MatchString(reply) ||
+				doneClaimRe.MatchString(reply) || agentJSONKeyRe.MatchString(reply)
+			if canNudge() && ((hasMarkup && !markupNudged) || (tripProtocol && !protocolNudged)) {
+				if hasMarkup && !markupNudged {
+					markupNudged = true
+				} else {
+					protocolNudged = true
+				}
 				nudgeRounds++
-				history = append(history, relay.ChatMessage{Role: "assistant", Content: out.Content})
-				history = append(history, relay.ChatMessage{Role: "user", Content: "[系统提示] 你的上一条回复没有遵循 JSON 指令协议（应为 {\"think\":...,\"action\":...} 或 {\"think\":...,\"reply\":...}）。需要用户提供信息时必须带 ask 字段（kind=secret 或 choice）。若输出了多段 JSON 对象须合并成一个，并去掉对象尾部的多余逗号。请重新输出正确的 JSON 指令。"})
+				// 回灌剥壳后的正文而不是原始标记：让模型看见"自己的话"，
+				// 但不要把坏格式再示范一遍给它（否则它会照着学）。
+				ctxText := reply
+				if ctxText == "" {
+					ctxText = "(上一轮只输出了标记，没有正文)"
+				}
+				history = append(history, relay.ChatMessage{Role: "assistant", Content: ctxText})
+				history = append(history, relay.ChatMessage{Role: "user", Content: agentProtocolNudge(hasMarkup)})
 				continue
+			}
+			if reply == "" {
+				// 剥壳后一个字都不剩：整轮只有标记没有正文，如实说明而不是给空白气泡。
+				reply = "模型这一轮只输出了工具调用标记、没有给出可用内容，已丢弃。" +
+					"请换个说法再发一次；若反复出现，可在「设置 → 系统级 AI」里换一个更守输出格式的模型。"
 			}
 			break
 		}
@@ -262,7 +293,7 @@ func (s *Server) agentCore(ctx context.Context, systemModel string, history []re
 			// 工具。这类回复不发给用户，回灌系统催促让它在下一轮真正执行——
 			// 流程不中断，用户无感。
 			if canNudge() {
-				nudge := replyNudge(turn, len(resp.Steps), wroteTool)
+				nudge := replyNudge(turn, len(resp.Steps), wroteTool, inUpstreamFlow(history))
 				if nudge != "" && doneClaimRe.MatchString(turn.Reply) {
 					if doneNudged {
 						nudge = "" // 同类纠偏只催一次，放行避免消耗轮次
@@ -289,7 +320,7 @@ func (s *Server) agentCore(ctx context.Context, systemModel string, history []re
 			// 引导卡兜底：模型只说要秘钥/要选择却没给 ask 时，按上下文自己补一张。
 			// 这是「粘贴 URL → 填秘钥 → 勾模型」这条主流程能否走通的关键——
 			// 不能因为模型少写一个字段就把用户卡死在半路。
-			if fixed := s.repairAsk(turn.Ask, turn.Reply, lastProbeModels, needChoice, probed, wroteTool); fixed != nil {
+			if fixed := s.repairAsk(turn.Ask, turn.Reply, lastProbeModels, needChoice, probed, wroteTool, history); fixed != nil {
 				resp.Ask = fixed
 			}
 			// 最终回复留痕：排查「模型说了什么却没做/卡在哪」时最需要的就是这段。
@@ -327,12 +358,6 @@ func (s *Server) agentCore(ctx context.Context, systemModel string, history []re
 			continue
 		}
 
-		// 工具轮额度：超了就停手并如实告知，让用户决定是否继续，
-		// 而不是让模型在半途被静默截断后凭空汇报结果。
-		if toolRounds >= agentMaxToolRounds {
-			reply = fmt.Sprintf("本次请求已执行 %d 步工具（单次上限 %d 步），先停在这里。已完成的操作见上方时间线；需要继续请再发一条「继续」。", toolRounds, agentMaxToolRounds)
-			break
-		}
 		toolRounds++
 
 		// 先纠正参数再执行：模型接着调 save_model 时常把 provider_id 填错
@@ -362,6 +387,24 @@ func (s *Server) agentCore(ctx context.Context, systemModel string, history []re
 		}
 		log.Printf("[agent] round %d action=%s ok=%v err=%q", round, turn.Action, step.OK, step.Error)
 		emitStep(step)
+
+		// 轮数不设上限后，唯一需要防的是「原地打转」：模型反复用完全相同的
+		// 参数调同一个工具、拿到完全相同的结果，却还在继续。这种情况不是
+		// 任务长，而是它卡住了——继续跑只会把时间和上下文烧完。
+		paramsJSON, _ := json.Marshal(turn.Params)
+		sig := turn.Action + "|" + string(paramsJSON) + "|" +
+			strconv.FormatBool(step.OK) + "|" + truncateStr(step.Error, 120)
+		if sig == lastSig && lastSig != "" {
+			stuckRounds++
+		} else {
+			stuckRounds = 0
+			lastSig = sig
+		}
+		if stuckRounds >= agentStuckRounds {
+			reply = fmt.Sprintf("连续 %d 次调用「%s」且参数与结果完全一致，判断为没有进展，已停下避免空转。"+
+				"已完成的操作见上方时间线；如果确实还需要继续，请补充更具体的信息（比如目标名称）再发一次。", stuckRounds+1, turn.Action)
+			break
+		}
 
 		// 工具结果回灌：assistant 的指令 + user 角色的结果标注。
 		// 回灌完整结果（agentResultText，优先 Detail 全量 JSON），此前只回

@@ -60,6 +60,37 @@ func machine(uid string) (machineID, machineToken, machineType string) {
 	return
 }
 
+// deviceHeaders 复刻 m1805：openapi 域（/sash、/api/v1）的设备头构造。
+// 官方 flag 语义（m1805 内 i&2 为 0 才跳过 auth → i&2!=0 时带 Bearer）：
+//   i=10（签到）→ Bearer + Cosy-MachineToken 都带；i=20（换票）→ 只带 Bearer。
+// 2026-12-06 修正：之前签到误用 gateway 域的 COSY Bearer 签名头，上游回
+// TOKEN_INVALID——/sash 系端点要的是设备头 + Bearer，不是 /algo 系的 COSY 签名。
+func deviceHeaders(acc *channel.Account, flags int, extra map[string]string) map[string]string {
+	uid := uidOf(acc)
+	const authBit, cosyBit = 1, 2
+	h := map[string]string{
+		"Content-Type": "application/json",
+		"Accept":       "application/json, text/plain, */*",
+		"User-Agent":   "qoder/1.0.0",
+		// X-Request-ID 复刻：req<m6221(uid,"req")>-<nano%1e6 补零 6 位>
+		"X-Request-ID": util.Truncate(util.MD5HexStr("req:"+uid), 36) + "-" + util.Truncate(util.Itoa(util.NowSec()%1000000), 6),
+		"X-Machine-ID": util.Truncate(util.MD5HexStr("machine:"+uid), 36),
+		"X-Session-ID": util.Truncate(util.MD5HexStr("session:"+uid), 36),
+	}
+	if flags&authBit != 0 {
+		h["Authorization"] = "Bearer " + acc.GetToken()
+	}
+	if flags&cosyBit != 0 {
+		_, mToken, mType := machine(uid)
+		h["Cosy-MachineToken"] = mToken
+		h["Cosy-MachineType"] = mType
+	}
+	for k, v := range extra {
+		h[k] = v
+	}
+	return h
+}
+
 // sign 复刻 m1797。
 func sign(acc *channel.Account, fullURL, body, modelKey string, isChat bool, accept string) map[string]string {
 	uid := uidOf(acc)
@@ -165,7 +196,14 @@ func (a *Adapter) Chat(ctx context.Context, acc *channel.Account, req *oai.Reque
 		resp.Body.Close()
 		return nil, channel.ParseUpstreamError(resp.StatusCode, resp.Header, data)
 	}
-	return &channel.Stream{ContentType: "text/event-stream", Body: resp.Body}, nil
+	// 上游 SSE 是信封格式（OpenAI chunk 序列化在 body 字段里），需解封。
+	return &channel.Stream{
+		ContentType: "text/event-stream",
+		Body:        resp.Body,
+		Translate: func(w io.Writer, r io.Reader) error {
+			return oai.TranslateEnvelopeSSE(w, r)
+		},
+	}, nil
 }
 
 // Models 模型列表。
@@ -184,7 +222,9 @@ func (a *Adapter) Models(ctx context.Context, acc *channel.Account) ([]oai.Model
 	if err := json.Unmarshal(data, &root); err != nil {
 		return nil, channel.NewError(http.StatusBadGateway, nil, "Qoder 模型列表返回非 JSON")
 	}
-	items := jx.PickMaps(root, "models", "data.models", "data.list", "data")
+	// 上游 /model/list 按场景分组返回（chat / assistant / qcode / byok_* 等），
+	// chat 组即对话模型清单（2026-12-05 实测顶层键）。
+	items := jx.PickMaps(root, "models", "data.models", "data.list", "data", "chat")
 	out := make([]oai.Model, 0, len(items))
 	for _, it := range items {
 		id := util.NonEmpty(jx.Str(it, "key"), jx.Str(it, "id"), jx.Str(it, "model"), jx.Str(it, "name"))
@@ -210,31 +250,47 @@ func (a *Adapter) Models(ctx context.Context, acc *channel.Account) ([]oai.Model
 }
 
 // Refresh 设备 token 刷新（无 Bearer、无机器头）。
+// Refresh 换票（复刻 rc.mo213：POST /api/v1/deviceToken/refresh，带设备头 + 旧 Bearer，
+// 官方 i=20 = auth 有、cosy 无）。响应解析 token/access_token/device_token 任一。
 func (a *Adapter) Refresh(ctx context.Context, acc *channel.Account) (*channel.TokenSet, error) {
 	rt := util.NonEmpty(acc.RefreshToken, acc.GetToken())
 	if rt == "" {
 		return nil, channel.NewError(http.StatusBadRequest, nil, "Qoder 缺少 refresh_token")
 	}
 	body, _ := util.MarshalNoEscape(map[string]any{"refresh_token": rt})
-	h := map[string]string{
-		"Content-Type": "application/json",
-		"Accept":       "application/json, text/plain, */*",
-		"User-Agent":   "qoder/1.0.0",
-	}
+	h := deviceHeaders(acc, 1, nil) // auth=yes, cosy=no
 	resp, data, err := httpx.Do(ctx, http.MethodPost, authHost(acc)+acc.Conf("epRefresh", epRefresh), h, body)
 	if err != nil {
 		return nil, channel.NewError(http.StatusBadGateway, nil, "Qoder 换票失败: "+err.Error())
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, channel.ParseUpstreamError(resp.StatusCode, resp.Header, data)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, channel.ParseUpstreamError(resp.StatusCode, resp.Header, data)
 	}
 	var root map[string]any
 	_ = json.Unmarshal(data, &root)
-	d := jx.Map(root["data"])
-	tok := util.NonEmpty(jx.Str(d, "access_token"), jx.Str(root, "token"))
+	// 官方解析顺序：token → access_token → device_token（全在根级）。
+	tok := util.NonEmpty(jx.Str(root, "token"), jx.Str(root, "access_token"), jx.Str(root, "device_token"))
 	if tok == "" {
-		return nil, channel.NewError(http.StatusBadGateway, nil, "Qoder 换票响应缺少 access_token")
+		return nil, channel.NewError(http.StatusBadGateway, nil, "Qoder 换票响应缺少 access_token："+util.Truncate(string(data), 160))
 	}
+	newRT := util.NonEmpty(jx.Str(root, "refresh_token"), jx.Str(root, "refreshToken"), rt)
 	acc.SetToken(tok)
-	return &channel.TokenSet{AccessToken: tok, RefreshToken: util.NonEmpty(jx.Str(d, "refresh_token"), rt)}, nil
+	acc.RefreshToken = newRT
+	set := &channel.TokenSet{AccessToken: tok, RefreshToken: newRT}
+	// expires_at / expiresAt：秒时间戳或 RFC3339，官方 m1799 兼容两种。
+	if v := jx.Int64(root, "expires_at"); v > 0 {
+		if v < 1e12 {
+			v *= 1000 // 秒 → 毫秒
+		}
+		set.ExpiresAt = v
+	} else if v := jx.Int64(root, "expiresAt"); v > 0 {
+		if v < 1e12 {
+			v *= 1000
+		}
+		set.ExpiresAt = v
+	}
+	return set, nil
 }

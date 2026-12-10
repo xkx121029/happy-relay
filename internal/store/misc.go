@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log"
 	"strconv"
 	"strings"
 	"time"
@@ -554,27 +555,83 @@ func (s *Store) ListUsageLogsByKey(name string, limit int) ([]UsageLog, error) {
 	return out, rows.Err()
 }
 
-// TrimUsageLogs 将日志裁剪到 keep 条以内。
+// archiveAndTrimUsageLogs 把满足 where 的明细按「天 × 模型 × 渠道」增量汇总进
+// usage_daily，再删除这些明细。归档与删除在同一个事务里完成。
+//
+// 铁律：汇总失败就整笔回滚、明细一条不删。库文件虚胖是可接受的代价，
+// 让概览的历史凭空消失不可接受——2026-12-06 就是这么丢掉 15 万条记录的。
+func (s *Store) archiveAndTrimUsageLogs(where string, args ...any) {
+	s.FlushUsageLogs() // 先落库队列中的日志，避免裁剪后又有旧记录补进来
+	s.invalidateStatsCache()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		log.Printf("[日志归档] 开事务失败，跳过本轮裁剪：%v", err)
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	ins := `INSERT INTO usage_daily
+		(date, capability, model, provider_name, calls, failed, prompt_tokens, completion_tokens,
+		 cost_sum, latency_ms_sum, fail_latency_ms_sum, updated_at)
+		SELECT substr(created_at,1,10), capability, model, provider_name, COUNT(*),
+			COALESCE(SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END),0),
+			COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0),
+			COALESCE(SUM(cost),0), COALESCE(SUM(latency_ms),0),
+			COALESCE(SUM(CASE WHEN status>=400 THEN latency_ms ELSE 0 END),0), ?
+		FROM usage_logs WHERE ` + where + `
+		GROUP BY 1,2,3,4
+		ON CONFLICT(date,capability,model,provider_name) DO UPDATE SET
+			calls               = usage_daily.calls + excluded.calls,
+			failed              = usage_daily.failed + excluded.failed,
+			prompt_tokens       = usage_daily.prompt_tokens + excluded.prompt_tokens,
+			completion_tokens   = usage_daily.completion_tokens + excluded.completion_tokens,
+			cost_sum            = usage_daily.cost_sum + excluded.cost_sum,
+			latency_ms_sum      = usage_daily.latency_ms_sum + excluded.latency_ms_sum,
+			fail_latency_ms_sum = usage_daily.fail_latency_ms_sum + excluded.fail_latency_ms_sum,
+			updated_at          = excluded.updated_at`
+	if _, err := tx.Exec(ins, append([]any{now()}, args...)...); err != nil {
+		log.Printf("[日志归档] 汇总失败，本轮不裁剪：%v", err)
+		return
+	}
+	// 秘钥维度单独汇总：秘钥列表页的「累计调用次数」靠它才不会被裁剪缩水。
+	keyIns := `INSERT INTO usage_key_daily (date, api_key_name, calls, updated_at)
+		SELECT substr(created_at,1,10), api_key_name, COUNT(*), ?
+		FROM usage_logs WHERE ` + where + ` AND api_key_name <> ''
+		GROUP BY 1,2
+		ON CONFLICT(date,api_key_name) DO UPDATE SET
+			calls      = usage_key_daily.calls + excluded.calls,
+			updated_at = excluded.updated_at`
+	if _, err := tx.Exec(keyIns, append([]any{now()}, args...)...); err != nil {
+		log.Printf("[日志归档] 秘钥汇总失败，本轮不裁剪：%v", err)
+		return
+	}
+	if _, err := tx.Exec(`DELETE FROM usage_logs WHERE `+where, args...); err != nil {
+		log.Printf("[日志裁剪] 删除失败，已回滚：%v", err)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		log.Printf("[日志归档] 提交失败，已回滚：%v", err)
+	}
+}
+
+// TrimUsageLogs 将日志裁剪到 keep 条以内。被裁掉的部分先汇总进 usage_daily。
 func (s *Store) TrimUsageLogs(keep int) {
 	if keep <= 0 {
 		return
 	}
-	s.FlushUsageLogs() // 先落库队列中的日志，避免裁剪后又有旧记录补进来
-	s.invalidateStatsCache()
-	_, _ = s.db.Exec(`DELETE FROM usage_logs WHERE id NOT IN
+	s.archiveAndTrimUsageLogs(`id NOT IN
 		(SELECT id FROM usage_logs ORDER BY id DESC LIMIT ?)`, keep)
 }
 
-// TrimUsageLogsBefore 删除指定时刻之前的调用日志。
+// TrimUsageLogsBefore 删除指定时刻之前的调用日志。被删掉的部分先汇总进 usage_daily。
 // created_at 是 RFC3339 文本且由同一台服务器写入（时区偏移一致），
 // 字符串比较即时间比较；cutoff 传空串时不做任何事。
 func (s *Store) TrimUsageLogsBefore(cutoff string) {
 	if cutoff == "" {
 		return
 	}
-	s.FlushUsageLogs()
-	s.invalidateStatsCache()
-	_, _ = s.db.Exec(`DELETE FROM usage_logs WHERE created_at < ?`, cutoff)
+	s.archiveAndTrimUsageLogs(`created_at < ?`, cutoff)
 }
 
 // Stats 汇总面板概览数据。
@@ -615,26 +672,53 @@ func (s *Store) Stats() (Stats, error) {
 	_ = s.db.QueryRow(`SELECT (SELECT COUNT(*) FROM providers),(SELECT COUNT(*) FROM models),
 		(SELECT COUNT(*) FROM api_keys),(SELECT COUNT(*) FROM skills)`).
 		Scan(&st.Providers, &st.Models, &st.Keys, &st.Skills)
-	today := strings.Split(now(), "T")[0] + "T00:00:00"
-	// 聚合显式指定覆盖索引：SQLite 优化器面对"全表聚合"会自己选全表扫描，
-	// 但 usage_logs 带着最大 128KB 的请求正文，扫正文才是真开销。
-	// 强制走 idx_usage_logs_stats 后只扫窄列，5 万行实测快 2.6 倍。
-	// 万一索引缺失（老库未迁移）导致报错，退回普通扫描，不让面板直接挂掉。
-	agg := `SELECT COUNT(*),COALESCE(AVG(latency_ms),0),
-		COALESCE(SUM(prompt_tokens),0),COALESCE(SUM(completion_tokens),0),
-		COALESCE(SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END),0)
+
+	// 累计口径 = usage_daily（已归档的裁剪部分）+ usage_logs（现存明细）。
+	// 两边不会重复：一行要么还在明细里，要么已被归档并删除。
+	// 明细子查询仍强制走 idx_usage_logs_stats 只扫窄列（不碰请求正文），
+	// 索引缺失时退回普通扫描，不让面板挂掉。
+	inner := `SELECT COUNT(*) AS calls,
+			COALESCE(SUM(prompt_tokens),0) AS pt,
+			COALESCE(SUM(completion_tokens),0) AS ct,
+			COALESCE(SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END),0) AS failed,
+			COALESCE(SUM(latency_ms),0) AS lat
 		FROM usage_logs`
-	if err := s.db.QueryRow(agg+` INDEXED BY idx_usage_logs_stats`).
-		Scan(&st.TotalCalls, &st.AvgLatencyMS, &st.PromptTokens, &st.CompTokens, &st.FailedCalls); err != nil {
-		_ = s.db.QueryRow(agg).Scan(&st.TotalCalls, &st.AvgLatencyMS, &st.PromptTokens,
-			&st.CompTokens, &st.FailedCalls)
+	agg := func(forceIndex bool) string {
+		src := inner
+		if forceIndex {
+			src = strings.Replace(inner, "FROM usage_logs", "FROM usage_logs INDEXED BY idx_usage_logs_stats", 1)
+		}
+		return `SELECT COALESCE(SUM(calls),0),COALESCE(SUM(failed),0),
+			COALESCE(SUM(pt),0),COALESCE(SUM(ct),0),COALESCE(SUM(lat),0) FROM (` + src + `
+			UNION ALL
+			SELECT calls, prompt_tokens, completion_tokens, failed, latency_ms_sum FROM usage_daily)`
 	}
-	// 今日调用数与今日 token 一次查回，避免同一过滤条件扫两遍。
-	_ = s.db.QueryRow(`SELECT COUNT(*),COALESCE(SUM(prompt_tokens+completion_tokens),0) FROM usage_logs WHERE created_at>=?`, today).
-		Scan(&st.TodayCalls, &st.TodayTokens)
-	// 日均 token：累计 token ÷ 有调用记录的自然日数（空库/无 token 时为 0）。
+	var latSum int64
+	if err := s.db.QueryRow(agg(true)).Scan(&st.TotalCalls, &st.FailedCalls,
+		&st.PromptTokens, &st.CompTokens, &latSum); err != nil {
+		_ = s.db.QueryRow(agg(false)).Scan(&st.TotalCalls, &st.FailedCalls,
+			&st.PromptTokens, &st.CompTokens, &latSum)
+	}
+	if st.TotalCalls > 0 {
+		st.AvgLatencyMS = float64(latSum) / float64(st.TotalCalls)
+	}
+
+	// 今日调用数与今日 token：明细 + 归档里同一天的部分
+	// （单日写入量超过条数上限、当天就被裁掉一部分时会用到后者）。
+	today := strings.Split(now(), "T")[0]
+	_ = s.db.QueryRow(`SELECT COALESCE(SUM(calls),0),COALESCE(SUM(tokens),0) FROM (
+		SELECT COUNT(*) AS calls, COALESCE(SUM(prompt_tokens+completion_tokens),0) AS tokens
+		FROM usage_logs WHERE created_at>=?
+		UNION ALL
+		SELECT calls, prompt_tokens+completion_tokens FROM usage_daily WHERE date>=?)`,
+		today+"T00:00:00", today).Scan(&st.TodayCalls, &st.TodayTokens)
+
+	// 日均 token：累计 token ÷ 有调用记录的自然日数（明细与归档的日期取并集）。
 	var activeDays int
-	_ = s.db.QueryRow(`SELECT COUNT(DISTINCT substr(created_at,1,10)) FROM usage_logs`).Scan(&activeDays)
+	_ = s.db.QueryRow(`SELECT COUNT(DISTINCT d) FROM (
+		SELECT substr(created_at,1,10) AS d FROM usage_logs
+		UNION
+		SELECT date FROM usage_daily)`).Scan(&activeDays)
 	if activeDays > 0 {
 		st.AvgDailyTokens = (st.PromptTokens + st.CompTokens) / int64(activeDays)
 	}
@@ -670,9 +754,13 @@ func (s *Store) DailyCalls(days int) ([]map[string]any, error) {
 	}
 	s.dailyMu.Unlock()
 
-	rows, err := s.db.Query(`SELECT substr(created_at,1,10) AS d,
-		COUNT(*),COALESCE(SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END),0)
-		FROM usage_logs GROUP BY d ORDER BY d DESC LIMIT ?`, days)
+	rows, err := s.db.Query(`SELECT d, COALESCE(SUM(total),0), COALESCE(SUM(failed),0) FROM (
+		SELECT substr(created_at,1,10) AS d, COUNT(*) AS total,
+			COALESCE(SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END),0) AS failed
+		FROM usage_logs GROUP BY d
+		UNION ALL
+		SELECT date, calls, failed FROM usage_daily
+	) GROUP BY d ORDER BY d DESC LIMIT ?`, days)
 	if err != nil {
 		return nil, err
 	}

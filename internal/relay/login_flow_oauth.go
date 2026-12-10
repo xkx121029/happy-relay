@@ -105,6 +105,7 @@ func (f oauthFlowAdapter) Start(ctx context.Context, _, callbackURL string) (*ch
 		"verifier": o.verifier, "jwk": o.jwk, "skew": strconv.FormatInt(o.skew, 10),
 		// codearts
 		"ticket_id": o.ticketID, "secret": o.secret, "challenge": o.challenge,
+		"loopback_port": strconv.Itoa(o.loopbackPort),
 		// trae
 		"machine_id": o.machineID, "device_id": o.deviceID,
 	}
@@ -160,6 +161,7 @@ func oauthStartResultFromState(st map[string]string) *oauthStartResult {
 		verifier: get("verifier"), jwk: get("jwk"), skew: skew,
 		// codearts
 		ticketID: get("ticket_id"), secret: get("secret"), challenge: get("challenge"),
+		loopbackPort: atoi("loopback_port"),
 		// trae
 		machineID: get("machine_id"), deviceID: get("device_id"),
 	}

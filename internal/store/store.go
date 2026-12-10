@@ -87,7 +87,13 @@ type dailyUsage struct {
 func Open(path string) (*Store, error) {
 	// synchronous(NORMAL) 在 WAL 模式下是官方推荐档位：不用每次提交都 fsync，
 	// 写吞吐提升明显；代价是断电时可能丢最后一个事务，但不会损坏数据库。
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)", path)
+	//
+	// 另外三项是读侧调优（日志表到几十万行后才明显）：
+	//   - cache_size：页缓存 16MB（负数表示按 KiB），默认 2MB 太小，
+	//     统计页要扫 usage_logs 覆盖索引，缓存小会反复读盘。
+	//   - mmap_size：256MB 内存映射，读路径走内存而不是 pread。
+	//   - temp_store：临时表/排序放内存，GROUP BY 聚合不再落临时文件。
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=cache_size(-16384)&_pragma=mmap_size(268435456)&_pragma=temp_store(MEMORY)", path)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -120,6 +126,37 @@ func (s *Store) Close() error {
 	}
 	return s.db.Close()
 }
+
+// usageDailyTable 是调用日志归档表的结构定义。schema 与「首版表结构重建」
+// （ensureUsageDailyCapability）共用这一份 DDL，避免两处定义漂移。
+const usageDailyTable = `CREATE TABLE IF NOT EXISTS usage_daily (
+  date                  TEXT    NOT NULL,
+  capability            TEXT    NOT NULL DEFAULT '',
+  model                 TEXT    NOT NULL,
+  provider_name         TEXT    NOT NULL DEFAULT '',
+  calls                 INTEGER NOT NULL DEFAULT 0,
+  failed                INTEGER NOT NULL DEFAULT 0,
+  prompt_tokens         INTEGER NOT NULL DEFAULT 0,
+  completion_tokens     INTEGER NOT NULL DEFAULT 0,
+  cost_sum              REAL    NOT NULL DEFAULT 0,
+  latency_ms_sum        INTEGER NOT NULL DEFAULT 0,
+  fail_latency_ms_sum   INTEGER NOT NULL DEFAULT 0,
+  updated_at            TEXT    NOT NULL DEFAULT '',
+  PRIMARY KEY (date, capability, model, provider_name)
+);`
+
+// usageKeyDailyTable 是按秘钥的调用次数归档。
+// 单独一张表而不是给 usage_daily 加列：秘钥是「谁是调用方」这个正交维度，
+// 塞进主表会把 (日期 × 能力 × 模型 × 渠道) 再乘上秘钥数，行数白涨十倍；
+// 而秘钥列表页只需要「某把钥匙累计多少次」这一个数字。
+// 行数是「天数 × 有效秘钥数」，几十行量级，永久保留。
+const usageKeyDailyTable = `CREATE TABLE IF NOT EXISTS usage_key_daily (
+  date         TEXT    NOT NULL,
+  api_key_name TEXT    NOT NULL,
+  calls        INTEGER NOT NULL DEFAULT 0,
+  updated_at   TEXT    NOT NULL DEFAULT '',
+  PRIMARY KEY (date, api_key_name)
+);`
 
 const schema = `
 CREATE TABLE IF NOT EXISTS providers (
@@ -231,6 +268,17 @@ CREATE INDEX IF NOT EXISTS idx_usage_logs_key_time ON usage_logs(api_key_name, c
 CREATE INDEX IF NOT EXISTS idx_usage_logs_stats ON usage_logs(
 	created_at, status, latency_ms, prompt_tokens, completion_tokens
 );
+-- usage_daily 是调用日志的按天归档。日志被条数/天数上限裁剪之前，
+-- 先把待删行按「天 × 能力 × 模型 × 渠道」增量汇总进这张表，再删明细。
+-- 概览累计与趋势、模型榜、渠道榜、/metrics、日报都读「归档 + 现存明细」的合并结果，
+-- 这样明细被裁掉不会让历史凭空消失（2026-12-06 事故：2 万条上限把 15 万条
+-- 明细滚掉，概览的累计与趋势跟着一起归零）。
+-- 行数是「天数 × 模型数」，几百行量级，可以永久保留，不受任何裁剪影响。
+` + usageDailyTable + `
+
+CREATE INDEX IF NOT EXISTS idx_usage_daily_date ON usage_daily(date);
+-- usage_key_daily：按秘钥的累计调用次数归档，秘钥列表页的「调用次数」读它。
+` + usageKeyDailyTable + `
 CREATE INDEX IF NOT EXISTS idx_video_tasks_created ON video_tasks(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_models_provider ON models(provider_id);
 
@@ -360,6 +408,11 @@ func (s *Store) migrate() error {
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
 	}
+	// usage_daily 首版没有 capability / fail_latency_ms_sum 列，主键也不含 capability。
+	// /metrics 要按能力分组，所以升级到当前结构。
+	if err := s.ensureUsageDailyCapability(); err != nil {
+		return err
+	}
 	// 老库升级：models 表补充 provider_ids / inputs 列，用于「一个模型聚合多个上游」。
 	if err := s.addColumnIfMissing("models", "provider_ids", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
 		return err
@@ -463,6 +516,42 @@ func (s *Store) renameChannelMetaKey() error {
 		}
 		delete(meta, legacyAccountChanKey)
 		if _, err := s.db.Exec(`UPDATE providers SET meta = ? WHERE id = ?`, marshal(meta), r.id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ensureUsageDailyCapability 把首版 usage_daily 重建为当前结构：
+// 补 capability（/metrics 按能力分组要用）与 fail_latency_ms_sum（拆出 error 组的延迟），
+// 主键加上 capability，避免同一模型的 chat / image 用量被合并成一行。
+//
+// 首版上线时表是空的，重建无损；万一老库里已有数据，也先搬到新表再改名，不丢行。
+func (s *Store) ensureUsageDailyCapability() error {
+	var n int
+	if err := s.db.QueryRow(
+		`SELECT COUNT(*) FROM pragma_table_info('usage_daily') WHERE name='capability'`).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	newDDL := strings.Replace(usageDailyTable, "IF NOT EXISTS usage_daily", "usage_daily_new", 1)
+	stmts := []string{
+		`DROP TABLE IF EXISTS usage_daily_old`,
+		`ALTER TABLE usage_daily RENAME TO usage_daily_old`,
+		newDDL,
+		`INSERT OR IGNORE INTO usage_daily_new
+			(date, capability, model, provider_name, calls, failed, prompt_tokens,
+			 completion_tokens, cost_sum, latency_ms_sum, fail_latency_ms_sum, updated_at)
+			SELECT date, '', model, provider_name, calls, failed, prompt_tokens,
+			 completion_tokens, cost_sum, latency_ms_sum, 0, updated_at FROM usage_daily_old`,
+		`DROP TABLE usage_daily_old`,
+		`ALTER TABLE usage_daily_new RENAME TO usage_daily`,
+		`CREATE INDEX IF NOT EXISTS idx_usage_daily_date ON usage_daily(date)`,
+	}
+	for _, q := range stmts {
+		if _, err := s.db.Exec(q); err != nil {
 			return err
 		}
 	}

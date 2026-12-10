@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"sort"
 	"strconv"
@@ -59,7 +60,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		// provider_presets 是「上游平台模板」：一键把逆向/聚合类上游的
 		// 入口地址与必需请求头填进新建渠道表单（来源见 store/presets.go）。
 		"provider_presets": store.ProviderPresets(),
-		"settings":      settings,
+		"settings":         settings,
 		// runtime 暴露当前生效的运行参数与默认值，供设置页展示「留空即用默认」。
 		"runtime": map[string]any{
 			"values":   s.options(),
@@ -131,12 +132,53 @@ func (s *Server) handleProviderSave(w http.ResponseWriter, r *http.Request) {
 		}
 		p.Meta = meta
 	}
+	// 保存前的旧凭据：用来判断「这次保存是否换了密钥/请求头」——
+	// 用户换上新密钥就是在修渠道，应当立刻解除自动禁用、让它重新入池。
+	var prevKeys []string
+	var prevHeaders map[string]string
+	if p.ID > 0 {
+		if cur, err := s.st.GetProvider(p.ID); err == nil {
+			prevKeys = cur.APIKeys
+			prevHeaders = cur.Headers
+		}
+	}
 	saved, err := s.st.SaveProvider(p)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
+	if saved.Enabled && (keysChanged(prevKeys, saved.APIKeys) || headersChanged(prevHeaders, saved.Headers)) {
+		if cleared, err := s.eng.ClearAutoDisabled(saved.ID); err == nil && cleared {
+			log.Printf("[providers] 渠道「%s」保存了新凭据，自动禁用已解除", saved.Name)
+		}
+	}
 	writeJSON(w, http.StatusOK, saved)
+}
+
+// keysChanged 判断密钥列表是否变化（顺序敏感：failover 策略下顺序有意义）。
+func keysChanged(before, after []string) bool {
+	if len(before) != len(after) {
+		return true
+	}
+	for i := range before {
+		if before[i] != after[i] {
+			return true
+		}
+	}
+	return false
+}
+
+// headersChanged 判断必需请求头是否变化。
+func headersChanged(before, after map[string]string) bool {
+	if len(before) != len(after) {
+		return true
+	}
+	for k, v := range before {
+		if after[k] != v {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleProviderDelete(w http.ResponseWriter, r *http.Request) {
@@ -1329,7 +1371,6 @@ func videoPresets() []map[string]any {
 
 // errUnsupportedKind 用于提示渠道类型配置不当。
 var errUnsupportedKind = errors.New("该渠道类型不支持所选能力，请改用「自定义模板」渠道")
-
 
 // expandAccountCredential 把 kind=account 渠道里形如 {"ak":"…","sk":"…"} 的凭据
 // 展开成 Meta 字段；单值凭据保持原样（当 token 用）。

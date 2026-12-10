@@ -75,6 +75,11 @@ func (s *Server) accountCheckinAll(ctx context.Context) {
 		if _, ok := channel.LookupCheckiner(ch); !ok {
 			continue // 该平台无签到实现（如千问办公）
 		}
+		// 用户关了这个号的自动签到（或全局总闸），后台不再碰它。
+		// 手动签走 handleAccountCheckin，不经过这里，所以不受影响。
+		if s.checkinAutoPaused(p) {
+			continue
+		}
 		if strings.TrimSpace(p.Meta[metaCheckinOff]) == "1" {
 			continue
 		}
@@ -117,6 +122,13 @@ func (s *Server) accountCheckinOne(ctx context.Context, p store.Provider) (strin
 	impl, ok := channel.LookupCheckiner(ch)
 	if !ok {
 		return "", "", fmt.Errorf("%s 没有签到实现", ch)
+	}
+	// token 临期/过期先换票并落库（与聊天路径同一 prepare 逻辑）。轮换式
+	// refresh token（minimax/qoder）必须落库，否则旧票立刻作废；换取失败
+	// 不阻断——有的渠道凭据（Cookie）本身就能直接签到。
+	relay.AccountPrepare(ctx, s.st, &p)
+	if fresh, err := s.st.GetProvider(p.ID); err == nil {
+		p = fresh
 	}
 	acc := relay.AccountFromProvider(p)
 	checkCtx, cancel := context.WithTimeout(ctx, 90*time.Second)

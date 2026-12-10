@@ -37,6 +37,10 @@ const (
 	SettingRequestTimeout   = "request_timeout_sec" // 全局上游请求兜底超时（秒）
 	SettingLogRetentionDays = "log_retention_days"  // 调用日志按天保留天数，0 表示不按天清理
 
+	// SettingFailoverMaxProviders 是一次调用最多尝试多少个渠道的全局上限。
+	// 0（默认）表示不限，遍历完所有渠道后才报错；模型级 config 可覆盖。
+	SettingFailoverMaxProviders = "failover_max_providers"
+
 	SettingCacheTTL      = "cache_ttl"       // 响应缓存 TTL（秒），0 表示关闭
 	SettingAlertWebhook  = "alert_webhook"   // 告警 Webhook（飞书/企业微信机器人）
 	SettingAlertEnabled  = "alert_enabled"   // on/off：渠道失败是否推送告警
@@ -58,6 +62,13 @@ const (
 	SettingHealthRecover  = "health_recover"  // on/off：巡检发现恢复后自动清除熔断
 	SettingHealthKeep     = "health_keep"     // 每渠道保留多少条巡检记录
 	SettingHealthTimeout  = "health_timeout"  // 单次巡检超时（秒）
+	// SettingAutoDisable 是「渠道自动禁用」总开关（on/off）：
+	// 凭据失效、额度耗尽这类确定性故障直接把渠道摘出路由，等巡检探通或人工恢复。
+	SettingAutoDisable = "auto_disable"
+	// SettingAgentFaultHeal 是「Agent 故障自愈」总开关（on/off）：
+	// 遇到「非标准错误」（HTTP 200 + SSE error 帧这类过去被当空成功的响应）时，
+	// 自动调用站内 Agent 诊断、临时停用渠道、持续监控直到恢复再启用。默认关闭。
+	SettingAgentFaultHeal = "agent_fault_heal"
 
 	// ---- 无人值守：日报与预警 ----
 
@@ -164,6 +175,9 @@ type Options struct {
 	// RequestTimeout 是全局上游请求兜底超时（秒）：渠道未单独配置 TimeoutSec
 	// 时生效。保存后热更新进引擎，无需重启。
 	RequestTimeout int `json:"request_timeout_sec"`
+	// FailoverMaxProviders 是「一次调用最多尝试多少个渠道」的全局上限，
+	// 0 表示不限（默认，遍历所有渠道）。模型级 config 可覆盖。保存后热更新进引擎。
+	FailoverMaxProviders int `json:"failover_max_providers"`
 	// LogRetentionDays 是调用日志按天保留天数：超过该天数的旧日志在裁剪轮里
 	// 被删除。0 表示不按天清理（仍受 MaxLogRows 条数上限约束）。
 	LogRetentionDays int `json:"log_retention_days"`
@@ -180,6 +194,12 @@ type Options struct {
 	HealthKeep int `json:"health_keep"`
 	// HealthTimeout 是单次巡检请求的超时（秒）。
 	HealthTimeout int `json:"health_timeout"`
+	// AutoDisable 为真时，渠道出现「凭据失效 / 额度耗尽」这类确定性故障会被
+	// 自动摘出路由（参考 New API 的自动禁用），巡检探通或面板「恢复」后自动解除。
+	AutoDisable bool `json:"auto_disable"`
+	// AgentFaultHeal 为真时，遇到「非标准错误」（HTTP 200 + SSE error 帧）自动
+	// 调用站内 Agent 诊断、临时停用坏渠道、监控直到恢复再启用。默认关闭。
+	AgentFaultHeal bool `json:"agent_fault_heal"`
 
 	// ---- 无人值守：日报与预警 ----
 
@@ -254,6 +274,8 @@ func (s *Server) defaultOptions() Options {
 
 		// 全局上游超时沿用环境变量 RELAY_TIMEOUT 的值（未配置时 Load() 已给默认 600）。
 		RequestTimeout: s.cfg.TimeoutSec,
+		// 渠道故障转移上限：默认 0（不限，遍历所有渠道后再报错）。
+		FailoverMaxProviders: settingInt(s.st, SettingFailoverMaxProviders, 0, 0, 200),
 		// 日志默认不按天清理，只按条数；按天是可选项。
 		LogRetentionDays: 0,
 
@@ -261,6 +283,9 @@ func (s *Server) defaultOptions() Options {
 		HealthEnabled:  true,
 		HealthInterval: 300,
 		HealthRecover:  true,
+		AutoDisable:    true,
+		// Agent 故障自愈默认关闭：它会让 AI 自动停用/恢复渠道，需用户明确开启。
+		AgentFaultHeal: false,
 		HealthKeep:     200,
 		HealthTimeout:  20,
 
@@ -309,12 +334,15 @@ func (s *Server) loadOptions() *Options {
 			[]string{relay.ContextPolicyOff, relay.ContextPolicyReject, relay.ContextPolicyTruncate}),
 		ContextSafetyPercent: settingInt(s.st, SettingContextSafetyPercent, def.ContextSafetyPercent, 50, 100),
 
-		RequestTimeout:   settingInt(s.st, SettingRequestTimeout, def.RequestTimeout, 10, 3600),
-		LogRetentionDays: settingInt(s.st, SettingLogRetentionDays, def.LogRetentionDays, 0, 3650),
+		RequestTimeout:       settingInt(s.st, SettingRequestTimeout, def.RequestTimeout, 10, 3600),
+		FailoverMaxProviders: settingInt(s.st, SettingFailoverMaxProviders, def.FailoverMaxProviders, 0, 200),
+		LogRetentionDays:     settingInt(s.st, SettingLogRetentionDays, def.LogRetentionDays, 0, 3650),
 
 		HealthEnabled:  settingBool(s.st, SettingHealthEnabled, def.HealthEnabled),
 		HealthInterval: settingInt(s.st, SettingHealthInterval, def.HealthInterval, 30, 86400),
 		HealthRecover:  settingBool(s.st, SettingHealthRecover, def.HealthRecover),
+		AutoDisable:    settingBool(s.st, SettingAutoDisable, def.AutoDisable),
+		AgentFaultHeal: settingBool(s.st, SettingAgentFaultHeal, def.AgentFaultHeal),
 		HealthKeep:     settingInt(s.st, SettingHealthKeep, def.HealthKeep, 20, 5000),
 		HealthTimeout:  settingInt(s.st, SettingHealthTimeout, def.HealthTimeout, 3, 300),
 
@@ -361,6 +389,10 @@ func (s *Server) reloadOptions() {
 	s.opts.Store(o)
 	// 全局上游超时存在引擎里（原子值），保存后直接写进去，无需重启。
 	s.eng.SetDefaultTimeout(o.RequestTimeout)
+	// 渠道故障转移上限同样热更新进引擎。
+	s.eng.SetFailoverMaxProviders(o.FailoverMaxProviders)
+	// 自动禁用开关热更新：关掉后只保留熔断的临时冷却，不再持久摘除渠道。
+	s.eng.SetAutoDisableEnabled(o.AutoDisable)
 	// public_url 变更时同步给引擎（仅当环境变量未显式指定时，避免被空值覆盖）。
 	// 这样「渠道绑定前向代理」的出口改写能拿到正确的对外地址。
 	if s.cfg.PublicURL == "" {

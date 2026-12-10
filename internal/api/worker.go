@@ -51,6 +51,8 @@ func (s *Server) StartBackground(ctx context.Context) {
 	go s.wbProxyPoolLoop(ctx)
 	s.StartHealth(ctx)
 	s.StartReport(ctx)
+	// Agent 故障自愈：消费 relay 层投递的「非标准错误」事件，后台驱动 Agent 处理。
+	s.StartFaultHeal(ctx)
 	// 推送增强：模型级熔断播报（屏蔽/恢复差分）与每日签到汇总。
 	go s.notifyModelBreakLoop(ctx)
 	go s.notifyCheckinSummaryLoop(ctx)

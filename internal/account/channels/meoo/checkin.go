@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"happy-relay/internal/account/channel"
@@ -45,8 +46,21 @@ func (*checkiner) Checkin(ctx context.Context, acc *channel.Account) (*channel.C
 	if err := json.Unmarshal(data, &ent); err != nil {
 		return nil, err
 	}
+	// NEED_LOGIN 明确报出来（Cookie 过期），别落到「没有发放状态」的泛化错误里。
+	var probe struct {
+		ErrCode string `json:"errCode"`
+		Data    struct {
+			RedirectURL string `json:"redirectUrl"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(data, &probe)
+	if probe.ErrCode == "NEED_LOGIN" || strings.Contains(string(data), "NEED_LOGIN") {
+		// meoo 登录走 account.aliyun.com，人机验证绑官方域名：站内网页授权的
+		// 滑块注定过不去（同小浣熊）。指引用户走官方站登录 + 粘贴 Cookie 兜底。
+		return nil, fmt.Errorf("登录态已失效（NEED_LOGIN），请到授权页用「官方站直登 + 粘贴 Cookie」重新授权")
+	}
 	if ent.Data.UserPointInfo == nil {
-		return nil, fmt.Errorf("上游没有给出今日发放状态，未发起签到")
+		return nil, fmt.Errorf("上游没有给出今日发放状态，未发起签到；原文=%s", string(data[:minM(len(data), 200)]))
 	}
 	for _, g := range ent.Data.UserPointInfo.GrantDetails {
 		if g.Type == "DAILY_LOGIN" && withinToday(g.EffectiveDate, g.ExpiresDate, today) {
