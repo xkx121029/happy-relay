@@ -1275,8 +1275,20 @@ GLM 的思考模式由顶层 `thinking` 参数控制，中转站原样透传，�
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/providers/health` | 各渠道的熔断状态（`open` / `fails` / `remain_sec`） |
-| POST | `/api/providers/{id}/reset` | 手动清除某个渠道的熔断状态 |
+| GET | `/api/keys/blocked` | 密钥级冷却快照：哪条渠道的哪把 key 在冷却、原因与剩余时间 |
+| POST | `/api/providers/{id}/reset` | 手动恢复某个渠道：清熔断 + 密钥冷却 + 自动禁用标记 |
 | POST | `/api/providers/reset` | 清除全部渠道的熔断状态 |
+
+渠道有两种「摘出路由」的持久状态，面板上都会显示徽章：
+
+| 状态 | 触发条件 | 恢复方式 |
+| --- | --- | --- |
+| 自动禁用（`auto_ban`） | 凭据失效（401 / Invalid API key）、额度耗尽（`insufficient_quota` 等） | 巡检探通自动解除，或点「恢复」；换上新的密钥/请求头保存也会自动解除 |
+| 自动锁定（4028） | WorkBuddy 渠道风控窗口 | 锁定期满惰性解除 |
+
+自动禁用可通过设置项 `auto_disable`（on/off，默认 on）关闭；关闭后只保留熔断的临时冷却。
+错误响应状态码按性质映射：请求不合法透传 400/422、限流透传 429 并带 `Retry-After`，
+上游鉴权/服务故障统一 502（避免客户端误判自己的 `sk-` 失效），渠道全不可用返回 503。
 | GET | `/api/stats?days=7` | 用量报表：`by_model` / `by_provider` / `by_day` |
 | GET | `/api/backup` | 导出全部配置（JSON 下载） |
 | POST | `/api/backup` | 合并导入配置：同名渠道 / 模型 / 秘钥 / 技能会被更新，不删除现有数据 |
